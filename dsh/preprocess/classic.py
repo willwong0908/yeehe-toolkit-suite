@@ -242,7 +242,7 @@ def worker(payload):
                 def progress(stats):
                     update(root,job,review=stats)
                     self._emit_progress(runtime,message=f"导出前复核：已核 {stats['checked']} / {stats['planned']} 条")
-                result, stats, ledger = reconcile(runtime,reviewed,root,job,scope,data.get("reviewMode","full"),
+                result, stats, ledger = reconcile(runtime,reviewed,root,job,scope,"full",
                                                  payload["identity"],progress,self._check_cancelled)
                 audit.update(ledger=ledger,records=runtime.source_records,stats=stats)
                 return result
@@ -335,8 +335,6 @@ def dispatch(request,workspace,root):
     identity=request.get("_identity")
     if not identity or not identity.get("key"):raise ValueError("请先绑定个人 DeepSeek Key")
     route=hashlib.sha256(json.dumps([identity.get(k) for k in ("provider","model","protocol","baseURL")]).encode()).hexdigest()
-    if op=="classic_start" and request.get("reviewMode","full") not in ("auto","focused","full"):
-        raise ValueError("请选择有效的复核方式")
     candidate=mapped_input(workspace,request).to_dict() if op=="classic_start" else None
     read_status(root)
     with closing(db_open(root)) as db,db:
@@ -345,7 +343,7 @@ def dispatch(request,workspace,root):
         if current.get("status")=="running":raise ValueError("该项目已有正在运行的任务")
         if op=="classic_start":
             archive(db,current)
-            current={"job":uuid4().hex,"input":candidate,"workspace":str(workspace),"mode":request.get("mode","both"),"scope":request.get("scope",""),"reviewMode":request.get("reviewMode","full")}
+            current={"job":uuid4().hex,"input":candidate,"workspace":str(workspace),"mode":request.get("mode","both"),"scope":request.get("scope",""),"reviewMode":"full"}
         elif current.get("status") not in ("failed","stopped"):raise ValueError("当前没有可继续的任务")
         elif current.get("modelRoute") and current["modelRoute"]!=route:
             raise ValueError("请切回上次批处理时选择的模型和提供方后继续任务")

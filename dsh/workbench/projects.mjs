@@ -145,12 +145,11 @@ export function projectAction(op, args, trustedCwd) {
       db.prepare('UPDATE projects SET mode=?,updated=? WHERE session_id=?').run(args.mode,Date.now(),id)
     } else if (op === 'resources') {
       if (!args.resources || typeof args.resources !== 'object' || Array.isArray(args.resources)) throw Error('项目设置格式错误')
-      const allowed = new Set(['style','tb','tm','sourceLanguage','targetLanguage','reviewIntensity','reviewCustom','reviewMode','extractionMode','remoteTB','remoteTM'])
+      const allowed = new Set(['style','tb','tm','sourceLanguage','targetLanguage','reviewIntensity','reviewCustom','extractionMode','remoteTB','remoteTM'])
       const values = Object.entries(args.resources)
       if (values.some(([key,value]) => !allowed.has(key) || typeof value !== 'string' || value.length>32000)) throw Error('无效的项目资源设置')
       if ('reviewIntensity' in args.resources && !['轻','中','高','自定义'].includes(args.resources.reviewIntensity)) throw Error('未知审校强度')
       if ('extractionMode' in args.resources && !['term','nontrans','both'].includes(args.resources.extractionMode)) throw Error('未知提取方式')
-      if ('reviewMode' in args.resources && !['full','focused','auto'].includes(args.resources.reviewMode)) throw Error('未知复核方式')
       for(const key of ['remoteTB','remoteTM'])if(key in args.resources){
         const rows=JSON.parse(args.resources[key])
         if(!Array.isArray(rows)||rows.some(r=>typeof r?.name!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(r.id)))throw Error('请选择有效的 memoQ 资源')

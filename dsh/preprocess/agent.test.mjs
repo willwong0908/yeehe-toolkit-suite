@@ -57,7 +57,7 @@ test('registered tools use the project directory, accept scope revisions and exp
   const revised = await run('classic_start', {mode:'term', headers:['原文'], scope:'专名'})
   assert.equal(revised.status, 'scope_revision_requested')
   assert.match(questions[0], /texts\.csv · 原文/)
-  assert.match(questions[0], /导出前复核 · 全量/)
+  assert.match(questions[0], /术语导出前自动复核已提取术语/)
   assert.equal((await run('classic_status')).status, 'empty')
 
   const preview = await run('preview', {file:'texts.csv'})
@@ -73,7 +73,7 @@ test('registered tools use the project directory, accept scope revisions and exp
   const report = await run('advance', {...task, offset:0, terms:[{row:rows[0].row, term:'星之门'}]})
   assert.equal(report.status, 'reviewing')
   assert.equal(report.review.mode, 'full')
-  assert.match(questions.at(-1), /导出前复核 · 全量/)
+  assert.match(questions.at(-1), /导出前自动复核已提取术语/)
   assert.equal(report.review.checked, 0)
   assert.equal(report.review.planned, 1)
   assert.ok(registered.has('yeehe_preprocess_review_step'))

@@ -13,8 +13,6 @@ const backendPath = fileURLToPath(new URL('./backend.py', import.meta.url))
 const skillPath = fileURLToPath(new URL('./skills/yeehe-preprocess/SKILL.md', import.meta.url))
 const taskId = { type: 'string', required: true, description: '此会话内预览生成的任务 ID。' }
 const scope = { type: 'string', required: true, description: '本次术语收录与排除范围。' }
-const reviewMode = {type:'string', enum:['full','focused','auto'], description:'默认全量核对。需要节省用量时可指定重点复核，也可显式选择按文本量自动判断。'}
-const reviewLabels = {auto:'自动', focused:'重点', full:'全量'}
 const operations = {
   preview: {
     description: '预览文件开头的工作表、列和去重样例。column 为空时先依据用户要求或询问用户选择原文列，再重新预览。先加载 yeehe-preprocess skill。',
@@ -25,7 +23,7 @@ const operations = {
       column: { type: 'string', description: '源文列的 Excel 字母，如 B。' },
     },
   },
-  confirm: { description: '展示本次收录与排除范围，由当前会话用户确认后才能开始全量提取。', parameters: { taskId, scope, reviewMode } },
+  confirm: { description: '展示本次收录与排除范围，由当前会话用户确认后才能开始全量提取。导出前必须复核已提取术语的价值、范围和分类。', parameters: { taskId, scope } },
   batch: {
     description: '读取待判断的原文、代表行号及可用的语境。occurrences 表示相同内容和语境覆盖的原始行数。',
     parameters: { taskId, offset: { type: 'integer' }, limit: { type: 'integer', description: '每页最多 50 行。' } },
@@ -67,7 +65,7 @@ operations.tag_learn = {description:'用当前任务的原文行验证新 Tag �
   parameters:{taskId,name:{...textParam,required:true},pattern:{...textParam,required:true},elementType:{...textParam,required:true},
     examples:{type:'array',required:true,items:{type:'object',additionalProperties:false,properties:{row:{type:'integer',required:true},text:{type:'string',required:true}}}}}}
 operations.classic_start = {description:'按指定表头启动多文件传统批处理，支持术语、非译或联合提取。',parameters:{
-  path:{...textParam,description:'未附文件时使用项目文件夹。'},headers:strings,language:textParam,mode:textParam,scope:textParam,reviewMode,termBaseIds:strings,
+  path:{...textParam,description:'未附文件时使用项目文件夹。'},headers:strings,language:textParam,mode:textParam,scope:textParam,termBaseIds:strings,
   files:{type:'array',items:{type:'object',additionalProperties:false,properties:{path:{...textParam,required:true},headers:strings,sheets:{type:'object',additionalProperties:true}}}}}}
 for (const [op, description] of Object.entries({classic_status:'查看批处理进度。',classic_stop:'停止并保存进度。',classic_resume:'继续上一次中断的批处理。',classic_open:'打开批处理导出的 Excel。'})) {
   operations[op] = {description,parameters:{}}
@@ -199,11 +197,9 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
   const session = exec.agent?.session
   if (!session?.header.cwd) throw new Error('请从当前工作区的任务会话调用此工具。')
   const project=await ctx.yeeheWorkbench.requireProject(session.id, 'preprocess')
-  if ((op==='confirm'||op==='classic_start')&&!args.reviewMode&&project?.resources?.reviewMode)
-    args={...args,reviewMode:project.resources.reviewMode}
   const settings=project?.resources||{}
   const preferences={mode:settings.extractionMode||'term', language:settings.sourceLanguage||'自动检测',
-    termBaseIds:JSON.parse(settings.remoteTB||'[]').map(row=>row.id), reviewMode:settings.reviewMode||'full'}
+    termBaseIds:JSON.parse(settings.remoteTB||'[]').map(row=>row.id)}
   if(op==='classic_start') args={...preferences,...args}
   const identity = await requireDeepSeekKey(ctx, session.id, ['classic_start','classic_resume','review_step'].includes(op))
   if (op !== 'status' && ctx.sandboxPolicy.resolve({ session }).mode === 'read-only') {
@@ -217,7 +213,7 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
       if (task.status !== 'preview' && task.scope === args.scope) return task
       if (!task.column) throw new Error('请先确定原文列并重新预览，再确认提取范围。')
       if (task.status === 'preview' && !task.total && !task.previewLimited) throw new Error('所选列没有正文，请重新选择原文列。')
-      question = [task.file + ' · ' + task.sheet + ' · ' + task.column + ' 列', args.scope, '导出前复核 · ' + reviewLabels[args.reviewMode || 'full']].join('\n')
+      question = [task.file + ' · ' + task.sheet + ' · ' + task.column + ' 列', args.scope, '导出前自动复核已提取术语的价值和分类。'].join('\n')
     } else {
       const mode = args.mode || 'both'
       if (mode !== 'nontrans' && !args.scope?.trim()) throw new Error('请先用文件样例确定术语收录范围。')
@@ -232,7 +228,7 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
         return [file.path, mapping].filter(Boolean).join(' · ')
       })
       question = [({term:'提取术语', nontrans:'识别非译元素', both:'提取术语与非译元素'})[mode],
-        args.scope, mode === 'nontrans' ? '' : '导出前复核 · ' + reviewLabels[args.reviewMode || 'full'], '共 ' + args.files.length + ' 个文件', ...lines].filter(Boolean).join('\n')
+        args.scope, mode === 'nontrans' ? '' : '术语导出前自动复核已提取术语的价值和分类。', '共 ' + args.files.length + ' 个文件', ...lines].filter(Boolean).join('\n')
     }
     const questions = ctx.get('userQuestions')
     if (!questions) throw new Error('请在文件预处理面板确认范围，然后在此会话继续。')
@@ -256,7 +252,7 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
 export function apply(ctx) {
   ctx.effect(() => ctx.yeeheWorkbench.registerHelp('文件预处理',
     '点左侧「文件预处理」，在旁边选择或新建项目。',
-    '在项目聊天框添加文件，或说明要处理项目文件夹的哪些文件。可以提取术语、非译元素（例如变量和 Tag），也可两者都提取。选择源语言并说明范围。助手先读表头和真实样例，给出拟收录和排除的例子；可在对话中调整，确认后再批量处理。术语导出前默认全量复核，也可选重点复核。完成后从结果中打开导出的 Excel 查看提取项及来源。'),
+    '在项目聊天框添加文件，或说明要处理项目文件夹的哪些文件。可以提取术语、非译元素（例如变量和 Tag），也可两者都提取。选择源语言并说明范围。助手先读表头和真实样例，给出拟收录和排除的例子；可在对话中调整，确认后再批量处理。交付前检查结果文件中的术语、Tag 和其他本次提取内容。'),
     '文件预处理使用说明')
   const trackedBackend = historyTracking(ctx)
   ctx.effect(()=>ctx.yeeheWorkbench.registerCleaner('preprocess',{

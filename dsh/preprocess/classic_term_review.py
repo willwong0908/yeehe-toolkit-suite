@@ -52,7 +52,7 @@ def reconcile(runtime, reviewed, root, job, scope, mode, identity, progress, can
         digest.update(term_review.dumps(row).encode())
     for number, record in enumerate(records,1):
         digest.update(term_review.dumps([member_of[number],location_key(record)]).encode())
-    digest.update(term_review.dumps([scope,mode,sorted(incomplete)]).encode())
+    digest.update(term_review.dumps(["candidate-review-v1",scope,mode,sorted(incomplete)]).encode())
     path = root / ("review-" + job + "-" + digest.hexdigest()[:20] + ".sqlite")
     with closing(sqlite3.connect(path)) as db:
         db.execute("BEGIN IMMEDIATE")

@@ -64,15 +64,10 @@ window.__ModuleLoader__.load({
       return meta(label+" · 已核 "+r.checked+" / "+r.total+" 条 · 补入 "+r.added+" · 移除 "+r.removed+
         " · 改分类 "+r.reclassified+" · "+(r.usageIncomplete?"已记录 ":"")+r.totalTokens+" token");
     }
-    function reviewChoice(value, onChange, disabled) {
-      return field("导出前复核", h("select", {value, disabled, onChange:e=>onChange(e.target.value)},
-        option("full","全量复核（默认）"), option("focused","重点复核"), option("auto","自动（按去重后文本量）")));
-    }
     function WorkbookForm({api, sessionId}) {
       const [task, setTask] = useState(null);
       const [file, setFile] = useState("");
       const [scope, setScope] = useState("");
-      const [reviewMode, setReviewMode] = useState("full");
       const [files, setFiles] = useState(null);
       const [page, setPage] = useState(null);
       const [termsByRow, setTermsByRow] = useState({});
@@ -130,7 +125,7 @@ window.__ModuleLoader__.load({
         });
       }
       function reviewAndExport() {
-        return run("正在复核原文", async () => {
+        return run("正在复核已提取术语", async () => {
           let current = await call("finish", {taskId:task.taskId});
           if (!mounted.current) return;
           showTask(current);
@@ -196,8 +191,8 @@ window.__ModuleLoader__.load({
               h("td", {className:"yh-text"}, s.text + (s.truncated ? "…" : ""), s.context && meta(s.context)))))) : meta(!task.column ? "请选择要提取术语的原文列。" : task.previewLimited ? "预览范围内没有正文，确认后会读取整列。" : "这一列没有正文，请选择其他列。"),
           task.previewLimited && task.column && button("从整表补充样例", () => preview(task.sheet, task.column, true), disabled),
           field("提取范围", h("textarea", {value:scope, disabled, placeholder:"例如 只提取角色名、技能名和道具名，跳过通用动词。", onChange:e => setScope(e.target.value)})),
-          reviewChoice(reviewMode,setReviewMode,disabled),
-          actions(button("确认提取范围", () => run("正在确认范围", async () => showTask(await call("confirm", {taskId:task.taskId, scope:scope.trim(), reviewMode}))),
+          meta("提取完成后会自动复核术语价值和分类，再导出结果。"),
+          actions(button("确认提取范围", () => run("正在确认范围", async () => showTask(await call("confirm", {taskId:task.taskId, scope:scope.trim()}))),
             disabled || !task.column || (!task.total && !task.previewLimited) || !scope.trim(), true))),
         (confirmed || reviewing || finished) && h("section", null,
           h("h2", null, finished ? "提取结果" : "术语提取"),
@@ -233,7 +228,6 @@ window.__ModuleLoader__.load({
       const [mode,setMode]=useState("both"),[language,setLanguage]=useState("自动检测"),[scope,setScope]=useState("");
       const [status,setStatus]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
       const [rules,setRules]=useState(null);
-      const [reviewMode,setReviewMode]=useState("full");
       const alive=useRef(true);
       const call=(op,args={})=>api.call(sessionId,op,args);
       const running=status?.status==="running";
@@ -274,11 +268,11 @@ window.__ModuleLoader__.load({
           h("div",{className:"yh-pair"},field("提取内容",h("select",{disabled,value:mode,onChange:e=>setMode(e.target.value)},
             option("term","术语"),option("nontrans","非译元素"),option("both","术语与非译元素"))),
             field("原文语种",h("input",{disabled,value:language,onChange:e=>setLanguage(e.target.value)}))),
-          mode!=="nontrans"&&reviewChoice(reviewMode,setReviewMode,disabled),
+          mode!=="nontrans"&&meta("术语提取完成后会自动复核术语价值和分类，再导出结果。"),
           mode!=="nontrans"&&field("术语收录范围（选填）",h("textarea",{disabled,value:scope,onChange:e=>setScope(e.target.value)})),
           actions(button("开始批量提取",()=>advance(async()=>{
             setStatus(await call("classic_start",{path:path.trim(),headers:[...new Set(requests.flatMap(f=>f.headers))],
-              language:language.trim(),scope:scope.trim(),mode,reviewMode,files:requests}));
+              language:language.trim(),scope:scope.trim(),mode,files:requests}));
           }),disabled||!requests.length,true)))),
         status&&status.status!=="empty"&&h("section",null,h("h2",null,labels[status.status]||status.status),
           status.total>0&&h("progress",{value:Number(status.progress)||0,max:Number(status.total),style:{width:"100%"}}),

@@ -74,9 +74,8 @@ def test_consistency_sampling_expansion_and_auto_budget():
             assert term_review.plan(db,[(1,text,"",{},1,"表一")],"auto")["mode"] == expected
 
 
-@pytest.mark.parametrize(("preferences","expected"), [({}, "full"), ({"reviewMode":"focused"}, "focused"),
-                                                      ({"reviewMode":"auto"}, "focused")])
-def test_large_export_review_preference(tmp_path, monkeypatch, preferences, expected):
+@pytest.mark.parametrize("preferences", [{}, {"reviewMode":"focused"}, {"reviewMode":"auto"}])
+def test_large_export_review_is_always_full(tmp_path, monkeypatch, preferences):
     monkeypatch.setenv("LOCALAPPDATA",str(tmp_path/"state"))
     (tmp_path/"样例.csv").write_text("原文\n"+"\n".join("前往第"+str(i)+"座采石场，登记委托后等待出发。" for i in range(160)),encoding="utf8")
     def call(op, **args):
@@ -87,11 +86,8 @@ def test_large_export_review_preference(tmp_path, monkeypatch, preferences, expe
         chunk = call("batch", **task, limit=50)
         current = call("commit", **task, offset=chunk["offset"], terms=[])
     review = call("finish", **task)["review"]
-    assert review["mode"] == expected
-    if expected == "full":
-        assert review["planned"] == review["total"] == 160
-    else:
-        assert review["planned"] < review["total"]
+    assert review["mode"] == "full"
+    assert review["planned"] == review["total"] == 0
 
 
 def test_paid_failed_reply_does_not_export_or_double_apply(tmp_path,monkeypatch):

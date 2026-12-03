@@ -433,9 +433,8 @@ window.__ModuleLoader__.load({
       return h(InputOptions,{...context,key:context.project.sessionId});
     }
     const extractionModes={term:"术语",nontrans:"非译元素",both:"术语和非译元素"};
-    const optionLabels={extractionMode:"提取内容",reviewIntensity:"审校强度",sourceLanguage:"源语言",targetLanguage:"目标语言",tb:"术语库",tm:"记忆库",reviewMode:"导出前复核"};
+    const optionLabels={extractionMode:"提取内容",reviewIntensity:"审校强度",sourceLanguage:"源语言",targetLanguage:"目标语言",tb:"术语库",tm:"记忆库"};
     const commonLanguages=["简体中文","繁体中文","英语","日语","韩语","法语","德语","西班牙语","葡萄牙语（巴西）","葡萄牙语（葡萄牙）","意大利语","俄语"];
-    const reviewModes={full:"全量",focused:"重点",auto:"自动"};
     function ReviewLibraryAccount({rpc,sessionId,onChanged}){
       const [account,setAccount]=useState(null),[user,setUser]=useState(""),[password,setPassword]=useState("");
       const [busy,setBusy]=useState(false),[error,setError]=useState("");
@@ -535,7 +534,7 @@ window.__ModuleLoader__.load({
           .catch(e=>{if(active){setCatalog([]);setError(e.message)}});
         return ()=>{active=false};
       },[source,field,api,project.module,project.sessionId,catalogRevision]);
-      function value(k){return resources[k]||(k==="extractionMode"?"term":k==="reviewMode"?"full":k==="reviewIntensity"?"中":"")}
+      function value(k){return resources[k]||(k==="extractionMode"?"term":k==="reviewIntensity"?"中":"")}
       function open(k){
         setDraft(value(k));setCustom(resources.reviewCustom||"");setQuery("");setItems([]);setError("");
         setRemote(JSON.parse(resources[k==="tb"?"remoteTB":"remoteTM"]||"[]"));setRemoteChanged(false);setLimit(60);setCatalog(null);setSource("memoq");setField(k)
@@ -551,13 +550,12 @@ window.__ModuleLoader__.load({
         }catch(e){setError(e.message)}finally{setBusy(false)}
       }
       const library=field==="tb"||field==="tm";
-      const choices=field==="extractionMode"?Object.entries(extractionModes):field==="reviewMode"?Object.entries(reviewModes):field==="reviewIntensity"?
+      const choices=field==="extractionMode"?Object.entries(extractionModes):field==="reviewIntensity"?
         [["轻","轻 · 仅看低错"],["中","中 · 检查语义偏差"],["高","高 · 包含表达优化"],["自定义","自定义"]]:null;
-      const keys=project.module==="translate"?["sourceLanguage","targetLanguage"]:project.module==="review"?["reviewIntensity","sourceLanguage","targetLanguage","tb","tm"]:["extractionMode","sourceLanguage","tb","reviewMode"];
+      const keys=project.module==="translate"?["sourceLanguage","targetLanguage"]:project.module==="review"?["reviewIntensity","sourceLanguage","targetLanguage","tb","tm"]:["extractionMode","sourceLanguage","tb"];
       const localAllowed=project.module==="review";
       function optionCaption(k){
         if(k==="extractionMode")return extractionModes[value(k)];
-        if(k==="reviewMode")return reviewModes[value(k)];
         if(k==="tb"||k==="tm"){
           const selected=JSON.parse(resources[k==="tb"?"remoteTB":"remoteTM"]||"[]");
           const names=[...(value(k)?[value(k).split(/[\\/]/).pop()]:[]),...selected.map(r=>r.name)];

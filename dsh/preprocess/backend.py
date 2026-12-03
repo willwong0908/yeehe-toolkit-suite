@@ -288,9 +288,7 @@ def snapshot(workspace, db, meta):
 
 
 def confirm(request, db, meta, workspace):
-    preference = request.get("reviewMode", "full")
-    if preference not in ("auto", "focused", "full"):
-        raise ValueError("请选择有效的复核方式")
+    preference = "full"
     scope = required_text(request, "scope")
     if ILLEGAL_CHARACTERS_RE.search(scope) or len(scope) > 32767:
         raise ValueError("提取范围包含 Excel 不支持的字符或超出单元格长度")
@@ -463,7 +461,7 @@ def review_step(request, workspace, db, meta):
 
 def review_metrics(stats):
     return [("复核方式", "全量" if stats["mode"] == "full" else "重点"),
-                        ("去重原文条数",stats["total"]), ("实际复核条数",stats["checked"]),
+                        ("含术语的待复核条数",stats["total"]), ("实际复核条数",stats["checked"]),
                         ("复核覆盖原始行数",stats["coveredRows"]), ("扩查条数",stats["planned"]-stats["initialPlanned"]),
                         ("补入",stats["added"]), ("移除",stats["removed"]), ("改分类",stats["reclassified"]),
                         ("已记录输入 token",stats["promptTokens"]), ("已记录输出 token",stats["completionTokens"]),
