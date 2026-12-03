@@ -118,17 +118,18 @@ test("mapping and selection protect source, duplicates and existing translations
 })
 
 const pyPath=fileURLToPath(new URL("./workbook.py",import.meta.url))
-const asset=fileURLToPath(new URL("./雾港灯会.xlsx",import.meta.url))
 const run=(args,body)=>spawnSync(process.env.PYTHON||"python",[pyPath,...args],{
   encoding:"utf8",input:body?JSON.stringify(body):undefined,env:{...process.env,PYTHONUTF8:"1"},
 })
-test("an actual Excel can be inspected, copied, filled, reopened and left intact on failed export",()=>{
+test("a generated Excel can be inspected, filled, reopened and left intact on failed export",()=>{
   const dir=mkdtempSync(join(tmpdir(),"yh-translation-test-"))
-  const copy=join(dir,"模拟输入.xlsx"),out=join(dir,"译文.xlsx")
+  const copy=join(dir,"模拟输入.xlsx"),again=join(dir,"再次生成.xlsx"),out=join(dir,"译文.xlsx")
   try {
-    const sample=run(["sample","--output",copy])
+    const sample=run(["sample","--output",copy],{workbook})
     assert.equal(sample.status,0,sample.stderr)
-    assert.deepEqual(readFileSync(copy),readFileSync(asset))
+    const repeat=run(["sample","--output",again],{workbook})
+    assert.equal(repeat.status,0,repeat.stderr)
+    assert.deepEqual(readFileSync(again),readFileSync(copy))
     const readSample=run(["inspect","--input",copy])
     assert.equal(readSample.status,0,readSample.stderr)
     const input=JSON.parse(readSample.stdout)
@@ -136,7 +137,7 @@ test("an actual Excel can be inspected, copied, filled, reopened and left intact
     assert.deepEqual(input.headers,workbook.columns.map(x=>x.label))
     assert.deepEqual(input.rows,workbook.rows.map(x=>Object.values(x.cells)))
     const model=translate(applyFeedback(trial(bilingual(createState())),"对白更口语"))
-    const exp=run(["export","--output",out],{results:model.results})
+    const exp=run(["export","--output",out],{workbook,results:model.results})
     assert.equal(exp.status,0,exp.stderr)
     const readResult=run(["inspect","--input",out])
     assert.equal(readResult.status,0,readResult.stderr)
@@ -145,9 +146,9 @@ test("an actual Excel can be inspected, copied, filled, reopened and left intact
     for(const r of model.results) expected[r.row-2][r.column==="D"?3:4]=r.target
     assert.deepEqual(written.rows,expected)
     const previous=readFileSync(out)
-    const invalid=run(["export","--output",out],{results:[{row:2,column:"C",target:"覆盖",status:"translated"}]})
+    const invalid=run(["export","--output",out],{workbook,results:[{row:2,column:"C",target:"覆盖",status:"translated"}]})
     assert.notEqual(invalid.status,0)
     assert.deepEqual(readFileSync(out),previous)
-    assert.deepEqual(readFileSync(copy),readFileSync(asset))
+    assert.deepEqual(readFileSync(copy),readFileSync(again))
   } finally { rmSync(dir,{recursive:true,force:true}) }
 })
