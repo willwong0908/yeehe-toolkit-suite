@@ -27,10 +27,12 @@ export function createActivity() {
       try { return await operation() }
       finally { set(token, false) }
     },
+    // Current clients use one immediate snapshot. Bound the wait for older
+    // renderers, so DSH's 10s install lock can drain their admitted requests.
     read(previous, signal) {
       if (previous !== revision || signal.aborted) return snapshot()
       return new Promise(resolve => {
-        const timer = setTimeout(wake, 20000)
+        const timer = setTimeout(wake, 2000)
         function wake() {
           clearTimeout(timer)
           readers.delete(wake)

@@ -566,18 +566,18 @@ window.__ModuleLoader__.load({
       const stop=list.subscribe(update)
       update()
       async function watch(){
-        let revision=null
-        while(!life.signal.aborted){
-          try{
-            const reply=await ctx.connection.rpc.call('/api','yeehe/workbench',{op:'activity',revision},life.signal)
-            if(life.signal.aborted)return
-            if(!reply.ok||typeof reply.value?.running!=='boolean')throw Error('activity unavailable')
-            revision=reply.value.revision;toolRunning=reply.value.running;update()
-          }catch{
-            if(life.signal.aborted)return
-            toolRunning=false;update();retry=setTimeout(watch,2500);return
-          }
+        try{
+          const reply=await ctx.connection.rpc.call('/api','yeehe/workbench',{op:'activity'},life.signal)
+          if(life.signal.aborted)return
+          if(!reply.ok||typeof reply.value?.running!=='boolean')throw Error('activity unavailable')
+          toolRunning=reply.value.running;update()
+        }catch{
+          if(life.signal.aborted)return
+          toolRunning=false;update()
         }
+        // Leave no idle activity request open while the update coordinator
+        // waits for admitted requests to finish.
+        if(!life.signal.aborted)retry=setTimeout(watch,2500)
       }
       watch()
       return {current:()=>busy,subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn)},
