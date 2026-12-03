@@ -163,6 +163,12 @@ def publish(worker_url: str, token: str, manifest: dict) -> None:
     for key, expected in manifest.items():
         if key == "patch":
             expected = {k: v for k, v in expected.items() if k != "mirror_verification"}
+        if key == "patches":
+            expected = [{k: v for k, v in p.items() if k != "mirror_verification"} for p in expected]
+            # The service also retains verified entries from older releases.
+            if any(p not in public.get("patches", []) for p in expected):
+                raise RuntimeError("Published manifest does not contain every submitted patch.")
+            continue
         if key not in {"published_at", "mirror_verification"} and public.get(key) != expected:
             raise RuntimeError(f"Published manifest differs at {key}. Check the public feed.")
 
@@ -178,6 +184,8 @@ def main(argv: list[str]) -> None:
     mirror.add_argument("--atomgit-repo", help="Upload the installer to the release in this AtomGit OWNER/REPO.")
     parser.add_argument("--worker-url", default=DEFAULT_WORKER_URL)
     parser.add_argument("--patch", type=Path, help="Optional verified differential ZIP on the same release.")
+    parser.add_argument("--additional-patch", type=Path, action="append", default=[],
+                        help="Additional verified patch to this release. Repeat for multiple source versions.")
     parser.add_argument("--patch-mirror-url", help="Existing permanently downloadable patch mirror.")
     parser.add_argument("--dry-run", action="store_true", help="Read and verify existing downloads, then print the manifest.")
     args = parser.parse_args(argv)
@@ -185,6 +193,8 @@ def main(argv: list[str]) -> None:
         parser.error("--dry-run accepts --mirror-url for an existing mirror. --atomgit-repo uploads an asset.")
     if args.patch_mirror_url and (not args.patch or args.atomgit_repo):
         parser.error("--patch-mirror-url requires --patch and cannot be combined with --atomgit-repo.")
+    if args.additional_patch and not args.atomgit_repo:
+        parser.error("--additional-patch requires --atomgit-repo for verified domestic uploads.")
     token = os.environ.get(DEFAULT_TOKEN_ENV, "").strip()
     if not args.dry_run and not token:
         raise ValueError(f"Set {DEFAULT_TOKEN_ENV} to publish.")
@@ -202,6 +212,12 @@ def main(argv: list[str]) -> None:
         if args.atomgit_repo:
             patch_mirror = mirror_asset(args.atomgit_repo, args.tag, args.patch, manifest["release_notes"], atomgit_token)
         manifest["patch"] = verified_patch(manifest, args.repo, args.tag, args.patch, patch_mirror)
+    if args.additional_patch:
+        manifest["patches"] = []
+        for additional in args.additional_patch:
+            patch_mirror = mirror_asset(args.atomgit_repo, args.tag, additional, manifest["release_notes"], atomgit_token)
+            value = verified_patch(manifest, args.repo, args.tag, additional, patch_mirror)
+            manifest["patches"].append({**value, "to_version": "v" + TAG.fullmatch(args.tag)[1]})
     if not args.dry_run:
         publish(args.worker_url, token, manifest)
     print(json.dumps(manifest, indent=2, ensure_ascii=False))

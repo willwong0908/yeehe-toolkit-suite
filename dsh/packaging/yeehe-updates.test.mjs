@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { parseRelease, UPDATE_FEED, YeeheUpdates } from './yeehe-updates.mjs'
+import { parseRelease, patchChain, UPDATE_FEED, YeeheUpdates } from './yeehe-updates.mjs'
 
 const payload = Buffer.from('MZ mock installer content')
 const release = {
@@ -14,6 +14,24 @@ const release = {
   download_url: 'https://atomgit.com/example/project/releases/test.exe',
   fallback_download_url: 'https://github.com/example/project/releases/download/test/test.exe',
 }
+
+test('finds a complete lowest-byte chain and hands it off once', async t => {
+  const bodies=[Buffer.from('first'),Buffer.from('second')]
+  const entries=bodies.map((body,i)=>({format:'yeehe-patch-v1',from_version:'v3.0.'+i,
+    to_version:'v3.0.'+(i+1),size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex'),
+    download_url:'https://atomgit.com/'+i,fallback_download_url:'https://github.com/'+i}))
+  const manifest={...release,latest_version:'v3.0.2',patches:entries}
+  const calls=[]
+  const app=await updater(t,async url=>url===UPDATE_FEED?Response.json(manifest):new Response(bodies[Number(url.at(-1))]),{
+    install:()=>assert.fail('expected patch chain'),
+    patch:{check:async(path,hash,to)=>calls.push(['check',to]),installChain:async steps=>calls.push(['chain',steps.map(s=>s.to)])},
+  })
+  const state=await app.checkForUpdates()
+  assert.equal(patchChain(app.release,'2.9.0').length,0)
+  await app.downloadUpdate(state.cancellationToken)
+  await app.quitAndInstall()
+  assert.deepEqual(calls,[['check','3.0.1'],['chain',['3.0.1','3.0.2']]])
+})
 
 async function updater(t, fetch, extra) {
   const directory = await mkdtemp(join(tmpdir(), 'yeehe-update-test-'))
@@ -55,6 +73,7 @@ test('new release uses a verified fallback after a corrupted mirror and reports 
   const result = await app.checkForUpdates()
   assert.equal(result.isUpdateAvailable, true)
   assert.equal(app.release.notes, '测试更新说明')
+  await assert.rejects(app.downloadUpdate(result.cancellationToken), /没有通往最新版的完整补丁路径/)
   await app.downloadUpdate(result.cancellationToken)
   assert.deepEqual(requests, [UPDATE_FEED, release.download_url, release.fallback_download_url])
   assert.equal(progress.at(-1), 100)
@@ -73,6 +92,7 @@ test('new release uses a verified fallback after a corrupted mirror and reports 
 test('both download sources failing leave nothing executable', async t => {
   const app = await updater(t, async url => url === UPDATE_FEED ? Response.json(release) : new Response('bad'))
   const result = await app.checkForUpdates()
+  await assert.rejects(app.downloadUpdate(result.cancellationToken), /没有通往最新版的完整补丁路径/)
   await assert.rejects(app.downloadUpdate(result.cancellationToken), /校验失败/)
   assert.deepEqual(await readdir(app.directory), [])
 })
@@ -124,6 +144,7 @@ test('bad base or corrupt patch falls back without changing the release version'
     })
     if (scenario === 'previous-failure') await writeFile(app.patchFailure, JSON.stringify({hash:patch.sha256}))
     const state = await app.checkForUpdates()
+    await assert.rejects(app.downloadUpdate(state.cancellationToken), /重试将下载完整安装包/)
     await app.downloadUpdate(state.cancellationToken)
     await app.quitAndInstall()
     const expected = [UPDATE_FEED]

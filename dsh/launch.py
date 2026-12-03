@@ -340,6 +340,17 @@ def prepare_engine(base, runtime):
 
 def launch(prepare_only=False, reset_repairs=False):
     packaged = (ROOT / "package-build.json").is_file()
+    if packaged and not prepare_only:
+        installation = ROOT.parent.parent
+        if (installation / ".yeehe-update/chain.json").is_file():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("yeehe_update_chain", installation / "app/term_extractor_app/assistant_update_chain.py")
+            chain = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(chain)
+            try:
+                chain.run(installation, [], resume=True)
+            except Exception:
+                pass  # The updater records the failed patch and the desktop offers a full installer.
     default_data = Path(os.environ["LOCALAPPDATA"]) / "YeeheToolkit" / ("Assistant" if packaged else "DSH-Pilot")
     base = Path(os.environ.get("YEEHE_ASSISTANT_DATA") or default_data)
     home = base / "home"

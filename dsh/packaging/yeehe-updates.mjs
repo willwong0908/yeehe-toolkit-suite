@@ -41,7 +41,41 @@ export function parseRelease(value) {
       // Older or invalid patch metadata leaves the full installer usable.
     }
   }
+  release.patches = []
+  if (Array.isArray(value.patches)) {
+    for (const entry of value.patches.slice(0, 128)) {
+      if (entry?.format !== patchFormat || !versionPattern.test(entry.from_version) ||
+          !versionPattern.test(entry.to_version) || !/^[a-f0-9]{64}$/.test(entry.sha256) ||
+          !Number.isSafeInteger(entry.size_bytes) || entry.size_bytes <= 0 || entry.size_bytes >= release.size) continue
+      try {
+        const from=entry.from_version.replace(/^v/, ''), to=entry.to_version.replace(/^v/, '')
+        if (newer(to,from) && !newer(to,release.version))
+          release.patches.push({from,to,hash:entry.sha256,size:entry.size_bytes,
+            urls:[...new Set([entry.download_url,entry.fallback_download_url].map(httpsUrl))]})
+      } catch { /* Ignore invalid entries and retain the installer fallback. */ }
+    }
+  }
+  if (release.patch && !release.patches.some(p=>p.from===release.patch.from && p.to===release.version))
+    release.patches.push({...release.patch,to:release.version})
   return release
+}
+
+export function patchChain(release, version) {
+  const queue=[{version,steps:[],size:0}], best=new Map([[version,0]])
+  while (queue.length) {
+    queue.sort((a,b)=>a.size-b.size)
+    const current=queue.shift()
+    if (current.version===release.version) return current.steps
+    if (current.size!==best.get(current.version) || current.steps.length>=32) continue
+    for (const step of release.patches || []) {
+      if (step.from!==current.version) continue
+      const size=current.size+step.size
+      if (size>=release.size || size >= (best.get(step.to) ?? Infinity)) continue
+      best.set(step.to,size)
+      queue.push({version:step.to,steps:[...current.steps,step],size})
+    }
+  }
+  return []
 }
 
 function newer(candidate, current) {
@@ -111,6 +145,10 @@ export class YeeheUpdates extends EventEmitter {
     else {
       if (response.status !== 200) throw Error('译禾更新检查失败，HTTP ' + response.status)
       const release = parseRelease(await response.json())
+      if (release.version !== this.release?.version) {
+        this.fallbackNotice = false
+        this.rejectedPatch = undefined
+      }
       this.release = newer(release.version, this.version) ? release : undefined
     }
     const cancellation = new AbortController()
@@ -162,9 +200,27 @@ export class YeeheUpdates extends EventEmitter {
     if (!release) throw Error('请重新检查更新')
     await mkdir(this.directory, { recursive: true })
     this.selectedPatch = undefined
+    this.selectedChain = undefined
     const failure = await readFile(this.patchFailure, 'utf8').then(JSON.parse).catch(() => null)
     const candidate = release.patch
-    if (this.patch && candidate?.from === this.version && candidate.hash !== failure?.hash &&
+    let fallbackReason = '当前版本没有通往最新版的完整补丁路径'
+    const chain = this.patch?.installChain ? patchChain(release,this.version) : []
+    if (chain.length && !chain.some(step=>step.hash===failure?.hash || step.hash===this.rejectedPatch)) {
+      try {
+        for (const step of chain) {
+          step.file=join(this.directory,'patch-'+step.hash+'.zip')
+          await this.downloadAsset(step,step.file,token.signal)
+        }
+        await this.patch.check(chain[0].file,chain[0].hash,chain[0].to,token.signal)
+        token.signal.throwIfAborted()
+        this.selectedChain=chain
+      } catch (error) {
+        if (token.signal.aborted) throw error
+        this.rejectedPatch=chain[0].hash
+        fallbackReason='连续补丁下载或校验失败'
+      }
+    }
+    if (!this.selectedChain && this.patch && candidate?.from === this.version && candidate.hash !== failure?.hash &&
         candidate.hash !== this.rejectedPatch) {
       try {
         await this.downloadAsset(candidate, this.patchFile, token.signal)
@@ -174,9 +230,17 @@ export class YeeheUpdates extends EventEmitter {
       } catch (error) {
         if (token.signal.aborted) throw error
         this.rejectedPatch = candidate.hash
+        fallbackReason='补丁下载或基础文件校验失败'
       }
     }
-    if (!this.selectedPatch) await this.downloadAsset(release, this.installer, token.signal)
+    if (!this.selectedPatch && !this.selectedChain) {
+      if (!this.fallbackNotice) {
+        this.fallbackNotice=true
+        const reason=failure?.reason ? '上次补丁应用失败：'+String(failure.reason).slice(0,150) : fallbackReason
+        throw Error(reason+'。重试将下载完整安装包并更新到当前目录。')
+      }
+      await this.downloadAsset(release, this.installer, token.signal)
+    }
     this.emit('update-downloaded', { version: release.version })
   }
 
@@ -197,6 +261,17 @@ export class YeeheUpdates extends EventEmitter {
   }
 
   async quitAndInstall() {
+    if (this.selectedChain) {
+      try {
+        for (const step of this.selectedChain)
+          if (!await matchesRelease(step.file,step)) throw Error('补丁文件已变更')
+        return await this.patch.installChain(this.selectedChain)
+      } catch {
+        this.rejectedPatch=this.selectedChain[0].hash
+        this.selectedChain=undefined
+        throw Object.assign(Error('补丁无法启动，请重试以下载完整安装包'), {code:'YEEHE_INSTALLER_CHANGED'})
+      }
+    }
     if (this.selectedPatch) {
       const { hash } = this.selectedPatch
       try {

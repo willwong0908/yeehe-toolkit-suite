@@ -102,6 +102,10 @@ Section "安装译禾小助手"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YeeheAssistant" "DisplayIcon" "$INSTDIR\译禾小助手.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YeeheAssistant" "UninstallString" '"$INSTDIR\卸载译禾小助手.exe"'
   done:
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  IfErrors +2
+  Exec '"$INSTDIR\译禾小助手.exe"'
 SectionEnd
 
 Section "Uninstall"

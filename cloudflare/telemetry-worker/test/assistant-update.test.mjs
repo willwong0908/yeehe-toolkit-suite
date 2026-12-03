@@ -70,4 +70,7 @@ test("assistant feed is independent, authenticated, validated and metadata only"
   const concurrent = await Promise.all([save(withVersion("v3.1.0")), save(withVersion("v3.9.0"))]);
   assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 409]);
   assert.equal((await save(withVersion("v3.10.0"))).status, 200);
+  const after = await (await get("/assistant-update")).json();
+  assert.deepEqual(after.patches, [{...patch, to_version:"v3.0.0"}]);
+  assert.equal((await save({...withVersion("v3.10.0"),patches:[{...patch,to_version:"v3.0.0",sha256:"b".repeat(64)}]})).status,409);
 });

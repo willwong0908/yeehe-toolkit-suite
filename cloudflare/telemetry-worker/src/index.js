@@ -1168,11 +1168,28 @@ function assistantUpdateManifest(body) {
     patch = { format: candidate.format, from_version: candidate.from_version,
       ...assistantAsset(candidate, latest_version, ".zip") };
   }
+  let patches;
+  if (body.patches !== undefined) {
+    if (!Array.isArray(body.patches) || body.patches.length > 128) throw new Error("Invalid assistant patch list.");
+    const pairs = new Set();
+    patches = body.patches.map(candidate => {
+      if (candidate?.format !== "yeehe-patch-v1" || !assistantVersion.test(candidate.from_version) ||
+          !assistantVersion.test(candidate.to_version) ||
+          compareAssistantVersion(candidate.from_version, candidate.to_version) >= 0 ||
+          compareAssistantVersion(candidate.to_version, latest_version) > 0 ||
+          candidate.size_bytes >= installer.size_bytes) throw new Error("Invalid assistant patch.");
+      const pair = candidate.from_version + "/" + candidate.to_version;
+      if (pairs.has(pair)) throw new Error("Duplicate assistant patch.");
+      pairs.add(pair);
+      return { format: candidate.format, from_version: candidate.from_version, to_version: candidate.to_version,
+        ...assistantAsset(candidate, candidate.to_version, ".zip") };
+    });
+  }
   const publishedAt = Date.parse(body.published_at);
   if (!Number.isFinite(publishedAt) || typeof body.release_notes !== "string") {
     throw new Error("Invalid release metadata.");
   }
-  return { product, platform, latest_version, ...installer, ...(patch ? { patch } : {}),
+  return { product, platform, latest_version, ...installer, ...(patch ? { patch } : {}), ...(patches ? { patches } : {}),
     release_notes: body.release_notes, published_at: new Date(publishedAt).toISOString(),
     updated_at: utcNow() };
 }
@@ -1193,6 +1210,19 @@ async function saveAssistantUpdate(env, manifest) {
          old.patch.size_bytes !== manifest.patch.size_bytes)) {
       return jsonResponse({ ok: false, message: "Changed patch bytes require a new version." }, 409);
     }
+    const history = [...(old.patches || [])];
+    if (old.patch && !history.some(p => p.from_version === old.patch.from_version && p.to_version === old.latest_version))
+      history.push({ ...old.patch, to_version: old.latest_version });
+    const combined = [...(manifest.patches || [])];
+    for (const previous of history) {
+      const next = combined.find(p => p.from_version === previous.from_version && p.to_version === previous.to_version);
+      if (next && (next.sha256 !== previous.sha256 || next.size_bytes !== previous.size_bytes))
+        return jsonResponse({ ok: false, message: "Changed patch bytes require a new version." }, 409);
+      if (!next) combined.push(previous);
+    }
+    if (combined.length > 128)
+      return jsonResponse({ ok: false, message: "Assistant patch history exceeds its limit." }, 409);
+    if (combined.length) manifest.patches = combined;
   }
   const result = await env.DB.prepare(
     `INSERT INTO worker_state (key, value, updated_at) VALUES (?, ?, ?)

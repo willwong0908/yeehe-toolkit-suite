@@ -47,12 +47,17 @@ export function brandUpdates(main, version, one) {
 					{signal, timeout: 45000, windowsHide: true}, error => error ? reject(error) : resolve());
 			}),
 			install: (file, hash, target) => startInstaller(join(patchPython, "pythonw.exe"),
-				[...patchArgs("apply", file, hash, target), String(process.pid)], {windowsHide: true})
+				[...patchArgs("apply", file, hash, target), String(process.pid)], {windowsHide: true}),
+			installChain: steps => startInstaller(join(patchPython, "pythonw.exe"),
+				["-I", "-X", "utf8", join(updateRoot, "app", "term_extractor_app", "assistant_update_chain.py"),
+				updateRoot, JSON.stringify(steps), String(process.pid)],
+				{windowsHide: true})
 		} : undefined,
 		install: async installer => {
 			const root = updateRoot;
 			const args = [];
 			if (existsSync(join(root, "译禾小助手.exe"))) {
+				args.push("/S", "/UPDATE");
 				if (!existsSync(join(process.resourcesPath, "yeehe-shortcuts.txt"))) args.push("/PORTABLE");
 				// NSIS consumes the final /D= argument through the end of the command line.
 				args.push("/D=" + root);
