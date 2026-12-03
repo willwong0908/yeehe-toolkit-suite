@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -97,6 +98,22 @@ class AssistantReleaseTests(unittest.TestCase):
             release.publish("https://worker.example", "test", {"latest_version": "v3.0.0"})
         self.assertEqual([c.get_header("User-agent") for c in calls], [release.USER_AGENT] * 2)
         self.assertIsNone(calls[1].get_header("Authorization"))
+
+    def test_patch_downloads_are_verified_and_bound_to_release(self):
+        delta = self.installer.with_name("assistant-2.9.0-to-3.0.0.zip")
+        with zipfile.ZipFile(delta, "w") as archive:
+            archive.writestr("patch.json", json.dumps(
+                {"format": "yeehe-patch-v1", "from": "2.9.0", "to": "3.0.0"}))
+        content = delta.read_bytes()
+        manifest = {"size_bytes": len(self.payload)}
+        mirror = "https://atomgit.com/example/release/patch.zip"
+        with self.open_downloads(iter([content, content])):
+            patch = release.verified_patch(manifest, "org/repo", self.tag, delta, mirror)
+        self.assertEqual(patch["from_version"], "v2.9.0")
+        self.assertEqual(patch["download_url"], mirror)
+        self.assertEqual(patch["mirror_verification"]["sha256"], hashlib.sha256(content).hexdigest())
+        with self.assertRaises(ValueError):
+            release.verified_patch(manifest, "org/repo", "assistant-v3.0.1", delta)
 
 
 if __name__ == "__main__":

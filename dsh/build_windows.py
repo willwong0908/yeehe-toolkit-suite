@@ -1,6 +1,7 @@
 """Build the offline x64 installer from the signed upstream desktop release and local plugins."""
 import argparse
 import base64
+import csv
 import hashlib
 import json
 import os
@@ -89,6 +90,16 @@ def engine_dependencies(app):
     scripts = app / "engine-packages/Scripts"
     if scripts.is_dir():
         shutil.rmtree(scripts)
+    # pip records generated command entrypoints before they are removed.
+    # Drop those stale rows so identical wheels build identical runtime trees.
+    for record in (app / "engine-packages").glob("*.dist-info/RECORD"):
+        with record.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.reader(stream))
+        keep = [row for row in rows if row and not row[0].replace("\\", "/").lower().startswith(
+            ("../../bin/", "../../scripts/", "bin/", "scripts/"))]
+        if keep != rows:
+            with record.open("w", encoding="utf-8", newline="") as stream:
+                csv.writer(stream).writerows(keep)
 
 
 def legacy_files(app):
@@ -153,6 +164,8 @@ def build(output, fixture=False):
         stage = Path(temp)
         app = stage / "app"
         (app / "dsh").mkdir(parents=True)
+        (app / "update").mkdir()
+        shutil.copyfile(PACKAGING / "assistant_patch.py", app / "update/assistant_patch.py")
         shutil.copyfile(ROOT / "launch.py", app / "dsh/launch.py")
         shutil.copyfile(ROOT / "local_repairs.py", app / "dsh/local_repairs.py")
         shutil.copyfile(PACKAGING / "LICENSE-DeepSeek.txt", app / "LICENSE-DeepSeek.txt")
@@ -164,7 +177,11 @@ def build(output, fixture=False):
         common = [str(nsis), "/V2", "/INPUTCHARSET", "UTF8", "/DPRODUCT_VERSION=" + APP_VERSION,
                   "/DAPP_ICON=" + str(BIRD_ICO),
                   "/DLAUNCHER=" + str(launcher)]
-        subprocess.run([*common, str(PACKAGING / "launcher.nsi")], check=True)
+        # The launcher owns startup recovery and must remain runnable while a
+        # patch is restored. Its file version tracks the launcher, not the app.
+        launcher_args = [arg if not arg.startswith("/DPRODUCT_VERSION=") else "/DPRODUCT_VERSION=1.0.0"
+                         for arg in common]
+        subprocess.run([*launcher_args, str(PACKAGING / "launcher.nsi")], check=True)
         # Build to a temporary output; an interrupted rebuild preserves the last usable package.
         draft = stage / "installer.exe"
         subprocess.run([*common, "/DOUTPUT=" + str(draft), "/DSTAGE=" + str(stage),

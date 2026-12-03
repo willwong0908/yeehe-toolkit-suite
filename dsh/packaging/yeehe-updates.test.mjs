@@ -77,6 +77,63 @@ test('both download sources failing leave nothing executable', async t => {
   assert.deepEqual(await readdir(app.directory), [])
 })
 
+test('exact-version patch is preferred and can hand off without the installer', async t => {
+  const delta = Buffer.from('PK fixture')
+  const patch = { format:'yeehe-patch-v1', from_version:'v3.0.0', size_bytes:delta.length,
+    sha256:createHash('sha256').update(delta).digest('hex'),
+    download_url:'https://atomgit.com/example/releases/patch.zip',
+    fallback_download_url:'https://github.com/example/releases/patch.zip' }
+  const calls = []
+  const app = await updater(t, async url => {
+    calls.push(url)
+    return url === UPDATE_FEED ? Response.json({...release, patch}) : new Response(delta)
+  }, {
+    install: () => assert.fail('unexpected full installer'),
+    patch: {
+      check: async (path, hash, version) => {
+        assert.deepEqual(await readFile(path), delta)
+        assert.equal(hash, patch.sha256)
+        assert.equal(version, '3.0.1')
+      },
+      install: async () => calls.push('handoff'),
+    }
+  })
+  const state = await app.checkForUpdates()
+  await app.downloadUpdate(state.cancellationToken)
+  await app.quitAndInstall()
+  assert.deepEqual(calls, [UPDATE_FEED, patch.download_url, 'handoff'])
+})
+
+test('bad base or corrupt patch falls back without changing the release version', async t => {
+  const delta = Buffer.from('PK fixture')
+  const patch = { format:'yeehe-patch-v1', from_version:'v3.0.0', size_bytes:delta.length,
+    sha256:createHash('sha256').update(delta).digest('hex'),
+    download_url:'https://atomgit.com/example/releases/patch.zip',
+    fallback_download_url:'https://github.com/example/releases/patch.zip' }
+  for (const scenario of ['base', 'corrupt', 'different-version', 'previous-failure']) {
+    const requests = []
+    const app = await updater(t, async url => {
+      requests.push(url)
+      if (url === UPDATE_FEED) return Response.json({...release,patch:{...patch,
+        from_version:scenario === 'different-version' ? 'v2.9.0' : patch.from_version}})
+      if (url === release.download_url) return new Response(payload)
+      return new Response(scenario === 'corrupt' ? 'bad' : delta)
+    }, {
+      install: async path => assert.deepEqual(await readFile(path), payload),
+      patch: {check:async()=>{throw Error('different ASAR')},install:()=>assert.fail()},
+    })
+    if (scenario === 'previous-failure') await writeFile(app.patchFailure, JSON.stringify({hash:patch.sha256}))
+    const state = await app.checkForUpdates()
+    await app.downloadUpdate(state.cancellationToken)
+    await app.quitAndInstall()
+    const expected = [UPDATE_FEED]
+    if (scenario === 'base' || scenario === 'corrupt') expected.push(patch.download_url)
+    if (scenario === 'corrupt') expected.push(patch.fallback_download_url)
+    expected.push(release.download_url)
+    assert.deepEqual(requests, expected, scenario)
+  }
+})
+
 test('remind later and skip persist independently of checks for the next version', async t => {
   let now = 1000
   const fetch = async () => Response.json(release)

@@ -14,6 +14,13 @@ OutFile "${LAUNCHER}"
 Icon "${APP_ICON}"
 Section
   SetOutPath "$EXEDIR"
+  IfFileExists "$EXEDIR\.yeehe-update\lock" 0 launch
+  ExecWait '"$EXEDIR\runtime\resources\runtime\primary-runtime\dependencies\python\pythonw.exe" -I -X utf8 "$EXEDIR\app\update\assistant_patch.py" recover "$EXEDIR"' $0
+  StrCmp $0 0 launch
+  MessageBox MB_OK|MB_ICONSTOP "无法恢复上次更新，请退出译禾小助手后重新运行完整安装包。"
+  SetErrorLevel 2
+  Goto done
+  launch:
   ClearErrors
   ${GetParameters} $0
   ${GetOptions} $0 "--reset-plugin-repairs" $1

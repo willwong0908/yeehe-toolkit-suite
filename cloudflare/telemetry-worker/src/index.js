@@ -1114,13 +1114,20 @@ function isAuthorizedAdminRequest(request, env) {
   return authorization === `Bearer ${expectedToken}`;
 }
 
-// The release publisher verifies both public downloads against the local installer.
-// D1 holds only the manifest. Installers never pass through this Worker.
-function assistantUpdateManifest(body) {
-  const { product, platform, latest_version, asset_name, size_bytes, sha256 } = body ?? {};
-  if (product !== "yeehe-assistant" || platform !== "win32-x64" ||
-      !/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(latest_version) ||
-      typeof asset_name !== "string" || !/^[^/\\\u0000-\u001f:<>|"?*]+\.exe$/i.test(asset_name) ||
+const assistantVersion = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+
+function compareAssistantVersion(a, b) {
+  const left = a.slice(1).split(".").map(BigInt);
+  const right = b.slice(1).split(".").map(BigInt);
+  const first = left.findIndex((part, index) => part !== right[index]);
+  return first < 0 ? 0 : left[first] < right[first] ? -1 : 1;
+}
+
+// D1 stores verified metadata. File downloads go directly to the release hosts.
+function assistantAsset(body, version, extension) {
+  const { asset_name, size_bytes, sha256 } = body;
+  if (typeof asset_name !== "string" || !/^[^/\\\u0000-\u001f:<>|"?*]+$/.test(asset_name) ||
+      !asset_name.toLowerCase().endsWith(extension) ||
       !Number.isSafeInteger(size_bytes) || size_bytes < 1 ||
       typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
     throw new Error("Invalid assistant installer identity, size or SHA-256.");
@@ -1135,7 +1142,7 @@ function assistantUpdateManifest(body) {
   const parts = source.pathname.split("/");
   if (source.host !== "github.com" || source.search || parts.length !== 7 || !parts[1] || !parts[2] ||
       parts[3] !== "releases" || parts[4] !== "download" ||
-      parts[5] !== `assistant-${latest_version}` || decodeURIComponent(parts[6]) !== asset_name) {
+      parts[5] !== `assistant-${version}` || decodeURIComponent(parts[6]) !== asset_name) {
     throw new Error("Fallback must be the matching GitHub assistant release asset.");
   }
   if (primary.href !== source.href &&
@@ -1143,27 +1150,48 @@ function assistantUpdateManifest(body) {
        body.mirror_verification?.size_bytes !== size_bytes || body.mirror_verification?.sha256 !== sha256)) {
     throw new Error("Missing matching mirror verification from the publisher.");
   }
+  return { asset_name, size_bytes, sha256, download_url: primary.href, fallback_download_url: source.href };
+}
+
+function assistantUpdateManifest(body) {
+  const { product, platform, latest_version } = body ?? {};
+  if (product !== "yeehe-assistant" || platform !== "win32-x64" || !assistantVersion.test(latest_version)) {
+    throw new Error("Invalid assistant release identity.");
+  }
+  const installer = assistantAsset(body, latest_version, ".exe");
+  let patch;
+  if (body.patch !== undefined) {
+    const candidate = body.patch;
+    if (candidate?.format !== "yeehe-patch-v1" || !assistantVersion.test(candidate.from_version) ||
+        compareAssistantVersion(candidate.from_version, latest_version) >= 0 ||
+        candidate.size_bytes >= installer.size_bytes) throw new Error("Invalid assistant patch.");
+    patch = { format: candidate.format, from_version: candidate.from_version,
+      ...assistantAsset(candidate, latest_version, ".zip") };
+  }
   const publishedAt = Date.parse(body.published_at);
   if (!Number.isFinite(publishedAt) || typeof body.release_notes !== "string") {
     throw new Error("Invalid release metadata.");
   }
-  return { product, platform, latest_version, asset_name, size_bytes, sha256,
+  return { product, platform, latest_version, ...installer, ...(patch ? { patch } : {}),
     release_notes: body.release_notes, published_at: new Date(publishedAt).toISOString(),
-    download_url: primary.href, fallback_download_url: source.href, updated_at: utcNow() };
+    updated_at: utcNow() };
 }
 
 async function saveAssistantUpdate(env, manifest) {
   const raw = await readState(env, STATE_ASSISTANT_UPDATE_INFO);
   if (raw) {
     const old = JSON.parse(raw);
-    const nextParts = manifest.latest_version.slice(1).split(".").map(BigInt);
-    const oldParts = old.latest_version.slice(1).split(".").map(BigInt);
-    const changed = nextParts.findIndex((part, index) => part !== oldParts[index]);
-    if (changed >= 0 && nextParts[changed] < oldParts[changed]) {
+    const changed = compareAssistantVersion(manifest.latest_version, old.latest_version);
+    if (changed < 0) {
       return jsonResponse({ ok: false, message: "A newer assistant version has already been announced." }, 409);
     }
-    if (changed === -1 && (old.sha256 !== manifest.sha256 || old.size_bytes !== manifest.size_bytes)) {
+    if (changed === 0 && (old.sha256 !== manifest.sha256 || old.size_bytes !== manifest.size_bytes)) {
       return jsonResponse({ ok: false, message: "Changed installer bytes require a new version." }, 409);
+    }
+    if (changed === 0 && old.patch && manifest.patch &&
+        (old.patch.sha256 !== manifest.patch.sha256 || old.patch.from_version !== manifest.patch.from_version ||
+         old.patch.size_bytes !== manifest.patch.size_bytes)) {
+      return jsonResponse({ ok: false, message: "Changed patch bytes require a new version." }, 409);
     }
   }
   const result = await env.DB.prepare(

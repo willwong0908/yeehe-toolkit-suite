@@ -8,6 +8,8 @@
 
 支持译禾更新的版本会在运行时检查新版本，也可以在「应用 → 检查译禾更新」或「设置 → 通用设置」手动检查。更新提醒中可查看日志，选择下载、稍后提醒或跳过该版本。客户端优先从已发布的国内镜像下载，失败时尝试 GitHub 备用地址，校验安装包后才允许安装。首次从仍使用 DSH 官方更新源的桌面版本迁移时，需要先安装一次带译禾更新功能的版本。
 
+支持补丁的安装版会优先下载适用于本机版本的补丁，替换文件后自动重启。基础文件或补丁校验失败时会使用完整安装包。替换中断时会在下次启动前恢复原文件。项目、配置和凭据仍保存在独立的用户数据目录。
+
 个人 Key 由官方 DSH 本地凭据服务存入 `%LOCALAPPDATA%\YeeheToolkit\Assistant\home\.credentials.yaml`，同一 Windows 用户可读取明文。分享工作区或反馈日志时请保留这份凭据文件在自己的电脑上。DeepSeek 在实际调用模型时验证 Key 的有效性。
 
 ## 试用术语提取
@@ -55,6 +57,13 @@
 
 构建机需要 Windows x64、Python 3.12 和 Pillow、Node.js 24、npm、7-Zip，以及项目根目录下的公开飞书网关配置与 CA 证书。从仓库根目录运行 `python dsh/build_windows.py`。脚本验证官方 Desktop 安装文件的 SHA-512，使用 Electron 的 ASAR 工具打包译禾欢迎页与桌面外壳，并对照原始档案核验全部 DSH 核心文件。脚本按每个插件的 `package.json.files` 收集发布文件，并从独立的 npm 与 Python 依赖树生成安装包。
 
-产物默认位于 `dist_clean/译禾小助手-0.1.3-内部测试-x64.exe`。构建结束后会输出完整路径、大小、SHA-256 和插件清单。`--output` 可指定其他产物路径。`--fixture` 供合成任务验收使用，此模式会关闭正式审校任务上报。构建时需要访问官方发行源和包管理器。用户安装时使用包内资源。
+产物默认位于 `dist_clean/译禾小助手-0.1.4-内部测试-x64.exe`。构建结束后会输出完整路径、大小、SHA-256 和插件清单。`--output` 可指定其他产物路径。`--fixture` 供合成任务验收使用，此模式会关闭正式审校任务上报。构建时需要访问官方发行源和包管理器。用户安装时使用包内资源。
+
+两版都支持补丁且 DSH 运行时、Python 依赖和更新助手一致时，可生成差分 ZIP。以已发布的基础安装包作为输入，保留目标版本完整安装包。将两份附件上传到目标 GitHub Release，再运行同步脚本。使用 `--atomgit-repo` 会同时镜像并校验两份附件。
+
+```powershell
+python scripts/build_assistant_patch.py --base $baseInstaller --target $installer --output $patch
+python scripts/sync_assistant_release.py --tag $tag --installer $installer --patch $patch --atomgit-repo WillWongz97/yeehe-assistant
+```
 
 每次发布译禾小助手更新时，先将本次构建对应的源码、版本号和更新日志提交并推送至项目的 GitHub 仓库，再用该提交创建 `assistant-v<版本号>` 发布标签。核对远端提交与标签一致后发布安装包并更新客户端下载入口。

@@ -49,6 +49,14 @@ Section "安装译禾小助手"
     SetErrorLevel 2
     Abort
   unpack:
+  IfFileExists "$INSTDIR\.yeehe-update\lock" 0 unpack_files
+  IfFileExists "$INSTDIR\app\update\assistant_patch.py" 0 unpack_files
+  ExecWait '"$INSTDIR\runtime\resources\runtime\primary-runtime\dependencies\python\pythonw.exe" -I -X utf8 "$INSTDIR\app\update\assistant_patch.py" recover "$INSTDIR"' $0
+  StrCmp $0 0 unpack_files
+  MessageBox MB_OK|MB_ICONSTOP "更新文件正在使用。请退出译禾小助手后重试安装。" /SD IDOK
+  SetErrorLevel 2
+  Abort
+  unpack_files:
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File "${SEVENZIP}\7z.exe"
@@ -107,6 +115,8 @@ Section "Uninstall"
   files:
   RMDir /r "$INSTDIR\runtime"
   RMDir /r "$INSTDIR\app"
+  Delete "$INSTDIR\.yeehe-update\lock"
+  RMDir "$INSTDIR\.yeehe-update"
   Delete "$INSTDIR\译禾小助手.exe"
   Delete "$INSTDIR\卸载译禾小助手.exe"
   RMDir "$INSTDIR"

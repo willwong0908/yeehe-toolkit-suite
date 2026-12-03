@@ -54,6 +54,14 @@ test("assistant feed is independent, authenticated, validated and metadata only"
   assert.equal(client.size_bytes, manifest.size_bytes);
   assert.equal(client.sha256, manifest.sha256);
   assert.ok(!("mirror_verification" in client));
+  const patchSource = source.replace("installer.exe", "patch.zip");
+  const patch = { format: "yeehe-patch-v1", from_version: "v2.9.0", asset_name: "patch.zip",
+    download_url: patchSource, fallback_download_url: patchSource, sha256: "a".repeat(64), size_bytes: 100 };
+  const patched = { ...manifest, patch };
+  assert.equal((await save(patched)).status, 200);
+  assert.deepEqual((await (await get("/assistant-update")).json()).patch, patch);
+  assert.equal((await save({ ...patched, patch: { ...patch, from_version: "v3.0.0" } })).status, 400);
+  assert.equal((await save({ ...patched, patch: { ...patch, sha256: "b".repeat(64) } })).status, 409);
   assert.equal((await (await get("/app-update")).json()).latest_version, "v2.3.3");
   const withVersion = (version) => {
     const url = source.replace("v3.0.0", version);

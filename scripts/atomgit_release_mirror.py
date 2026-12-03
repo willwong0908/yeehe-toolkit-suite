@@ -72,14 +72,20 @@ def _attachment_url(release, filename):
 
 
 def mirror_installer(repo: str, tag: str, installer: Path, notes: str, token: str) -> str:
+    if installer.suffix.lower() != ".exe":
+        raise ValueError("请选择有效的桌面安装包")
+    return mirror_asset(repo, tag, installer, notes, token)
+
+
+def mirror_asset(repo: str, tag: str, installer: Path, notes: str, token: str) -> str:
     """Return the candidate URL. The publisher must verify it anonymously before announcing it."""
     parts = repo.split("/")
     if len(parts) < 2 or any(not re.fullmatch(r"[\w.-]+", part) or part in (".", "..") for part in parts):
         raise ValueError("AtomGit 仓库应使用 owner/repo 格式")
     if not token.strip() or not re.fullmatch(r"assistant-v\d+\.\d+\.\d+", tag):
         raise ValueError("AtomGit 镜像需要 ATOMGIT_TOKEN 和译禾小助手正式版标签")
-    if not installer.is_file() or installer.suffix.lower() != ".exe" or not installer.stat().st_size:
-        raise ValueError("请选择有效的桌面安装包")
+    if not installer.is_file() or installer.suffix.lower() not in (".exe", ".zip") or not installer.stat().st_size:
+        raise ValueError("请选择有效的发布附件")
     owner = quote("/".join(parts[:-1]), safe="")
     base = f"https://api.atomgit.com/api/v5/repos/{owner}/{quote(parts[-1], safe='')}/releases"
     release_url = f"{base}/{tag}"

@@ -8,6 +8,8 @@ import { pipeline } from 'node:stream/promises'
 
 export const UPDATE_FEED = 'https://yeehe-telemetry.willwong0908.workers.dev/assistant-update'
 const reminderDelay = 24 * 60 * 60 * 1000
+const versionPattern = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+const patchFormat = 'yeehe-patch-v1'
 
 function httpsUrl(value) {
   const url = new URL(value)
@@ -17,16 +19,29 @@ function httpsUrl(value) {
 
 export function parseRelease(value) {
   if (value?.product !== 'yeehe-assistant' || value.platform !== 'win32-x64' ||
-      !/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value.latest_version) ||
+      !versionPattern.test(value.latest_version) ||
       typeof value.release_notes !== 'string' || typeof value.asset_name !== 'string' ||
       !/^[^/\\:*?"<>|\x00-\x1f]+\.exe$/i.test(value.asset_name) ||
       !Number.isSafeInteger(value.size_bytes) || value.size_bytes <= 0 ||
       !/^[a-f0-9]{64}$/.test(value.sha256)) throw Error('译禾更新清单无效')
-  return {
+  const release = {
     version: value.latest_version.replace(/^v/, ''), notes: value.release_notes,
     hash: value.sha256, size: value.size_bytes,
     urls: [...new Set([value.download_url, value.fallback_download_url].map(httpsUrl))],
   }
+  const patch = value.patch
+  if (patch?.format === patchFormat && typeof patch.from_version === 'string' &&
+      versionPattern.test(patch.from_version) && /^[a-f0-9]{64}$/.test(patch.sha256) &&
+      Number.isSafeInteger(patch.size_bytes) && patch.size_bytes > 0 && patch.size_bytes < release.size) {
+    try {
+      const from = patch.from_version.replace(/^v/, '')
+      if (newer(release.version, from)) release.patch = { from, hash: patch.sha256, size: patch.size_bytes,
+        urls: [...new Set([patch.download_url, patch.fallback_download_url].map(httpsUrl))] }
+    } catch {
+      // Older or invalid patch metadata leaves the full installer usable.
+    }
+  }
+  return release
 }
 
 function newer(candidate, current) {
@@ -52,15 +67,18 @@ async function matchesRelease(path, release) {
 // Transport for DSH's native update coordinator. The coordinator owns dialogs,
 // concurrent operations and the active-task/clean-host-shutdown handshake.
 export class YeeheUpdates extends EventEmitter {
-  constructor({ directory, version, fetch, install, now = Date.now }) {
+  constructor({ directory, version, fetch, install, patch, now = Date.now }) {
     super()
     this.directory = directory
     this.version = version
     this.fetch = fetch
     this.install = install
+    this.patch = patch
     this.now = now
     this.installer = join(directory, '译禾小助手更新.exe')
     this.preferences = join(directory, 'reminder.json')
+    this.patchFile = join(directory, 'assistant-patch.zip')
+    this.patchFailure = join(directory, 'patch-failed.json')
   }
 
   async initialize() {
@@ -143,23 +161,54 @@ export class YeeheUpdates extends EventEmitter {
     const release = this.release
     if (!release) throw Error('请重新检查更新')
     await mkdir(this.directory, { recursive: true })
-    if (!await matchesRelease(this.installer, release)) {
-      for (const [index, url] of release.urls.entries()) {
-        const temporary = this.installer + '.' + randomUUID() + '.part'
-        try {
-          await this.receive(url, release, temporary, token.signal)
-          await rename(temporary, this.installer)
-          break
-        } catch (error) {
-          if (token.signal.aborted || ['ENOSPC', 'EACCES', 'EPERM'].includes(error.code) ||
-              index + 1 === release.urls.length) throw error
-        } finally { await rm(temporary, { force: true }) }
+    this.selectedPatch = undefined
+    const failure = await readFile(this.patchFailure, 'utf8').then(JSON.parse).catch(() => null)
+    const candidate = release.patch
+    if (this.patch && candidate?.from === this.version && candidate.hash !== failure?.hash &&
+        candidate.hash !== this.rejectedPatch) {
+      try {
+        await this.downloadAsset(candidate, this.patchFile, token.signal)
+        await this.patch.check(this.patchFile, candidate.hash, release.version, token.signal)
+        token.signal.throwIfAborted()
+        this.selectedPatch = candidate
+      } catch (error) {
+        if (token.signal.aborted) throw error
+        this.rejectedPatch = candidate.hash
       }
     }
+    if (!this.selectedPatch) await this.downloadAsset(release, this.installer, token.signal)
     this.emit('update-downloaded', { version: release.version })
   }
 
+  async downloadAsset(asset, destination, signal) {
+    signal.throwIfAborted()
+    if (await matchesRelease(destination, asset)) return
+    for (const [index, url] of asset.urls.entries()) {
+      const temporary = destination + '.' + randomUUID() + '.part'
+      try {
+        await this.receive(url, asset, temporary, signal)
+        await rename(temporary, destination)
+        return
+      } catch (error) {
+        if (signal.aborted || ['ENOSPC', 'EACCES', 'EPERM'].includes(error.code) ||
+            index + 1 === asset.urls.length) throw error
+      } finally { await rm(temporary, { force: true }) }
+    }
+  }
+
   async quitAndInstall() {
+    if (this.selectedPatch) {
+      const { hash } = this.selectedPatch
+      try {
+        if (this.selectedPatch !== this.release?.patch || !await matchesRelease(this.patchFile, this.selectedPatch))
+          throw Error('补丁文件已变更')
+        return await this.patch.install(this.patchFile, hash, this.release.version)
+      } catch {
+        this.selectedPatch = undefined
+        this.rejectedPatch = hash
+        throw Object.assign(Error('补丁无法启动，请重试以下载完整安装包'), { code: 'YEEHE_INSTALLER_CHANGED' })
+      }
+    }
     if (!this.release || !await matchesRelease(this.installer, this.release)) {
       throw Object.assign(Error('安装包已变更，请重新下载'), { code: 'YEEHE_INSTALLER_CHANGED' })
     }

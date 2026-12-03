@@ -25,21 +25,39 @@ export function brandUpdates(main, version, one) {
   main = replaceBlock(main, '\tconst manifest = JSON.parse(await readFile$1(join(app.getAppPath(), "package.json"), "utf8"));',
     '\tconst updates = new DesktopUpdateCoordinator', `	const packagedChannel = "stable";
 	channelState = {channel: packagedChannel, packagedChannel, changing: false};
+	const updateRoot = resolve(process.resourcesPath, "..", "..");
+	const patchHelper = join(updateRoot, "app", "update", "assistant_patch.py");
+	const patchPython = join(process.resourcesPath, "runtime", "primary-runtime", "dependencies", "python");
+	const patchArgs = (action, file, hash, target) =>
+		["-I", "-X", "utf8", patchHelper, action, updateRoot, file, hash, ${JSON.stringify(version)}, target];
+	const startInstaller = async (exe, args, options) => {
+		const child = spawn(exe, args, {detached: true, stdio: "ignore", ...options});
+		await new Promise((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+		child.unref();
+		app.quit();
+	};
 	const transport = new YeeheUpdates({
 		version: ${JSON.stringify(version)}, directory: join(app.getPath("userData"), "yeehe-updates"),
 		fetch: (url, options) => session.defaultSession.fetch(url, options),
+		patch: process.platform === "win32" && existsSync(patchHelper) &&
+			existsSync(join(updateRoot, "译禾小助手.exe")) &&
+			existsSync(join(patchPython, "pythonw.exe")) ? {
+			check: (file, hash, target, signal) => new Promise((resolve, reject) => {
+				execFile(join(patchPython, "python.exe"), patchArgs("check", file, hash, target),
+					{signal, timeout: 45000, windowsHide: true}, error => error ? reject(error) : resolve());
+			}),
+			install: (file, hash, target) => startInstaller(join(patchPython, "pythonw.exe"),
+				[...patchArgs("apply", file, hash, target), String(process.pid)], {windowsHide: true})
+		} : undefined,
 		install: async installer => {
-			const root = resolve(process.resourcesPath, "..", "..");
+			const root = updateRoot;
 			const args = [];
 			if (existsSync(join(root, "译禾小助手.exe"))) {
 				if (!existsSync(join(process.resourcesPath, "yeehe-shortcuts.txt"))) args.push("/PORTABLE");
 				// NSIS consumes the final /D= argument through the end of the command line.
 				args.push("/D=" + root);
 			}
-			const child = spawn(installer, args, {windowsVerbatimArguments: true, detached: true, stdio: "ignore"});
-			await new Promise((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
-			child.unref();
-			app.quit();
+			await startInstaller(installer, args, {windowsVerbatimArguments: true});
 		}
 	});
 	await transport.initialize();

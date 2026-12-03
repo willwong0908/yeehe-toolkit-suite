@@ -9,15 +9,16 @@ import os
 import re
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from urllib import request
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 if __package__:
-    from .atomgit_release_mirror import mirror_installer
+    from .atomgit_release_mirror import mirror_asset, mirror_installer
     from .sync_latest_release_to_worker import DEFAULT_REPO, DEFAULT_TOKEN_ENV, DEFAULT_WORKER_URL
 else:
-    from atomgit_release_mirror import mirror_installer
+    from atomgit_release_mirror import mirror_asset, mirror_installer
     from sync_latest_release_to_worker import DEFAULT_REPO, DEFAULT_TOKEN_ENV, DEFAULT_WORKER_URL
 
 
@@ -119,6 +120,32 @@ def add_verified_mirror(manifest: dict, mirror_url: str) -> dict:
             "mirror_verification": {"url": mirror_url, "size_bytes": size, "sha256": sha256}}
 
 
+def verified_patch(manifest: dict, repo: str, tag: str, patch: Path, mirror_url: str | None = None) -> dict:
+    if not re.fullmatch(r"[\w.-]+\.zip", patch.name, re.ASCII | re.I):
+        raise ValueError("Use a release patch ZIP with a versioned filename.")
+    with zipfile.ZipFile(patch) as archive:
+        info = archive.getinfo("patch.json")
+        if info.file_size > 8 * BLOCK_SIZE:
+            raise ValueError("Patch metadata is oversized.")
+        metadata = json.loads(archive.read(info))
+    source, target = metadata.get("from"), metadata.get("to")
+    if (metadata.get("format") != "yeehe-patch-v1" or
+            not isinstance(source, str) or not TAG.fullmatch("assistant-v" + source) or
+            not isinstance(target, str) or tag != "assistant-v" + target or
+            tuple(map(int, source.split("."))) >= tuple(map(int, target.split(".")))):
+        raise ValueError("Patch versions do not match the release tag.")
+    url = f"https://github.com/{repo}/releases/download/{tag}/{quote(patch.name, safe='')}"
+    with patch.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if not 0 < size < manifest["size_bytes"]:
+            raise ValueError("The patch must be smaller than the full installer.")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    verify_download(url, size, digest)
+    value = {"format": metadata["format"], "from_version": "v" + source, "asset_name": patch.name,
+             "size_bytes": size, "sha256": digest, "download_url": url, "fallback_download_url": url}
+    return add_verified_mirror(value, mirror_url) if mirror_url else value
+
+
 def publish(worker_url: str, token: str, manifest: dict) -> None:
     endpoint = check_https(worker_url.rstrip("/") + "/admin/assistant-update")
     data = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
@@ -134,6 +161,8 @@ def publish(worker_url: str, token: str, manifest: dict) -> None:
     with request.build_opener(DownloadRedirect).open(read_back, timeout=30) as stream:
         public = json.load(stream)
     for key, expected in manifest.items():
+        if key == "patch":
+            expected = {k: v for k, v in expected.items() if k != "mirror_verification"}
         if key not in {"published_at", "mirror_verification"} and public.get(key) != expected:
             raise RuntimeError(f"Published manifest differs at {key}. Check the public feed.")
 
@@ -148,10 +177,14 @@ def main(argv: list[str]) -> None:
     mirror.add_argument("--mirror-url", help="Existing permanent, anonymously downloadable HTTPS mirror URL.")
     mirror.add_argument("--atomgit-repo", help="Upload the installer to the release in this AtomGit OWNER/REPO.")
     parser.add_argument("--worker-url", default=DEFAULT_WORKER_URL)
+    parser.add_argument("--patch", type=Path, help="Optional verified differential ZIP on the same release.")
+    parser.add_argument("--patch-mirror-url", help="Existing permanently downloadable patch mirror.")
     parser.add_argument("--dry-run", action="store_true", help="Read and verify existing downloads, then print the manifest.")
     args = parser.parse_args(argv)
     if args.dry_run and args.atomgit_repo:
         parser.error("--dry-run accepts --mirror-url for an existing mirror. --atomgit-repo uploads an asset.")
+    if args.patch_mirror_url and (not args.patch or args.atomgit_repo):
+        parser.error("--patch-mirror-url requires --patch and cannot be combined with --atomgit-repo.")
     token = os.environ.get(DEFAULT_TOKEN_ENV, "").strip()
     if not args.dry_run and not token:
         raise ValueError(f"Set {DEFAULT_TOKEN_ENV} to publish.")
@@ -164,6 +197,11 @@ def main(argv: list[str]) -> None:
         mirror_url = mirror_installer(args.atomgit_repo, args.tag, args.installer, manifest["release_notes"], atomgit_token)
     if mirror_url:
         manifest = add_verified_mirror(manifest, mirror_url)
+    if args.patch:
+        patch_mirror = args.patch_mirror_url
+        if args.atomgit_repo:
+            patch_mirror = mirror_asset(args.atomgit_repo, args.tag, args.patch, manifest["release_notes"], atomgit_token)
+        manifest["patch"] = verified_patch(manifest, args.repo, args.tag, args.patch, patch_mirror)
     if not args.dry_run:
         publish(args.worker_url, token, manifest)
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
@@ -172,6 +210,6 @@ def main(argv: list[str]) -> None:
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, RuntimeError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         print(exc, file=sys.stderr)
         raise SystemExit(1)
