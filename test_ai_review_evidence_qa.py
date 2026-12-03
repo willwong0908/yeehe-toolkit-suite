@@ -85,7 +85,9 @@ class EvidenceTests(unittest.TestCase):
         value=self.run_verify(result('a',False),result('a',False),{'item_id':'a','kind':'search','query':'absent','reason':'是否有例外'})
         self.assertTrue(value['_verification']['unresolved'])
         self.assertFalse(self.index.cache_valid(self.items[0],value))
-        self.assertEqual(evidence.verification_display(value['_verification'],False)[0],'复核未完成')
+        label,detail=evidence.verification_display(value['_verification'],False)
+        self.assertEqual(label,'通过')
+        self.assertIn('已保留初审结论',detail)
 
     def test_retry_receives_full_independent_timeout(self):
         limits = []
@@ -107,28 +109,33 @@ class EvidenceTests(unittest.TestCase):
         checked=result('a',verification_reason='当前句写作简体中文',source_quote='简体中文',target_quote='简体中文')
         audit=self.run_verify(result('a'),checked,selector)['_verification']
         label,detail=evidence.verification_display(audit,False)
-        self.assertEqual(label,'需项目确认')
+        self.assertEqual(label,'通过')
         self.assertIn('简体中文',detail)
-        self.assertFalse(self.index.cache_valid(self.items[0],{'_verification':audit}))
+        self.assertTrue(self.index.cache_valid(self.items[0],{'_verification':audit}))
         self.index.terms=[{'source':'简体中文','target':'简体中文'}]
+        self.assertFalse(self.index.cache_valid(self.items[0],{'_verification':audit}))
         entry=self.index.lookup(self.items[0],selector)[0]['records'][0]
         checked.update(evidence_refs=[entry['ref']],verification_reason='术语库登记译名与当前译文一致')
         audit=self.run_verify(result('a'),checked,selector)['_verification']
         label,detail=evidence.verification_display(audit,False)
-        self.assertEqual(label,'否')
+        self.assertEqual(label,'通过')
         self.assertIn('项目术语：简体中文 → 简体中文',detail)
-        self.assertIn(selector['reason'],detail)
 
-    def test_text_alone_resolves_and_project_question_preserves_consequence(self):
+    def test_missing_term_never_overrides_an_independent_mistranslation(self):
         value=self.run_verify(result('a'),result('a',verification_reason='原译均为简体中文',
             source_quote='简体中文',target_quote='简体中文'))
         self.assertFalse(value['_verification']['unresolved'])
-        value=self.run_verify(result('a'),result('a',verification_reason='缺少项目约定',
-            project_question='频道名称是否使用各语言自称？',decision_impact='若要求自称，保留简体中文。'))
-        label, detail=evidence.verification_display(value['_verification'],False)
-        self.assertEqual(label,'需项目确认')
-        self.assertIn('是否使用各语言自称',detail)
-        self.assertIn('保留简体中文',detail)
+        self.items[0].update(source_text='登记后领取月影港通行证。',target_text='Exclua os dados salvos permanentemente.')
+        value=self.run_verify({**result('a',True),'issue':'整段错译'},{**result('a',True,
+            suggestion='Retire o passe depois de fazer o registro.',verification_reason='原文要求领取通行证，译文却要求删除存档',
+            source_quote='领取月影港通行证',target_quote='Exclua os dados salvos',
+            project_question='请核对月影港的官方译名'),'issue':'整段误译为删除存档'},{'item_id':'a','kind':'terms','query':'月影港',
+                'reason':'月影港是否有官方译名','requires_project_term':True})
+        label,detail=evidence.verification_display(value['_verification'],value['has_issue'])
+        self.assertEqual(label,'不通过')
+        self.assertEqual(value['issue'],'整段误译为删除存档')
+        self.assertIn('月影港',detail)
+        self.assertNotIn('project_question',value)
 
     def test_suggestion_integrity_without_assuming_marker_grammar(self):
         row={'source_text':'{Ready} 原文','target_text':'{Ready} '+('First paragraph. '*20)+'\nSecond paragraph.'}
@@ -146,7 +153,7 @@ class LearningQATests(unittest.TestCase):
     tearDown=fixtures.ReviewLearningTests.tearDown
     feedback=fixtures.ReviewLearningTests.feedback
 
-    def test_unresolved_clean_result_is_not_cached_and_is_exported_as_pending(self):
+    def test_failed_verification_is_not_cached_and_keeps_the_initial_verdict(self):
         from term_extractor_app.ai_review import output_service
         from openpyxl import load_workbook
         row=result('i0',False,_verification={'unresolved':True,'dependencies':[]})
@@ -155,9 +162,9 @@ class LearningQATests(unittest.TestCase):
         review._save_review_results_bulk('t',[(self.items[0],row)])
         learning.cache_results(self.session,[(self.items[0],row)])
         self.assertEqual(learning.cached_results(self.session,['k0']),{})
-        self.assertTrue(review.get_review_results('t')[0]['verification_pending'])
+        self.assertIn('已保留初审结论',review.get_review_results('t')[0]['issue'])
         book=load_workbook(output_service.generate_review_excel('t'))
-        self.assertEqual(book['审校结果']['F2'].value,'复核未完成');book.close()
+        self.assertEqual(book['审校结果']['F2'].value,'通过');book.close()
 
     def question_reply(self):
         return db.dumps_json({'protocol':2,'new_rules':[],'triggered_ids':[],

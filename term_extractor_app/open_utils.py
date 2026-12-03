@@ -171,8 +171,6 @@ try {{
     throw '未能启动 Excel 或 WPS。'
   }}
   $app.Visible = $true
-  $app.DisplayAlerts = $false
-  $app.UserControl = $true
   $workbook = $null
   foreach ($wb in @($app.Workbooks)) {{
     if ([string]::Equals([System.IO.Path]::GetFullPath($wb.FullName), $targetFile, [System.StringComparison]::OrdinalIgnoreCase)) {{
@@ -181,7 +179,7 @@ try {{
     }}
   }}
   if ($null -eq $workbook) {{
-    $workbook = $app.Workbooks.Open($targetFile)
+    $workbook = $app.Workbooks.Open($targetFile, 0)
   }}
   $workbook.Activate() | Out-Null
   if ($selectCell) {{
@@ -198,6 +196,11 @@ try {{
     $worksheet.Activate() | Out-Null
     $range = $worksheet.Range($targetCell)
     $range.Select() | Out-Null
+    if (([string]$app.ActiveWorkbook.FullName -ine $targetFile) -or
+        ([string]$app.ActiveSheet.Name -ine $targetSheet) -or
+        ($app.ActiveCell.Row -ne $range.Row) -or ($app.ActiveCell.Column -ne $range.Column)) {{
+      throw ('无法定位到单元格 ' + $targetSheet + '!' + $targetCell)
+    }}
     if ($app.ActiveWindow -ne $null) {{
       $app.ActiveWindow.ScrollRow = [Math]::Max(1, $range.Row - 3)
       $app.ActiveWindow.ScrollColumn = [Math]::Max(1, $range.Column - 1)

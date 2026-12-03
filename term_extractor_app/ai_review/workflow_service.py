@@ -107,6 +107,7 @@ def start_session_review(session_id: str, run_id: str | None = None) -> list[dic
             monitor_expected_languages=monitor_expected_languages,
             review_requirements=str(plan.get('review_requirements') or ''),
             frozen_memory=frozen_memory,
+            tm_revision=plan.get("tm_revision"),
         )
         link_task(session_id, language, task_id)
         created.append({"target_language": language, "task_id": task_id})

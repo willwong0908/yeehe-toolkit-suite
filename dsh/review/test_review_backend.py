@@ -1,0 +1,572 @@
+"""Offline integration checks. The agent packet responses below never call a model."""
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from openpyxl import Workbook, load_workbook
+
+HERE = Path(__file__).resolve().parent
+
+
+class Worker:
+    def __init__(self,tmp,workspace,sid,release=False,local=None):
+        self.ws,self.sid = workspace,sid
+        script = f"""
+import httpx, json, re, runpy, sys
+sys.path.insert(0,{str(HERE.parents[1])!r})
+def offline(*args,**kwargs):
+    raise AssertionError('Offline fixture')
+httpx.Client.send = httpx.AsyncClient.send = offline
+from term_extractor_app.models import LLMResponse
+from term_extractor_app.providers import ProviderRegistry
+class Fixture:
+    async def close(self):
+        pass
+    async def send_prompt(self, request, attempt=1):
+        ids = dict.fromkeys(re.findall(r'"id"\\s*:\\s*"([0-9a-f]{{32}})"',request.prompt))
+        items = [dict(id=i,has_issue=False,issue_type='',issue='',suggestion='') for i in ids]
+        response = dict(items=items)
+        if request.task_type == "ai_review_memory":
+            response = dict(protocol=2,new_rules=[dict(text="反向开关提示使用目标状态作标签。",scope="反向开关提示",
+                principle="显示目标状态",boundary="仅用于开关按钮",feedback_indexes=[0])])
+        return LLMResponse(request.task_id,request.task_type,json.dumps(response),'DeepSeek','fixture-model',1,attempt,True)
+ProviderRegistry.create_adapter = staticmethod(lambda name,provider: Fixture())
+runpy.run_path({str(HERE/'backend.py')!r},run_name='__main__')
+"""
+        self.p = subprocess.Popen([sys.executable,"-I","-X","utf8","-u","-c",script],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,encoding="utf-8",env={**os.environ,
+            "YEEHE_DSH_RELEASE":"1" if release else "0","YEEHE_DSH_VERSION":"3.0.0",
+            "YEEHE_DSH_REPO":str(HERE.parents[1]),"LOCALAPPDATA":str(local or tmp/"user"),"USERPROFILE":str(tmp/"home"),"XDG_DATA_HOME":str(tmp/"user")})
+    def call(self,op,**args):
+        req = {"workspace":str(self.ws),"sessionId":self.sid,"op":op,"args":args,
+               "resources":args.pop("_resources",{})}
+        if op in {"start","next","submit"}:
+            req["identity"]=args.pop("_identity",{"key":"fixture-unused","model":"fixture-model"})
+        self.p.stdin.write(json.dumps(req)+"\n");self.p.stdin.flush()
+        result=json.loads(self.p.stdout.readline())
+        if not result["ok"]: raise ValueError(result["error"])
+        return result["data"]
+    def close(self):
+        self.p.stdin.close(); self.p.wait(timeout=12)
+
+
+def test_project_prompt_settings_stay_with_the_review_session(tmp_path):
+    workspace=tmp_path/"project"
+    workspace.mkdir()
+    first=Worker(tmp_path,workspace,"prompt-owner")
+    second=Worker(tmp_path,workspace,"other-owner")
+    try:
+        defaults=first.call("resources")["templates"][0]
+        saved=first.call("saveTemplate",name="机制审校",system_prompt="核对作用对象",user_prompt=defaults["user_prompt"],forbidden_words_text="foo")
+        assert first.call("status")["template"]==saved["id"]
+        assert saved["id"] not in {t["id"] for t in second.call("resources")["templates"]}
+        assert not first.call("projectMemoQ")["bound"]
+        (workspace/"draft.csv").write_text("中文,英文\n开始,Start",encoding="utf-8-sig")
+        draft=first.call("inspect",files=["draft.csv"])["files"][0]
+        listing=first.call("pendingFiles")["files"]
+        assert listing==[{"attachmentId":draft["attachmentId"],"filename":"draft.csv"}]
+        assert first.call("resumeAttachment",id=draft["attachmentId"])["samples"]==draft["samples"]
+        assert second.call("pendingFiles")["files"]==[]
+        first.call("removeAttachment",id=draft["attachmentId"])
+        assert first.call("pendingFiles")["files"]==[] and (workspace/"draft.csv").is_file()
+        assert first.call("setRemoteBases",ids=[])=={"ids":[]}
+        with pytest.raises(ValueError,match="尚未绑定"):
+            first.call("listRemoteBases")
+    finally:
+        first.close()
+        second.close()
+
+
+def test_stopping_and_replacing_a_run_never_drains_old_packets(tmp_path):
+    workspace=tmp_path/"project"
+    workspace.mkdir()
+    (workspace/"multi.csv").write_text("中文,en,pt-br\n打开,Open,Abrir\n",encoding="utf-8-sig")
+    w=Worker(tmp_path,workspace,"queue")
+    def prepare(languages):
+        resources={"sourceLanguage":"中文","targetLanguage":languages}
+        file=w.call("inspect",files=["multi.csv"])["files"][0]
+        return w.call("prepare",attachments=[file["attachmentId"]],_resources=resources)["runId"],resources
+    def wait_packet(run_id):
+        for _ in range(100):
+            p=w.call("next",runId=run_id)
+            if p["state"]=="packet":
+                return p
+            time.sleep(.05)
+        pytest.fail("expected an owned packet")
+    try:
+        old,choices=prepare("英语,葡萄牙语（巴西）")
+        w.call("start",runId=old,mode="agent",_resources=choices)
+        old_packet=wait_packet(old)
+        new,choices=prepare("英语")
+        assert w.call("next")=={"state":"not_started","runId":new}
+        assert w.call("next",runId=old)["state"]=="superseded"
+        launch=w.call("start",runId=new,mode="agent",_resources=choices)
+        assert len(launch["tasks"])==1
+        assert w.call("start",runId=new,mode="agent",_resources=choices)["alreadyStarted"]
+        with pytest.raises(ValueError):
+            w.call("submit",packetId=old_packet["packetId"],response={"items":[]})
+        new_packet=wait_packet(new)
+        assert new_packet["taskId"]==launch["tasks"][0]["task_id"]
+        assert w.call("interruptRun",runId=new)["interruptedCount"]==1
+        assert w.call("interruptRun",runId=new)["interruptedCount"]==0
+        assert w.call("next")["state"]=="interrupted"
+        assert all(task["status"]=="failed" for task in w.call("status")["tasks"])
+        assert not w.call("isBusy")["busy"]
+        # Simulate a worker disappearing before it can release its packet.
+        last,choices=prepare("英语,葡萄牙语（巴西）")
+        last_links=w.call("start",runId=last,mode="agent",_resources=choices)["tasks"]
+        first_packet=wait_packet(last)
+        item_ids=re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',first_packet["messages"][-1]["content"])
+        w.call("submit",packetId=first_packet["packetId"],response={"items":[dict(id=i,has_issue=False,issue_type="",issue="",suggestion="") for i in item_ids]})
+        for _ in range(100):
+            if any(t["id"]==first_packet["taskId"] and t["status"]=="completed" for t in w.call("status")["tasks"]):
+                break
+            time.sleep(.05)
+        else: pytest.fail("first language should finish before closing")
+        w.close()
+        w=Worker(tmp_path,workspace,"queue")
+        assert w.call("next",runId=last)["state"]=="interrupted"
+        assert not w.call("isBusy")["busy"]
+        assert w.call("start",runId=last,mode="agent",resume=True,_resources=choices)["tasks"]==last_links
+        assert wait_packet(last)["taskId"] != first_packet["taskId"]
+        assert w.call("report",taskId=first_packet["taskId"])["counts"]=={"clean":1}
+    finally:
+        w.close()
+
+
+def test_manual_file_and_automatically_mapped_file_run_together(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    for filename in ("manual.csv", "auto.csv"):
+        (workspace / filename).write_text("中文,English\n打开,Open\n", encoding="utf-8-sig")
+    worker = Worker(tmp_path, workspace, "mixed-mapping")
+    try:
+        first, second = worker.call("inspect", files=["manual.csv", "auto.csv"])["files"]
+        ids = [f["attachmentId"] for f in (first, second)]
+        plan = worker.call("prepare", attachments=ids, sourceLanguage="中文", targetLanguages=["英语"],
+                           mappings=[{"language":"英语", "attachment_id":ids[0], "scope":"table",
+                                      "source_column_index":0, "target_column_index":1}])
+        assert {u["source_file"] for t in plan["targets"] for u in t["samples"]} == {"manual.csv", "auto.csv"}
+    finally:
+        worker.close()
+
+
+def test_selected_languages_constrain_mapping_and_model_requests(tmp_path):
+    import re
+    workspace = tmp_path/"project"
+    workspace.mkdir()
+    book = Workbook()
+    for name,n in [("功能",74),("公告",5)]:
+        sheet = book.active if name=="功能" else book.create_sheet()
+        sheet.title = name
+        sheet.append(["zh","zh-tw","en","pt-br","ja"])
+        for i in range(n):
+            sheet.append([f"测试 {name}{i}",f"測試 {name}{i}",f"Test {name}{i}",f"Teste {name}{i}",f"テスト {name}{i}"])
+    book.save(workspace/"PT.xlsx")
+    book.close()
+    worker = Worker(tmp_path,workspace,"review-scope")
+    resources = {"sourceLanguage":"繁体中文","targetLanguage":"英语"}
+    try:
+        aid = worker.call("inspect",files=["PT.xlsx"])["files"][0]["attachmentId"]
+        wrong = [{"attachment_id":aid,"scope":sheet,"source_column_index":0,"target_column_index":col,"language":lang}
+                 for sheet in ["功能","公告"] for col,lang in [(2,"English"),(3,"英语"),(4,"日语")]]
+        with pytest.raises(ValueError,match="没有可审校的非空译文"):
+            worker.call("prepare",attachments=[aid],_resources={"targetLanguage":"德语"})
+        for mappings in [wrong, []]:
+            plan = worker.call("prepare",attachments=[aid],mappings=mappings,sourceLanguage="简体中文",
+                               targetLanguages=["葡萄牙语","日语"],_resources=resources)
+            assert [(t["language"],t["total"]) for t in plan["targets"]] == [("英语",79)]
+            assert all(row["source_text"].startswith("測試 ") and row["target_text"].startswith("Test ")
+                       for row in plan["targets"][0]["samples"])
+        with pytest.raises(ValueError,match="语种已改变"):
+            worker.call("start",runId=plan["runId"],mode="agent",_resources={"targetLanguage":"日语"})
+        tasks=worker.call("start",runId=plan["runId"],mode="agent",_resources=resources)["tasks"]
+        assert len(tasks)==1 and tasks[0]["target_language"]=="英语"
+        checked=set()
+        for _ in range(240):
+            packet=worker.call("next",runId=plan["runId"])
+            if packet["state"]=="packet":
+                prompt=packet["messages"][-1]["content"]
+                assert "測試 " in prompt and "Test " in prompt and "Teste " not in prompt
+                ids=set(re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',prompt))
+                checked.update(ids)
+                worker.call("submit",packetId=packet["packetId"],response={"items":[
+                    dict(id=i,has_issue=False,issue="",suggestion="",issue_type="") for i in ids]})
+            elif packet["tasks"][0]["status"]=="completed":
+                break
+            else:
+                time.sleep(.05)
+        assert len(checked)==79
+        assert worker.call("report",taskId=tasks[0]["task_id"])["counts"]=={"clean":79}
+    finally:
+        worker.close()
+
+
+def test_native_attachment_uses_each_matching_column_and_current_chat_scope(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    path = workspace / "two-sheets.xlsx"
+    book = Workbook()
+    for name, values in [("主表", ["打开", "Open", "Launch", "开关"]),
+                         ("补充", ["返回", "Back", "Return", "导航"])]:
+        sheet = book.active if name == "主表" else book.create_sheet()
+        sheet.title = name
+        sheet.append(["中文", "EN", "English", "备注"])
+        sheet.append(values)
+    book.save(path)
+    book.close()
+    scope = {"sourceLanguage": "简体中文", "targetLanguage": "英语"}
+    obsolete = {"主表": {"0": {"role": "source"}, "1": {"role": "target", "language": "英语"}}}
+    worker = Worker(tmp_path, workspace, "native-file")
+    try:
+        item = worker.call("inspectStaged", path=str(path), name=path.name, manualMapping=obsolete)["files"][0]
+        aid = item["attachmentId"]
+        database = next((tmp_path/"user/YeeheToolkit/DshReview").glob("*/output/ai_review/data/app.sqlite3"))
+        with sqlite3.connect(database) as db:
+            manifest = json.loads(db.execute("SELECT manifest_json FROM review_attachments WHERE id=?", (aid,)).fetchone()[0])
+            assert "dsh_manual_mapping" not in manifest
+            # Old releases persisted a file-level mapping; opening the same attachment must ignore it.
+            manifest["dsh_manual_mapping"] = obsolete
+            db.execute("UPDATE review_attachments SET manifest_json=? WHERE id=?", (json.dumps(manifest), aid))
+        plan = worker.call("prepare", attachments=[aid], _resources=scope)
+        assert [(t["language"], t["total"]) for t in plan["targets"]] == [("英语", 4)]
+        automatic = worker.call("prepare", attachments=[aid], _resources={**scope, "sourceLanguage": "auto"})
+        assert automatic["targets"][0]["total"] == 4
+        instruction = [{"attachment_id": aid, "scope": "补充", "language": "英语",
+                        "source_column_index": 0, "target_column_index": 2}]
+        narrowed = worker.call("prepare", attachments=[aid], mappings=instruction, _resources=scope)
+        assert [(t["language"], t["total"]) for t in narrowed["targets"]] == [("英语", 1)]
+        assert narrowed["targets"][0]["samples"][0]["target_text"] == "Return"
+        reloaded = worker.call("inspect", files=[path.name], fileMappings={str(path): obsolete})["files"][0]
+        fresh = worker.call("prepare", attachments=[reloaded["attachmentId"]], _resources=scope)
+        assert fresh["targets"][0]["total"] == 4
+    finally:
+        worker.close()
+
+
+def test_agent_and_legacy_feedback(tmp_path):
+    workspace=tmp_path/"project";workspace.mkdir()
+    book=Workbook();sheet=book.active;sheet.title="对白"
+    sheet.append(["原文","English","Deutsch","备注"])
+    sheet.append(["打开门","Close the door","Tür öffnen","指令"])
+    sheet.append(["菜单","Menu","Menü","按钮"])
+    book.save(workspace/"fixture.xlsx");book.close()
+    a=Worker(tmp_path,workspace,"test-a",release=True)
+    try:
+        info=a.call("inspect",files=["fixture.xlsx"])["files"][0]
+        aid=info["attachmentId"]
+        maps=[{"language":lang,"attachment_id":aid,"scope":"对白","source_column_index":0,
+               "target_column_index":i,"reference_column_indexes":[3]} for i,lang in [(1,"英语"),(2,"德语")]]
+        plan=a.call("prepare",attachments=[aid],mappings=maps,sourceLanguage="中文",requirements="检查指令方向")
+        assert [t["total"] for t in plan["targets"]]==[2,2]
+        links=a.call("start",runId=plan["runId"],mode="agent")["tasks"]
+        assert len(links)==2
+        key_switch_checked=False
+        for _ in range(180):
+            packet=a.call("next")
+            if packet["state"]=="waiting":
+                if all(t["status"]=="completed" for t in packet["tasks"]): break
+                time.sleep(.12); continue
+            if not key_switch_checked:
+                with pytest.raises(ValueError,match="账号已变更"):
+                    a.call("next",_identity={"key":"different-fixture","model":"fixture-model"})
+                key_switch_checked=True
+            prompt=packet["messages"][-1]["content"]
+            import re
+            ids=list(dict.fromkeys(re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',prompt)))
+            assert len(ids)==2, prompt[:400]
+            items=[]
+            for i,key in enumerate(ids):
+                issue="Close the door" in prompt and i==0
+                items.append({"id":key,"has_issue":issue,"issue_type":"错译" if issue else "",
+                    "issue":"开门被译为关门" if issue else "","suggestion":"Open the door" if issue else ""})
+            assert a.call("submit",packetId=packet["packetId"],response={"items":items})["accepted"]
+        else: raise AssertionError("审校未完成")
+        en=next(t["task_id"] for t in links if t["target_language"]=="英语")
+        report=a.call("report",taskId=en)
+        assert report["counts"]=={"issue":1,"clean":1}
+        row=report["rows"][0]
+        selected=a.call("report",taskId=en,kind="issue")
+        assert selected["filteredTotal"]==1
+        assert [r["id"] for r in selected["rows"]]==[row["id"]]
+        assert a.call("report",taskId=en,offset=15)["rows"]==[]
+        empty=a.call("report",taskId=en,kind="failed")
+        assert empty["filteredTotal"]==0 and empty["rows"]==[] and empty["counts"]==report["counts"]
+        assert a.call("anchor",taskId=en,resultId=row["id"])["source_text"]=="打开门"
+        assert a.call("evidence",taskId=en,resultId=row["id"],kind="neighbors")["total"]==1
+        dest=workspace/a.call("export",taskId=en)["outputFile"]
+        with dest.open("rb") as stream:
+            book=load_workbook(stream,read_only=True)
+            meta=dict(book["_review_meta"].values);book.close()
+        assert meta["task_id"]==en
+        ordinary=a.call("inspectStaged",path=str(workspace/"fixture.xlsx"),name="反馈.xlsx",detectFeedback=True)
+        assert ordinary["files"][0]["attachmentId"]
+        with pytest.raises(ValueError,match="缺少反馈标识"):
+            a.call("importFeedback",path=str(workspace/"fixture.xlsx"))
+        feedback=tmp_path/"交回结果.xlsx"
+        book=load_workbook(dest)
+        sheet=book["审校结果"]
+        decision=next(cell.column for cell in sheet[1] if cell.value=="agree/disagree")
+        sheet.cell(2,decision,"disagree")
+        book.save(feedback);book.close()
+        before=a.call("pendingFiles")
+        assert a.call("inspectStaged",path=str(feedback),name="交回结果.xlsx",detectFeedback=True)["kind"]=="feedbackWorkbook"
+        assert a.call("pendingFiles")==before
+        saved=a.call("importFeedback",path=str(feedback))
+        assert saved["changed"]==1 and saved["learningSubmitted"] and saved["learningEnabled"]
+        repeated=a.call("importFeedback",path=str(feedback))
+        assert repeated["changed"]==0 and not repeated["learningSubmitted"]
+        a.call("ignore",taskId=en,resultId=row["id"],reason="")
+        for _ in range(30):
+            if a.call("memory")["questions"]:break
+            time.sleep(.08)
+        assert a.call("memory")["questions"]
+        book=load_workbook(feedback)
+        sheet=book["审校结果"]
+        reason=next(cell.column for cell in sheet[1] if cell.value=="reason")
+        sheet.cell(2,reason,"本项目反向开关按钮显示目标状态，此用法仅限这类按钮。")
+        book.save(feedback);book.close()
+        assert a.call("importFeedback",path=str(feedback))["learningSubmitted"]
+        for _ in range(60):
+            learned=a.call("memory")
+            if learned["rules"]:
+                break
+            time.sleep(.1)
+        assert [r["text"] for r in learned["rules"]]==["反向开关提示使用目标状态作标签。"],learned["events"]
+        report=a.call("report",taskId=en)
+        assert sum(report["counts"].values())==2
+        assert sum((r.get("feedback") or {}).get("decision")=="disagree" for r in report["rows"])==1
+        with pytest.raises(ValueError):
+            a.call("inspect",files=["../outside.xlsx"])
+    finally:
+        a.close()
+    local=next((tmp_path/"user/YeeheToolkit/DshReview").glob("*/output/ai_review/data/app.sqlite3"))
+    verify_monitor(local,{"英语","德语"},"fixture.xlsx")
+    rules=[{"id":"r-old","active":True,"manual_edited":True,"text":"保留命令方向","few_shot":{"source_text":"开门","target_text":"Open"}}]
+    with sqlite3.connect(local) as db:
+        db.execute("INSERT OR REPLACE INTO review_memory VALUES (?,?,?,?)",(meta["session_id"],4,json.dumps(rules),"2026-01-01"))
+    official=tmp_path/"home/Downloads/Yeehe_Toolkit_Suite_v2.3.3/output/ai_review/data/app.sqlite3"
+    official.parent.mkdir(parents=True)
+    with sqlite3.connect(local) as src,sqlite3.connect(official) as dest:
+        src.backup(dest)
+    b=Worker(tmp_path,workspace,"test-b")
+    try:
+        assert b.call("status")["tasks"]==[]
+        with pytest.raises(ValueError,match="不属于当前会话"):
+            b.call("importFeedback",path=str(feedback))
+        with pytest.raises(ValueError):b.call("report",taskId=en)
+        discovered=b.call("legacyDiscover")["sessions"]
+        assert [(item["id"],item["ruleCount"],Path(item["directory"])) for item in discovered]==[(meta["session_id"],1,official)]
+        old=b.call("legacyList",directory=str(local))["sessions"]
+        assert len(old)==1
+        b.call("legacyImport",directory=str(local),oldSessionId=meta["session_id"])
+        assert b.call("memory")["rules"]==rules
+        assert b.call("legacyDiscover")["sessions"]==[]
+        assert sum((r.get("feedback") or {}).get("decision")=="disagree" for r in b.call("report",taskId=en)["rows"])==1
+        assert b.call("legacyImport",directory=str(local),oldSessionId=meta["session_id"])["title"]==old[0]["title"]
+    finally:b.close()
+    c=Worker(tmp_path,workspace,"test-c")
+    try:
+        choices=c.call("legacyDiscover")["sessions"]
+        assert {Path(item["directory"]) for item in choices}=={official,local}
+        assert c.call("memory")["rules"]==[]
+    finally:c.close()
+
+
+def test_selective_legacy_rules(tmp_path,monkeypatch):
+    project=tmp_path/"current"; project.mkdir()
+    (project/"sample.csv").write_text("原文,English\n开门,Open",encoding="utf-8-sig")
+    install=tmp_path/"home/Downloads/Yeehe_Toolkit_Suite_2.3.3"
+    monkeypatch.setenv("YEEHE_LEGACY_TOOLKIT_ROOT",str(install))
+    source=install/"program/output/ai_review/data/app.sqlite3"
+    source.parent.mkdir(parents=True)
+    rules=[{"id":"dialogue","text":"对白保留人物语气","active":True,"manual_edited":True,"manual_example":True,
+            "few_shot":{"source_text":"快来！","target_text":"Come on!"},"scope":"角色对白"},
+           {"id":"labels","text":"按钮使用句首大写","active":True}]
+    with sqlite3.connect(source) as db:
+        db.execute("CREATE TABLE review_sessions(id TEXT PRIMARY KEY,title TEXT,updated_at TEXT)")
+        db.execute("CREATE TABLE review_memory(session_id TEXT PRIMARY KEY,version INTEGER,rules_json TEXT,updated_at TEXT)")
+        for sid,title,rows in [("pt","PT",rules),("s11","S11",[{"id":"id","text":"另一项目的规范","active":True}]),("empty","空项目",[])]:
+            db.execute("INSERT INTO review_sessions VALUES (?,?,?)",(sid,title,"2026-11-26"))
+            db.execute("INSERT INTO review_memory VALUES (?,?,?,?)",(sid,7,json.dumps(rows),"2026-11-26"))
+    w=Worker(tmp_path,project,"receiving")
+    try:
+        aid=w.call("inspect",files=["sample.csv"])["files"][0]["attachmentId"]
+        w.call("prepare",attachments=[aid],sourceLanguage="中文",mappings=[{"attachment_id":aid,"language":"英语",
+               "scope":"table","source_column_index":0,"target_column_index":1}])
+        before=w.call("status")
+        sources=w.call("legacyRuleSources")["sessions"]
+        assert {s["title"]:s["ruleCount"] for s in sources}=={"PT":2,"S11":1}
+        assert all(Path(s["directory"])==source for s in sources)
+        chosen=dict(directory=str(install),oldSessionId="pt")
+        assert w.call("legacyRules",**chosen)=={"version":7,"rules":rules}
+        assert w.call("importLegacyRules",**chosen,sourceVersion=7,ids=["dialogue"])=={"added":1,"skipped":0}
+        assert w.call("memory")["rules"]==rules[:1]
+        assert {k:w.call("status")[k] for k in ("title","run","tasks")}=={k:before[k] for k in ("title","run","tasks")}
+        w.call("editMemory",version=1,edits=[{"id":"dialogue","text":"项目内手动改写"}])
+        assert w.call("importLegacyRules",**chosen,sourceVersion=7,ids=["dialogue","labels"])=={"added":1,"skipped":1}
+        latest=w.call("memory")
+        assert latest["version"]==3 and latest["rules"][0]["text"]=="项目内手动改写" and latest["rules"][1]==rules[1]
+        assert w.call("importLegacyRules",**chosen,sourceVersion=7,ids=["dialogue","labels"])=={"added":0,"skipped":2}
+        assert w.call("memory")["version"]==3
+        with pytest.raises(ValueError,match="重新打开"):
+            w.call("importLegacyRules",**chosen,sourceVersion=6,ids=["labels"])
+        w.call("restoreMemory",version=3)
+        assert [r["text"] for r in w.call("memory")["rules"]]==["项目内手动改写"]
+        with sqlite3.connect(source) as db:
+            assert json.loads(db.execute("SELECT rules_json FROM review_memory WHERE session_id='pt'").fetchone()[0])==rules
+    finally:w.close()
+
+
+def test_agent_cache_uses_frozen_execution_route_and_effort(tmp_path):
+    work=tmp_path/"routes";work.mkdir()
+    (work/"ui.csv").write_text("中文,English\n菜单,Menu\n",encoding="utf-8")
+    worker=Worker(tmp_path,work,"routes")
+    try:
+        routes=[("provider-a","low",0),("provider-b","low",0),("provider-b","low",1),("provider-b","high",0)]
+        for provider,effort,expected_cache in routes:
+            identity={"key":"fixture-unused","model":"same-model","dedicated":True,
+                      "route":{"provider":provider,"model":"same-model","reasoningEffort":effort}}
+            aid=worker.call("inspect",files=["ui.csv"])["files"][0]["attachmentId"]
+            plan=worker.call("prepare",attachments=[aid],sourceLanguage="中文",mappings=[
+                {"attachment_id":aid,"language":"英语","scope":"table","source_column_index":0,"target_column_index":1}])
+            tid=worker.call("start",runId=plan["runId"],mode="agent",_identity=identity)["tasks"][0]["task_id"]
+            for _ in range(120):
+                result=worker.call("next")
+                if result["state"]=="packet":
+                    assert result["dedicated"] and result["route"]==identity["route"]
+                    import re
+                    item=re.search(r'"id"\s*:\s*"([0-9a-f]{32})"',result["messages"][-1]["content"]).group(1)
+                    args={"packetId":result["packetId"],"response":{"items":[{"id":item,"has_issue":False,"issue":"","issue_type":"","suggestion":""}]}}
+                    with pytest.raises(ValueError,match="指定审校模型"):
+                        worker.call("submit",**args)
+                    assert worker.call("submitExecution",**args)["accepted"]
+                    assert worker.call("submitExecution",**args)["accepted"]
+                else:
+                    task=next(t for t in result["tasks"] if t["id"]==tid)
+                    if task["status"]=="completed":break
+                time.sleep(.12)
+            else:raise AssertionError("审校未完成")
+            assert task["cached_count"]==expected_cache
+    finally:worker.close()
+
+
+def verify_monitor(db_path,languages,filename):
+    import hashlib
+    with sqlite3.connect(db_path) as db:
+        rows = [json.loads(p[0]) for p in db.execute("SELECT payload_json FROM review_monitor_outbox")]
+    assert rows and {r["target_language"] for r in rows} == languages
+    assert all(r["pm_fingerprint"]==hashlib.sha256(b"fixture-unused").hexdigest() for r in rows)
+    assert all(r["app_version"]=="3.0.0" and r["model"]=="fixture-model" and r["filename"]==filename for r in rows)
+    serialized=json.dumps(rows,ensure_ascii=False)
+    assert all(value not in serialized for value in ["fixture-unused","/","打开门","Open the door"])
+
+
+def test_multiple_source_languages_and_project_cleanup(tmp_path):
+    work=tmp_path/"workspace";work.mkdir()
+    (work/"mixed.csv").write_text("中文,English,Deutsch,日本語\n菜单,Menu,Menü,メニュー\n",encoding="utf-8")
+    a=Worker(tmp_path,work,"mixed")
+    try:
+        aid=a.call("inspect",files=["mixed.csv"])["files"][0]["attachmentId"]
+        mappings=[{"attachment_id":aid,"scope":"table","source_column_index":src,"source_language":lang,
+                   "target_column_index":dst,"language":target} for src,dst,lang,target in [(0,1,"中文","英语"),(2,3,"德语","日语")]]
+        plan=a.call("prepare",attachments=[aid],mappings=mappings,sourceLanguage="auto")
+        a.call("start",runId=plan["runId"],mode="agent")
+        assert a.call("isBusy")["busy"]
+        checked=set()
+        for _ in range(140):
+            packet=a.call("next")
+            if packet["state"]=="packet":
+                import re
+                prompt=packet["messages"][-1]["content"]
+                lang=next((l for l in ("中文","德语") if re.search(r'"source"\s*:\s*"'+l+'"',prompt)),None)
+                assert lang is not None
+                checked.add(lang)
+                ids=set(re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',prompt))
+                a.call("submit",packetId=packet["packetId"],response={"items":[dict(id=i,has_issue=False,issue="",suggestion="",issue_type="") for i in ids]})
+            elif all(t["status"]=="completed" for t in packet["tasks"]):
+                break
+            else:time.sleep(.08)
+        assert checked=={"中文","德语"}
+        assert not a.call("isBusy")["busy"]
+    finally:a.close()
+    b=Worker(tmp_path,work,"mixed")
+    try:assert b.call("deletePrivateProject")["removed"]
+    finally:b.close()
+    c=Worker(tmp_path,work,"mixed")
+    try:assert c.call("status")["tasks"]==[]
+    finally:c.close()
+    assert (work/"mixed.csv").exists()
+
+
+def test_traditional_tmx_and_cache(tmp_path):
+    workspace=tmp_path/"work";workspace.mkdir()
+    (workspace/"dialog.csv").write_text("Source,English\n打开门,Open the door\n",encoding="utf-8")
+    (workspace/"project.tmx").write_text("""<tmx version="1.4"><header srclang="zh-CN"/><body><tu>
+        <tuv xml:lang="zh-CN"><seg>打开门</seg></tuv>
+        <tuv xml:lang="en"><seg>Open the door</seg></tuv>
+        <tuv xml:lang="de"><seg>Tür öffnen</seg></tuv></tu></body></tmx>""",encoding="utf-8")
+    w=Worker(tmp_path,workspace,"trad",release=True)
+    try:
+        for round_number in range(2):
+            info=w.call("inspect",files=["dialog.csv"])["files"][0]
+            aid=info["attachmentId"]
+            plan=w.call("prepare",attachments=[aid],mappings=[{"attachment_id":aid,"language":"英语",
+                "scope":"table","source_column_index":0,"target_column_index":1}],sourceLanguage="简体中文",translationMemory="project.tmx")
+            assert plan["hasTM"]
+            assert w.call("lookupTM",runId=plan["runId"],query="打开",sourceLanguage="简体中文",targetLanguage="英语")["hits"]==[{"source":"打开门","target":"Open the door"}]
+            tasks=w.call("start",runId=plan["runId"],mode="traditional")["tasks"]
+            tid=tasks[0]["task_id"]
+            for _ in range(100):
+                task=next(t for t in w.call("status")["tasks"] if t["id"]==tid)
+                if task["status"] in {"completed","completed_with_errors","failed"}:break
+                time.sleep(.12)
+            assert task["status"]=="completed"
+            assert task["cached_count"]==round_number
+            assert w.call("report",taskId=tid)["counts"]=={"clean":1}
+            assert (workspace/w.call("export",taskId=tid)["outputFile"]).is_file()
+    finally:w.close()
+    db=next((tmp_path/"user/YeeheToolkit/DshReview").glob("*/output/ai_review/data/app.sqlite3"))
+    verify_monitor(db,{"英语"},"dialog.csv")
+
+
+def seed_report(workspace,sid,local):
+    """Seed a report for the desktop UI acceptance run in a new fixture workspace."""
+    from tempfile import TemporaryDirectory
+    import re
+    workspace=workspace.resolve()
+    workspace.mkdir(parents=True,exist_ok=True)
+    with (workspace/"审校验收.csv").open("x",encoding="utf-8") as f:
+        f.write("Source,English\n打开门,Close the door\n菜单,Menu\n")
+    with TemporaryDirectory() as tmp:
+        w=Worker(Path(tmp),workspace,sid,local=local)
+        try:
+            aid=w.call("inspect",files=["审校验收.csv"])["files"][0]["attachmentId"]
+            plan=w.call("prepare",attachments=[aid],sourceLanguage="简体中文",mappings=[{"language":"英语","attachment_id":aid,
+                "scope":"table","source_column_index":0,"target_column_index":1}])
+            task=w.call("start",runId=plan["runId"],mode="agent")["tasks"][0]["task_id"]
+            for _ in range(120):
+                value=w.call("next")
+                if value["state"]=="packet":
+                    ids=dict.fromkeys(re.findall(r'"id"\s*:\s*"([0-9a-f]{32})"',value["messages"][-1]["content"]))
+                    rows=[dict(id=i,has_issue=n==0,issue_type="错译" if n==0 else "",issue="开门译成了关门" if n==0 else "",
+                        suggestion="Open the door" if n==0 else "") for n,i in enumerate(ids)]
+                    w.call("submit",packetId=value["packetId"],response={"items":rows})
+                else:
+                    if all(t["status"]=="completed" for t in value["tasks"]):
+                        return w.call("report",taskId=task)
+                    time.sleep(.08)
+            raise AssertionError("离线验收报告生成失败")
+        finally:w.close()
+
+
+if __name__ == "__main__":
+    report=seed_report(Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3]))
+    print(json.dumps({"task":report["id"],"issue":report["rows"][0]["id"],"counts":report["counts"]}))
+

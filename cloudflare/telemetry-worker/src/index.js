@@ -57,6 +57,7 @@ let pmMappingRefreshAt = 0;
 const PM_MAPPING_CACHE_MS = 5 * 60 * 1000;
 const PM_MAPPING_REFRESH_COOLDOWN_MS = 60 * 1000;
 const STATE_APP_UPDATE_INFO = "app_update_info_v1";
+const STATE_ASSISTANT_UPDATE_INFO = "assistant_update_info_v1";
 const DAILY_USAGE_TOTAL_EVENTS = new Set([
   "task_start.text_preprocess",
   "task_start.ai_review",
@@ -902,7 +903,7 @@ async function createFeedbackRecord(env, body) {
     fields[FEEDBACK_FIELD_LOG] = [{ file_token: logToken }];
   }
 
-  await feishuJson(session, `/open-apis/bitable/v1/apps/${appToken}/tables/${tableId}/records`, {
+  const created = await feishuJson(session, `/open-apis/bitable/v1/apps/${appToken}/tables/${tableId}/records`, {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
     body: JSON.stringify({ fields }),
@@ -912,6 +913,7 @@ async function createFeedbackRecord(env, body) {
     ok: true,
     app_token: appToken,
     table_id: tableId,
+    record_id: created.record?.record_id,
   };
 }
 
@@ -1101,12 +1103,103 @@ function isAuthorizedAdminRequest(request, env) {
   return authorization === `Bearer ${expectedToken}`;
 }
 
+// The release publisher verifies both public downloads against the local installer.
+// D1 holds only the manifest. Installers never pass through this Worker.
+function assistantUpdateManifest(body) {
+  const { product, platform, latest_version, asset_name, size_bytes, sha256 } = body ?? {};
+  if (product !== "yeehe-assistant" || platform !== "win32-x64" ||
+      !/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(latest_version) ||
+      typeof asset_name !== "string" || !/^[^/\\\u0000-\u001f:<>|"?*]+\.exe$/i.test(asset_name) ||
+      !Number.isSafeInteger(size_bytes) || size_bytes < 1 ||
+      typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new Error("Invalid assistant installer identity, size or SHA-256.");
+  }
+  const source = new URL(body.fallback_download_url);
+  const primary = new URL(body.download_url);
+  for (const url of [source, primary]) {
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+      throw new Error("Expected a permanent public HTTPS download URL.");
+    }
+  }
+  const parts = source.pathname.split("/");
+  if (source.host !== "github.com" || source.search || parts.length !== 7 || !parts[1] || !parts[2] ||
+      parts[3] !== "releases" || parts[4] !== "download" ||
+      parts[5] !== `assistant-${latest_version}` || decodeURIComponent(parts[6]) !== asset_name) {
+    throw new Error("Fallback must be the matching GitHub assistant release asset.");
+  }
+  if (primary.href !== source.href &&
+      (body.mirror_verification?.url !== body.download_url ||
+       body.mirror_verification?.size_bytes !== size_bytes || body.mirror_verification?.sha256 !== sha256)) {
+    throw new Error("Missing matching mirror verification from the publisher.");
+  }
+  const publishedAt = Date.parse(body.published_at);
+  if (!Number.isFinite(publishedAt) || typeof body.release_notes !== "string") {
+    throw new Error("Invalid release metadata.");
+  }
+  return { product, platform, latest_version, asset_name, size_bytes, sha256,
+    release_notes: body.release_notes, published_at: new Date(publishedAt).toISOString(),
+    download_url: primary.href, fallback_download_url: source.href, updated_at: utcNow() };
+}
+
+async function saveAssistantUpdate(env, manifest) {
+  const raw = await readState(env, STATE_ASSISTANT_UPDATE_INFO);
+  if (raw) {
+    const old = JSON.parse(raw);
+    const nextParts = manifest.latest_version.slice(1).split(".").map(BigInt);
+    const oldParts = old.latest_version.slice(1).split(".").map(BigInt);
+    const changed = nextParts.findIndex((part, index) => part !== oldParts[index]);
+    if (changed >= 0 && nextParts[changed] < oldParts[changed]) {
+      return jsonResponse({ ok: false, message: "A newer assistant version has already been announced." }, 409);
+    }
+    if (changed === -1 && (old.sha256 !== manifest.sha256 || old.size_bytes !== manifest.size_bytes)) {
+      return jsonResponse({ ok: false, message: "Changed installer bytes require a new version." }, 409);
+    }
+  }
+  const result = await env.DB.prepare(
+    `INSERT INTO worker_state (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+     WHERE worker_state.value = ?`
+  ).bind(STATE_ASSISTANT_UPDATE_INFO, JSON.stringify(manifest), manifest.updated_at, raw).run();
+  if (!result.meta.changes) {
+    return jsonResponse({ ok: false, message: "A concurrent publish changed the feed. Retry the release." }, 409);
+  }
+  return jsonResponse({ ok: true, update: manifest });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
       return jsonResponse({ ok: true, service: "yeehe-telemetry" });
+    }
+
+    if (request.method === "GET" && url.pathname === "/assistant-update") {
+      try {
+        const raw = await readState(env, STATE_ASSISTANT_UPDATE_INFO);
+        return raw ? jsonResponse(JSON.parse(raw)) : new Response(null, {
+          status: 204, headers: { "cache-control": "no-store" },
+        });
+      } catch {
+        return jsonResponse({ ok: false, message: "Could not load assistant update." }, 500);
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/admin/assistant-update") {
+      if (!isAuthorizedAdminRequest(request, env)) {
+        return jsonResponse({ ok: false, message: "Unauthorized" }, 401);
+      }
+      let manifest;
+      try {
+        manifest = assistantUpdateManifest(await request.json());
+      } catch (error) {
+        return jsonResponse({ ok: false, message: String(error.message) }, 400);
+      }
+      try {
+        return await saveAssistantUpdate(env, manifest);
+      } catch {
+        return jsonResponse({ ok: false, message: "Could not save assistant update." }, 500);
+      }
     }
 
     if (request.method === "GET" && url.pathname === "/app-update") {

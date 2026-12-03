@@ -6438,10 +6438,11 @@ async function openReviewConversation(sessionId) {
   reviewConversationState.streamAnswerText = "";
   reviewConversationState.streamPhase = "reasoning";
   reviewConversationState.streamActive = false;
-  reviewConversationState.eventCursor = 0;
-  const snapshot = await api(`/api/ai-review/conversations/${encodeURIComponent(sessionId)}`);
+  if (reviewConversationState.eventSource) reviewConversationState.eventSource.close();
+  const snapshot = await api(`/api/ai-review/conversations/${encodeURIComponent(sessionId)}?composer=true`);
   if (reviewConversationState.currentId !== sessionId) return;
   reviewConversationState.snapshot = snapshot;
+  reviewConversationState.eventCursor = snapshot.event_cursor || 0;
   const session = snapshot.session || {};
   reviewConversationState.sourceLanguage = session.source_language || "auto";
   reviewConversationState.targetLanguages = Array.isArray(session.target_languages) && session.target_languages.length ? session.target_languages : ["auto"];
@@ -6452,7 +6453,7 @@ async function openReviewConversation(sessionId) {
   renderReviewConversationList();
   renderReviewConversationSnapshot();
   await refreshReviewLearningStatus();
-  connectReviewConversationEvents(sessionId);
+  if (reviewConversationState.currentId === sessionId) connectReviewConversationEvents(sessionId);
 }
 
 function renderReviewConversationSnapshot() {
@@ -6795,7 +6796,8 @@ async function restoreReviewMemory() {
 function renderReviewAttachments(attachments) {
   const container = $("reviewAttachmentChips");
   container.innerHTML = "";
-  attachments.filter((attachment) => !attachment.sent_at).forEach((attachment) => {
+  const pending = attachments.filter((attachment) => !attachment.sent_at);
+  pending.forEach((attachment) => {
     const chip = document.createElement("span");
     chip.className = "review-attachment-chip";
     const openButton = document.createElement("button");
@@ -6851,7 +6853,7 @@ function renderReviewConversationResults(taskResults) {
 async function refreshCurrentReviewConversation() {
   const sessionId = reviewConversationState.currentId;
   if (!sessionId) return;
-  const snapshot = await api(`/api/ai-review/conversations/${encodeURIComponent(sessionId)}`);
+  const snapshot = await api(`/api/ai-review/conversations/${encodeURIComponent(sessionId)}?composer=true`);
   if (reviewConversationState.currentId !== sessionId) return;
   reviewConversationState.snapshot = snapshot;
   const sessionIndex = reviewConversationState.sessions.findIndex((item) => item.id === snapshot.session?.id);

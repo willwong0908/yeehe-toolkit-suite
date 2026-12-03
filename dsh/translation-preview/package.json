@@ -1,0 +1,55 @@
+{
+  "name": "@yeehe/dsh-translation-preview",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.mjs",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.mjs",
+    "attachments.mjs",
+    "model.mjs",
+    "guide-rules.mjs",
+    "client.mjs",
+    "cordis.patch.yml",
+    "workbook.py",
+    "table_input.py",
+    "language_scope.py",
+    "language-aliases.json",
+    "memoq_resources.py",
+    "workbook-resources.mjs",
+    "memoq_export.py",
+    "雾港灯会.xlsx",
+    "chat-learning.mjs",
+    "live-style.mjs",
+    "style-jobs.mjs",
+    "specialist.mjs",
+    "workbook-run.mjs"
+  ],
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": "0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5"
+  }
+}

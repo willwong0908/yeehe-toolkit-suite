@@ -1,0 +1,5 @@
+- id: ui-brand-official
+  disabled: true
+- insert:
+    - id: yeehe-mascot
+      name: '@yeehe/dsh-mascot'

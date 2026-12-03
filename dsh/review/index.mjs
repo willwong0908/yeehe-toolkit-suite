@@ -1,0 +1,308 @@
+import { readFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
+import { workers } from './bridge.mjs'
+import { registerReviewIntake } from './intake.mjs'
+import { advanceReview } from './advance.mjs'
+import { runDriver, sameReviewModel } from './run-driver.mjs'
+
+export const name = 'yeehe-review'
+export const inject = ['tools','skills','settings','credentials','llm','jobs','sandboxPolicy','systemPrompt','yeeheWorkbench']
+const skillPath = fileURLToPath(new URL('./skills/yeehe-review/SKILL.md',import.meta.url))
+const str = {type:'string'}, req = {type:'string',required:true}, integer = {type:'integer'}
+const strings = {type:'array',items:str}
+const object = {type:'object',additionalProperties:true}
+const mapping = {type:'object',additionalProperties:false,properties:{attachment_id:req,language:req,
+  scope:str,source_language:str,source_column_index:integer,target_column_index:integer,reference_column_indexes:{type:'array',items:integer},
+  source_pointer:str,target_pointer:str}}
+const ops = {
+  status:['查看当前审校项目的任务和语言、进度、待确认学习问题。',{}],
+  inspect:['读取当前工作区文件的结构、真实同一行样例和附件 ID。',{files:{...strings,required:true}}],
+  attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或读取待审文件的 attachmentId、样例和列映射。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
+  importFeedback:['导入本项目导出并由用户填写 agree/disagree 与理由的审校结果 Excel。用 attached 返回的 fileId；后端核验项目及条目，并按现有自动学习设置处理。',{fileId:req}],
+  prepare:['冻结并预览多语言审校映射和用户本轮要求。表格列索引从 0 开始；非表格可用指针。',{attachments:strings,text:str,
+    mappings:{type:'array',items:mapping},sourceLanguage:str,targetLanguages:strings,requirements:str,template:str,termBase:str,translationMemory:str,remoteBases:strings}],
+  start:['启动已核对映射的审校，并用返回的 runId 调用一次 next。用户新消息明确要求继续上次中断任务时，用原 runId 并传 resume:true，从已完成条目后接续。',{runId:req,resume:{type:'boolean'}}],
+  next:['使用 start 返回的 runId。本地分批调用所选模型。长任务返回 background 后结束本轮，DSH 会在完成时自动通知。finished 含各语言统计；需要 Excel 时传 exportFiles:true。',{runId:req,exportFiles:{type:'boolean'}}],
+  interruptRun:['停止指定审校任务，保留已提交结果。',{runId:req}],
+  submit:['回传当前批次的结构化判断；用 context_requests 请求额外证据；后端核对 ID 覆盖并在复核时返回查证材料。',{packetId:req,response:{...object,required:true}}],
+  report:['按页读取审校结论。issue 为不通过，clean 为通过。请求失败单独计数。',{taskId:req,offset:integer,limit:integer,kind:{type:'string',enum:['all','issue','clean']}}],
+  anchor:['读取追问所锚定的具体结果与反馈，仅限当前项目。',{taskId:req,resultId:req}],
+  evidence:['查当前结果条目同源邻行、实际用例、术语或冻结规范。',{taskId:req,resultId:req,kind:{type:'string',enum:['search','terms','rules','neighbors']},query:str}],
+  export:['导出当前审校报告 Excel 至工作区。',{taskId:req}],
+  memory:['查看本项目的会话规范、案例和待确认反馈。',{}],
+  lookupTM:['仅在需要核实历史译法时，用有歧义的原文短语搜索本任务选定的记忆库。',{runId:req,query:req,sourceLanguage:req,targetLanguage:req}],
+}
+const manual = new Set([...Object.keys(ops),'ignore','legacyDiscover','legacyList','legacyImport','legacyRuleSources','legacyRules','importLegacyRules','resources','feedbackFile','editMemory','restoreMemory','answerLearning','retryLearning','options'])
+const readOnly = new Set(['status','report','anchor','evidence','memory','lookupTM'])
+for (const op of ['projectMemoQ','projectMemoQLogin','projectMemoQLogout','listRemoteBases','setRemoteBases','saveTemplate',
+  'pendingFiles','resumeAttachment','removeAttachment','resourceCatalog','learningActivity','memoryRevision']) manual.add(op)
+async function identity(ctx,project,start,traditional) {
+  const provider=ctx.llm.listConfigurableProviders().find(p => p.provider === 'deepseek-official')
+  const desc=provider && ctx.settings.describe({redactSecrets:true}).find(s => s.ns === provider.settingsNs)
+  const profile=provider?.settingsPath.reduce((value,key)=>value?.[key],desc?.value)
+  const learningModel=profile?.models?.[0]?.id||'deepseek-flash'
+  const official=await ctx.yeeheWorkbench.legacyRoute({provider:'deepseek-official',model:learningModel})
+  if(!start)return {...official,learningModel}
+  const chat=await ctx.yeeheWorkbench.projectModel(project.sessionId,'review')
+  const selected=project.resources.executionModel||chat
+  if(traditional&&selected.provider!=='deepseek-official')throw Error('请在项目对话中使用所选审校模型启动任务。')
+  const route=await ctx.llm.resolveCallConfig(selected)
+  return {...official,model:route.model,learningModel:traditional?route.model:learningModel,
+    route,dedicated:!!project.resources.executionModel}
+}
+export function apply(ctx) {
+  ctx.effect(() => ctx.yeeheWorkbench.registerHelp('AI 审校',
+    '点左侧「AI 审校」，在旁边选择或新建审校项目。',
+    '在项目聊天框粘贴原译文或添加文件。文件会按表头和样例识别；也可以在聊天里直接指定工作表与列。在聊天框选源语种、目标语种和审校强度（默认中档），按需选择术语库和记忆库，写下本次要求后发送。完成后点「查看报告」，在右侧查看通过、不通过及修改建议。可忽略或追问具体条目，也可导出 Excel。'),
+    'AI 审校使用说明')
+  const pool=workers()
+  const driver=runDriver()
+  const humanTurns=new Map(), stoppedTurns=new Map(), interrupts=new Map()
+  function stopTurn(sessionId,turn=humanTurns.get(sessionId)){
+    stoppedTurns.set(sessionId,turn)
+  }
+  function assertCanRun(sessionId){
+    if(stoppedTurns.has(sessionId)&&stoppedTurns.get(sessionId)===humanTurns.get(sessionId))
+      throw Error('本轮审校已停止，等待用户发来新消息后才能重新启动。')
+  }
+  ctx.on('llm/stream',async function*(options,next){
+    const sessionId=options.sessionId
+    if(!options.purpose&&ctx.yeeheWorkbench.getProject(sessionId)?.module==='review'){
+      const user=options.messages.findLast(message=>message.role==='user'&&message.source?.kind==='user')
+      if(user?.id)humanTurns.set(sessionId,user.id)
+    }
+    yield* next()
+  })
+  function interrupt(project,runId,{block=true,turn=humanTurns.get(project.sessionId)}={}){
+    const {sessionId}=project
+    if(block)stopTurn(sessionId,turn)
+    driver.stop(sessionId,runId)
+    const key=sessionId+'/'+runId
+    if(interrupts.has(key))return interrupts.get(key)
+    const result=pool.call(project,'interruptRun',{runId}).then(result=>{
+      if(result.tasks)publish(sessionId,result.tasks)
+      return result
+    }).finally(()=>interrupts.delete(key))
+    interrupts.set(key,result)
+    return result
+  }
+  function registerBackground(project,runId,pending,turn){
+    const {sessionId}=project
+    return ctx.jobs.start({owner:sessionId,kind:'review',label:'AI 审校',run:()=>{
+      let cancellation
+      return {
+        cancel(){
+          cancellation??=interrupt(project,runId,{turn}).catch(error=>ctx.logger.warn(error.message))
+        },
+        done:pending.then(async({value,error})=>{
+          if(cancellation)await cancellation
+          if(driver.current(sessionId)!==runId)return {status:'killed'}
+          if(error){
+            await interrupt(project,runId,{block:false})
+            return {status:'failed',detail:error.message}
+          }
+          driver.stop(sessionId,runId)
+          return {status:value.state==='finished'?'completed':'failed',
+            result:JSON.stringify({state:value.state,runId,reports:value.reports})}
+        })
+      }
+    }})
+  }
+  ctx.on('yeehe/execution-model-changed',project=>{
+    const runId=driver.current(project.sessionId)
+    if(project.module==='review'&&runId)return interrupt(project,runId)
+  })
+  ctx.on('session/event',(session,event)=>{
+    const project=ctx.yeeheWorkbench.getProject(session.id)
+    if(project?.module!=='review')return
+    const runId=driver.current(session.id)
+    const stopped=event.type==='turn/end'&&['aborted','cancelled','canceled','interrupted'].includes(event.data.reason?.kind)
+    const failed=event.type==='turn/end'&&['error','failed'].includes(event.data.reason?.kind)
+    if(stopped)stopTurn(session.id)
+    if(runId&&(stopped||failed||event.type==='model/selection'&&!project.resources.executionModel))
+      return interrupt(project,runId,{block:!failed})
+  },{global:true})
+  ctx.systemPrompt?.section({name:'yeehe-review-attachments',order:220,text:({agent})=>{
+    const project=agent?.session?.id&&ctx.yeeheWorkbench.getProject(agent.session.id)
+    if(project?.module!=='review')return ''
+    const r=project.resources||{}
+    return [
+      '当前审校语向（来自聊天框）：'+JSON.stringify({sourceLanguage:r.sourceLanguage||'auto',targetLanguage:r.targetLanguage||'auto'}),
+      '以明确选择的语种限定列和任务范围。auto 才需要识别。即使文件包含其他语言，也只审所选语向，不询问是否改做其他语种。可识别的表头直接交给 prepare，无需逐列编写映射。',
+      '审校对话中的附件先用 yeehe_review_attached 列出、按 fileId 识别。直接发送已填写的反馈结果表或要求从中学习时，对 kind=feedbackWorkbook 调用 yeehe_review_importFeedback，按返回结果报告；仅要求查看时不提交。普通审校文件继续正常审校。',
+      '后台回执和任务停止通知都不是用户要求。停止或中断后禁止自动重新准备或启动。仅当用户在新消息明示继续时，用 status 查询原 runId，再以 resume:true 继续。'
+    ].join('\n')
+  }})
+  const knownStatuses = new Map()
+  const deleting = new Set()
+  const unregister = ctx.yeeheWorkbench.registerCleaner('review',{
+    async isBusy(project) {
+      return Boolean((await pool.call(project,'isBusy',{})).busy)
+    },
+    async remove(project) {
+      deleting.add(project.sessionId)
+      try {
+        if ((await pool.call(project,'isBusy',{})).busy) throw new Error('审校或学习任务仍在运行，请结束后删除项目。')
+        await pool.stop(project)
+        await pool.call(project,'deletePrivateProject',{})
+      } finally {
+        deleting.delete(project.sessionId)
+      }
+    }
+  })
+  ctx.on('dispose',unregister)
+  function publish(sessionId, tasks) {
+    for (const task of tasks || []) {
+      const id = task.id || task.task_id
+      const status = ({completed_with_errors:'completed',recovering:'running'})[task.status] || task.status || 'pending'
+      const report = Boolean(task.exportable || ['completed','failed','interrupted'].includes(status))
+      const title = '审校报告 · ' + task.target_language + (task.status==='completed_with_errors'?' · 部分失败':'')
+      const key = sessionId + '/' + id
+      const state = title + '/' + status + '/' + report
+      if (knownStatuses.get(key) === state) continue
+      ctx.yeeheWorkbench.recordTask(sessionId,'review',{id,title,status,report})
+      knownStatuses.set(key,state)
+    }
+  }
+  ctx.on('dispose',()=>{driver.close();pool.close()})
+  async function executePacket(project,packet,signal){
+    const {sessionId}=project
+    const messages=packet.messages.map(({role,content})=>({role,content}))
+    if(packet.hasTM)messages.unshift({role:'system',content:'仅当历史用词确实影响判断时，可先返回 {"tm_queries":["原文短语"]}，最多三条。否则直接按原规则给出完整 items。'})
+    const generate=()=>ctx.yeeheWorkbench.executionJson(packet.route,sessionId,messages,'yeehe-review',signal)
+    let result=await generate()
+    if(packet.hasTM&&Array.isArray(result.tm_queries)&&!result.items){
+      const evidence=[]
+      for(const query of [...new Set(result.tm_queries)].slice(0,3)){
+        if(typeof query!=='string'||!query.trim()||query.length>256)throw Error('审校模型返回了无效的记忆库查询。')
+        evidence.push({query,...await pool.call(project,'lookupTM',{runId:packet.runId,sourceLanguage:packet.sourceLanguage,targetLanguage:packet.targetLanguage,query})})
+      }
+      messages.push({role:'user',content:'记忆库查证结果如下。结合实际证据提交最终 items。\n'+JSON.stringify(evidence)})
+      result=await generate()
+    }
+    if(!Array.isArray(result.items))throw Error('审校模型返回的批次缺少 items，请重试。')
+    signal.throwIfAborted()
+    await pool.call(project,'submitExecution',{packetId:packet.packetId,response:result})
+    return {state:'submitted',taskId:packet.taskId,kind:packet.kind,model:packet.route.model,count:result.items.length}
+  }
+  async function judgePacket(project,packet,signal) {
+    if(!packet.route)return packet
+    const {sessionId}=project
+    const selected=ctx.yeeheWorkbench.getProject(sessionId).resources.executionModel
+    const current=await ctx.llm.resolveCallConfig(selected||await ctx.yeeheWorkbench.projectModel(sessionId,'review'))
+    if(!!selected!==!!packet.dedicated||!sameReviewModel(current,packet.route)){
+      await interrupt(project,packet.runId)
+      throw Error('审校模型已更改，旧任务已停止，请使用当前模型重新发起审校。')
+    }
+    signal.throwIfAborted()
+    try{return await executePacket(project,packet,signal)}
+    catch(error){
+      if(signal.aborted)throw error
+      await pool.call(project,'failExecution',{packetId:packet.packetId})
+      return {state:'execution_failed',taskId:packet.taskId,model:packet.route.model,error:'指定审校模型未成功返回本批结果。请在任务报告中查看失败条目。'}
+    }
+  }
+  async function call(sessionId,op,args,signal) {
+    const work=['prepare','start','next','submit'].includes(op)
+    if(work){assertCanRun(sessionId);signal?.throwIfAborted()}
+    await ctx.yeeheWorkbench.requireKey()
+    const project=await ctx.yeeheWorkbench.requireProject(sessionId,'review')
+    if (deleting.has(sessionId)) throw new Error('项目正在删除')
+    if(op==='importFeedback'){
+      const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(sessionId)||[]
+      const file=files.find(f=>f.id===args.fileId)
+      if(!file?.path)throw Error('当前对话找不到这份附件，请添加审校反馈结果表。')
+      if(!/\.xlsx$/i.test(file.name))throw Error('请选择填写了反馈的审校结果 Excel（.xlsx）。')
+      args={path:file.path}
+    }
+    if(op==='interruptRun')return interrupt(project,args.runId)
+    const model = ['start','next','submit','ignore','answerLearning','retryLearning','feedbackFile','importFeedback'].includes(op) ? await identity(ctx,project,op==='start',args.mode==='traditional') : undefined
+    if(work){assertCanRun(sessionId);signal?.throwIfAborted()}
+    if(op==='next'){
+      if(!args.runId || driver.current(sessionId)!==args.runId)throw Error('请先成功启动本次审校，再使用 start 返回的 runId。')
+      const runId=args.runId
+      const turn=humanTurns.get(sessionId)
+      let cancellation
+      const abort=()=>{cancellation??=interrupt(project,runId,{turn}).catch(error=>ctx.logger.warn(error.message))}
+      signal?.addEventListener('abort',abort,{once:true})
+      if(signal?.aborted)abort()
+      let result
+      try{result=await driver.poll(sessionId,runId,async runSignal=>{
+        runSignal.throwIfAborted()
+        const response=await pool.call(project,op,args,model)
+        const finished=await advanceReview(response,{
+          signal:runSignal,runId,next:runId=>pool.call(project,'next',{runId}),
+          judge:packet=>judgePacket(project,packet,runSignal)
+        })
+        runSignal.throwIfAborted()
+        if(finished.tasks)publish(sessionId,finished.tasks)
+        if(finished.state==='finished'){
+          const summary=await pool.call(project,'finishSummary',{runId,exportFiles:args.exportFiles===true})
+          return {state:'finished',runId,reports:summary.reports,tasks:finished.tasks}
+        }
+        return finished
+      },pending=>registerBackground(project,runId,pending,turn)).catch(async error=>{
+        if(driver.current(sessionId)===runId)await interrupt(project,runId,{block:false})
+        throw error
+      })}finally{
+        signal?.removeEventListener('abort',abort)
+        if(cancellation)await cancellation
+      }
+      if(['finished','superseded','interrupted','not_started'].includes(result.state))driver.stop(sessionId,runId)
+      return result
+    }
+    const response = await pool.call(project,op,args,model)
+    if (response.tasks) publish(sessionId,response.tasks)
+    if(op==='start'&&args.mode==='agent'){
+      driver.bind(sessionId,args.runId)
+      if(signal?.aborted||(stoppedTurns.has(sessionId)&&stoppedTurns.get(sessionId)===humanTurns.get(sessionId))){
+        await interrupt(project,args.runId)
+        signal?.throwIfAborted()
+        assertCanRun(sessionId)
+      }
+    }
+    return response
+  }
+  registerReviewIntake(ctx,call)
+  for (const [op,[description,parameters]] of Object.entries(ops)) {
+    ctx.tools.register(defineTool({name:'yeehe_review_'+op,description,parameters,
+      output:{schema:object,render:(_args,out)=>[{type:'text',text:JSON.stringify(out)}]},
+      async execute(args,exec) {
+        const session=exec.agent?.session
+        if (!session?.id) throw new Error('请在审校项目对话中操作。')
+        if (!readOnly.has(op) && ctx.sandboxPolicy.resolve({session}).mode==='read-only') throw new Error('当前会话处于只读模式。')
+        if(op==='attached'){
+          await ctx.yeeheWorkbench.requireKey()
+          const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(session.id)||[]
+          if(!args.fileId)return {files:files.map(({id,name})=>({id,name}))}
+          const file=files.find(f=>f.id===args.fileId)
+          if(!file?.path)throw Error('当前会话找不到此附件，请重新添加。')
+          const inspected=await call(session.id,'inspectStaged',{path:file.path,name:file.name,detectFeedback:!args.asReviewInput})
+          return {...inspected,fileId:file.id}
+        }
+        return call(session.id,op,op==='start'?{...args,mode:'agent'}:args,exec.signal)
+      }}),{when:({agent})=>ctx.yeeheWorkbench.getProject(agent.session.id)?.module==='review'})
+  }
+  const skill={name,description:'读取多语言文件并确认映射，按需查证，逐项审校、导出和回溯结果。',invocation:{modelInvocable:true,userInvocable:true},
+    provider:name,source:'bundled',resourceBase:{kind:'directory',path:dirname(skillPath)}}
+  ctx.skills.registerProvider(()=>({name,list:async()=>[{...skill,rank:BUNDLED_SKILL_RANK,locator:skillPath}],
+    get:async()=>({...skill,content:await readFile(skillPath,'utf8')})}))
+  ctx.inject(['connection'],host=>host.connection.fetch.register({
+    path:'/api/yeehe/review',methods:['POST'],requestBody:'buffered',
+    async fetch(req) {
+      const msg=await req.json().catch(()=>null)
+      if (msg?.type!=='client-request'||msg.method!=='yeehe/review'||typeof msg.rpcId!=='string'||!msg.payload)
+        return new Response('Invalid review request',{status:400})
+      const wrap=result=>Response.json({type:'server-response',rpcId:msg.rpcId,result})
+      try {
+        const {sessionId,op,...args}=msg.payload
+        if (!manual.has(op)) throw new Error('未知审校操作')
+        return wrap({ok:true,value:await call(sessionId,op,args)})
+      } catch(e) { return wrap({ok:false,error:{code:'yeehe/review-error',message:e.message,details:{}}}) }
+    }
+  }))
+}
+

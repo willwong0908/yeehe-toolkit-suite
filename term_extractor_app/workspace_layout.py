@@ -525,7 +525,8 @@ button:disabled { opacity: 0.58; cursor: not-allowed; }
 .composer-chip:hover { border-color: var(--line); background: var(--panel-soft); }
 .review-attachment-chip { display: inline-flex; align-items: center; gap: 6px; padding: 0px; overflow: hidden; background: var(--panel-soft); }
 .review-attachment-open { padding: 7px 3px 7px 10px; border: 0px; background: transparent; color: inherit; font-size: inherit; }
-.review-attachment-remove { width: 26px; height: 26px; padding: 0px; margin-right: 3px; border: 0px; border-radius: 50%; background: transparent; color: var(--muted); }
+.review-attachment-chip { position: relative; padding-right: 24px; }
+.review-attachment-remove { position: absolute; top: 1px; right: 1px; width: 23px; height: 23px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); }
 .review-attachment-remove:hover { color: var(--ink); background: var(--panel-soft); }
 .review-message-files { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 9px; }
 .review-message-file { display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-soft); color: var(--ink); cursor: default; }

@@ -131,6 +131,13 @@ class ReviewLearningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 learning.apply_memory_update(old, {**response, **changes}, feedback)
 
+    def test_imported_rule_without_weight_can_keep_learning(self):
+        previous = {'id': 'legacy', 'text': '界面按钮使用动词', 'active': True,
+                    'few_shot': {'source_text': '打开', 'target_text': 'Open'}}
+        rules = learning.apply_memory_update([previous], {'triggered_ids': ['legacy'], 'new_rules': []})
+        self.assertEqual(rules, [{**previous, 'weight': 2.0}])
+        self.assertNotIn('weight', previous)
+
     def test_few_shot_excluded_from_quota_and_candidates_not_injected(self):
         example = {'source_text':'s' * 100, 'target_text':'t' * 100}
         old = [{'id':str(i), 'text':str(i) + 'n' * 499, 'weight':1., 'active':i < 6,

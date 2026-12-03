@@ -71,7 +71,7 @@ def get_session(session_id: str) -> dict[str, Any] | None:
     return _session_to_dict(row) if row else None
 
 
-def get_session_snapshot(session_id: str) -> dict[str, Any] | None:
+def get_session_snapshot(session_id: str, *, composer: bool = False) -> dict[str, Any] | None:
     init_db()
     with get_connection() as conn:
         # A chat refresh reads several related tables. Start one read transaction
@@ -83,9 +83,12 @@ def get_session_snapshot(session_id: str) -> dict[str, Any] | None:
             return None
         session = _session_to_dict(session_row)
         attachments = conn.execute(
-            "SELECT * FROM review_attachments WHERE session_id = ? ORDER BY created_at",
+            ("SELECT id, original_filename, size_bytes, file_type, mapping_mode, mapping_preset_id, sent_at "
+             "FROM review_attachments WHERE session_id = ? AND sent_at IS NULL ORDER BY created_at, rowid"
+             if composer else "SELECT * FROM review_attachments WHERE session_id = ? ORDER BY created_at"),
             (session_id,),
         ).fetchall()
+        cursor = conn.execute("SELECT MAX(id) FROM review_session_events WHERE session_id=?", (session_id,)).fetchone()[0] or 0
         messages = conn.execute(
             "SELECT * FROM review_messages WHERE session_id = ? ORDER BY created_at, rowid",
             (session_id,),
@@ -105,7 +108,8 @@ def get_session_snapshot(session_id: str) -> dict[str, Any] | None:
     from .learning_qa import questions as learning_questions
     return {
         "session": session,
-        "attachments": [_attachment_to_dict(row) for row in attachments],
+        "event_cursor": cursor,
+        "attachments": [dict(row) if composer else _attachment_to_dict(row) for row in attachments],
         "messages": [_message_to_dict(row) for row in messages],
         "questions": [_question_to_dict(row) for row in questions],
         "workspace_runs": [_run_to_dict(row) for row in runs],
@@ -507,7 +511,8 @@ def delete_pending_attachment(session_id: str, attachment_id: str) -> None:
             raise ValueError("附件不存在")
         if row["sent_at"]:
             raise ValueError("已发送的附件不能从对话中移除")
-        conn.execute("DELETE FROM review_attachments WHERE id = ?", (attachment_id,))
+        if not conn.execute("DELETE FROM review_attachments WHERE id = ? AND sent_at IS NULL", (attachment_id,)).rowcount:
+            raise ValueError("附件状态已改变，请刷新")
     path = Path(str(row["stored_path"] or ""))
     try:
         resolved = path.resolve()
@@ -516,6 +521,8 @@ def delete_pending_attachment(session_id: str, attachment_id: str) -> None:
     except OSError:
         pass
     emit_event(session_id, "attachment.deleted", {"attachment_id": attachment_id})
+
+
 
 
 def add_message(

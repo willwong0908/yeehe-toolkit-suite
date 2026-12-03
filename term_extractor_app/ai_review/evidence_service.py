@@ -6,7 +6,7 @@ import json
 import asyncio
 from typing import Any
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 EVIDENCE_INSTRUCTION = """按需查证工作方法（不改变本次审校范围）：
 完整检查每条原译文和独立问题，不能因规范或案例相似而整条免检。
 若存在会影响判断的具体疑点，可在最终 JSON 顶层额外返回 context_requests 数组；明确的条目无需请求。
@@ -15,40 +15,33 @@ EVIDENCE_INSTRUCTION = """按需查证工作方法（不改变本次审校范围
 每项为 {"item_id":"本批ID","kind":"search|neighbors|terms|rules","query":"具体关键词或规范ID","field":"all|source|target|info","reason":"要解决的具体疑点"}。
 判断依赖项目正式译名时，必须包含 kind=terms、requires_project_term=true 的请求，query 逐字填写原文中的待核对术语。普通句意查证不设置此标记。
 search 仅查同文件的原译文及真实参考信息；neighbors 只查同文件同工作表邻行，位置相邻不代表相关；terms 查冻结术语；rules 查本次会话规范。
-可为已报问题核实依据，也可为尚未报错但有具体风险的条目查证；不得把不确定直接当作无错。每批最多3个条目、每个条目最多2项请求。
+可为已报问题核实依据，也可为尚未报错但有具体风险的条目查证。has_issue 只记录可由现有证据指出的问题。没有项目术语依据时，名称差异本身不算错误。每批最多3个条目、每个条目最多2项请求。
 items 仍须完整返回全部本批ID，包含当前判断。不要为了调用工具而查资料，不编造角色、技能ID、标签展开或项目规定。
 会话规范仅解决其适用范围内的具体疑点；允许意译不等于可以改变条件、数值、否定或作用对象。术语推荐不等于每处都强制替换。
 {name=value} 可能是合法的词形或默认值语法，变量数量差异也可能是并列修饰；未查到引擎定义时不能断言标签失效。
 """.strip()
 
 VERIFICATION_INSTRUCTION = """这是按需查证复核。只复核本次指定ID，保持原审校范围，逐项检查原判断及其他独立问题。
-资料和原判断均可能不充分，不能把已有译文的重复出现当作正确答案。未查到依据时明确保留疑点，不编造规范。
+资料和原判断均可能不充分，不能把已有译文的重复出现当作正确答案。每条必须给出二元结论：有确定错误则不通过，没有确定错误则通过。没有规范支持的术语疑点不构成错误。
 仅在取得具体证据且该证据确实解决原报错时才能撤回问题。新增或撤回问题时，返回 evidence_refs（使用本次返回的证据引用）及 verification_reason（简短中文说明证据如何解决疑点）；还存在任何独立错误时不得整条改为无错。
 每条必须给 verification_reason。优先回到原译文判断：若依据来自当前句，逐字摘录 source_quote 和 target_quote，说明这两处如何解决疑点，可替代外部引用。原译文支持现有译法、没有具体剩余风险时判无错。
-只有缺少会改变结论的项目事实才填写 project_question（问项目方一个具体问题，指出所涉词句）及 decision_impact（不同答案分别如何影响当前译法）。此时 has_issue 只记录已经确定的独立错误；若有，必须另填 independent_issue，说明与该问题无关且不受答案影响的具体错误。若唯一争议是官方名称，即使字面不同，也只提问，不建议替换。不能用“请核实译文”等泛泛提问。
+术语未收录绝不能冲掉可由原译文直接确认的错译、漏译、多译、数字或占位符错误。即使正式译名未知，整句与原文无关也必须判不通过并说明实际错译。issue 和 suggestion 只针对已确认错误。
 保持完整修改建议，不能遗漏未修改的段落、Tag或变量。最后只返回 items JSON，不再发起查证请求。
-逐项回答 questions 中的具体疑点。verification_reason 写清“哪条资料或哪处原译文→能证明什么”。对于 required_terms，只有该原文术语本身的项目术语记录可用于确定正式译名；应引用对应记录并写明登记译名。查不到时必须给 project_question 和 decision_impact，点名原文、当前译名和需要项目方提供的信息。查到当前句或多个重复译法不能证明正式译名。
+逐项处理 questions 中的疑点。verification_reason 写清哪条资料或哪处原译文能证明什么。对于 required_terms，只有原文术语本身的项目术语记录可以证明正式译名。没有记录时可简述依据不足，同时照常检查句意；请勿提问、返回第三种状态或建议凭字面替换名称。
 """.strip()
 
 
 def verification_display(audit: dict, has_issue: bool) -> tuple[str, str]:
-    if not audit.get('unresolved'):
-        if audit.get('basis'):
-            return ('是' if has_issue else '否'), '初审疑点：' + '；'.join(dict.fromkeys(audit['questions'])) + '\n复核依据：' + audit['basis'] + '\n判断：' + audit['reason']
-        return '', ''
+    label = '不通过' if has_issue else '通过'
     if audit.get('status') == 'project':
-        label = '需项目确认'
-        detail = audit['question'] + ' ' + audit['impact']
-        if audit.get('evidence_gap'):
-            detail = audit['evidence_gap'] + '\n' + detail
-    else:
-        label = '复核未完成'
-        detail = audit.get('failure') or '历史结果缺少完整查证记录。'
-        if audit.get('questions'):
-            detail += ' 初审疑点：' + '；'.join(audit['questions'])
-        detail += ' 初审' + ('发现问题' if has_issue else '未发现问题') + '，可重新审校此条。'
-        return label, detail
-    return ('是（另需项目确认）' if has_issue else label), detail
+        return label, audit.get('evidence_gap') or ''
+    if audit.get('status') == 'failed' or audit.get('unresolved'):
+        return label, (audit.get('failure') or '复核执行失败。') + ' 已保留初审结论，可重新审校此条。'
+    return label, '\n'.join(filter(None, [
+        audit.get('evidence_gap'),
+        '复核依据：' + audit['basis'] if audit.get('basis') else '',
+        '判断：' + audit['reason'] if audit.get('reason') else '',
+    ]))
 
 
 def _json(value: Any) -> str:
@@ -285,26 +278,14 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
                 src = str(after.get('source_quote') or '').strip()
                 tgt = str(after.get('target_quote') or '').strip()
                 quoted = bool(src and tgt and src in item['source_text'] and tgt in item['target_text'])
-                question = str(after.get('project_question') or '').strip()
-                impact = str(after.get('decision_impact') or '').strip()
                 missing_terms = [term for term, matches in term_refs[id_].items() if not matches]
-                if missing_terms and not question:
-                    question = '请项目方确认：' + '；'.join(dict.fromkeys(
-                        q['reason'] for q in requests[id_] if q['query'] in missing_terms))
-                    impact = '若当前译名为项目指定用语则保留，否则按项目提供的正式译名修改。'
                 if not isinstance(used, list) or any(not isinstance(ref,str) or ref not in refs for ref in used):
                     continue
-                if not question and any(not any(ref in used for ref in matches)
-                                        for matches in term_refs[id_].values()):
-                    continue
-                if question and after.get('has_issue') and not str(after.get('independent_issue') or '').strip():
-                    if config.get('mode') == 'directional':
-                        continue
-                    after = {**after, 'has_issue':False, 'issue':'', 'issue_type':'', 'suggestion':''}
-                if bool(question) != bool(impact) or not reason or suggestion_problem(item, after):
+                if not reason or suggestion_problem(item, after):
                     continue
                 changed = bool(original[id_].get('has_issue')) != bool(after.get('has_issue'))
-                if not (used or quoted) and (not question or (changed and after.get('has_issue'))):
+                no_confirmed_issue = bool(missing_terms) and not changed and not after.get('has_issue')
+                if not (used or quoted or no_confirmed_issue):
                     continue
                 basis = []
                 if quoted:
@@ -317,9 +298,11 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
                             else:
                                 location = '项目术语' if block['kind']=='terms' else f"{record.get('sheet','')} 第{record.get('position','')}行"
                                 basis.append(f"{location}：{record.get('source','')} → {record.get('target','')}")
-                after['_verification'] = {'dependencies': dependencies[id_], 'unresolved': bool(question),
+                for key in ('project_question', 'decision_impact', 'independent_issue'):
+                    after.pop(key, None)
+                after['_verification'] = {'dependencies': dependencies[id_], 'unresolved': False,
                     'basis':'；'.join(basis),'evidence_gap': ('本次术语资料未找到对应译名：' + '、'.join(missing_terms)) if missing_terms else '',
-                    'status': 'project' if question else 'resolved', 'question': question, 'impact': impact,
+                    'status': 'resolved',
                     'source_quote': src, 'target_quote': tgt,
                     'questions': [q['reason'] for q in requests[id_]], 'reason': reason, 'evidence_refs': used}
                 original[id_] = after

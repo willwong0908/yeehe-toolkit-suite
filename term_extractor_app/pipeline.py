@@ -89,6 +89,9 @@ class TaskCancelledError(Exception):
 
 
 class TermExtractionService:
+    # The DSH preprocessing plugin supplies a resumable, source-grounded review before export.
+    source_term_review = None
+
     def __init__(
         self,
         settings,
@@ -694,12 +697,12 @@ class TermExtractionService:
                 await self._run_candidate_recall_stage(runtime, task_input, provider_name, provider_settings)
             candidate_terms = candidate_terms_from_runtime(runtime.candidate_terms)
 
-        if not runtime.candidate_terms:
+        if not runtime.candidate_terms and not self.source_term_review:
             raise ValueError("未召回到任何候选词，请调整提示词或输入文本。")
 
         self._check_cancelled()
         reviewed_terms = reviewed_terms_from_runtime(runtime.reviewed_terms)
-        if not reviewed_terms or runtime.stage == "REVIEWING_CANDIDATES":
+        if runtime.candidate_terms and (not reviewed_terms or runtime.stage == "REVIEWING_CANDIDATES"):
             await self._run_review_stage(runtime, task_input, provider_name, provider_settings)
             reviewed_terms = reviewed_terms_from_runtime(runtime.reviewed_terms)
 
@@ -711,6 +714,8 @@ class TermExtractionService:
         self._emit_progress(runtime, message="正在聚合术语结果。")
 
         reviewed_terms = reviewed_terms_from_runtime(runtime.reviewed_terms)
+        if self.source_term_review:
+            reviewed_terms = self.source_term_review(runtime, reviewed_terms)
         approved_rows, review_rows = aggregate_reviewed_terms(
             reviewed_terms,
             single_occurrence_approved_policy=str(

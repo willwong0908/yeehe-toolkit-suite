@@ -23,7 +23,7 @@ NORMAL_HEADERS = [
     "原始行号",
     "原文",
     "译文",
-    "是否有问题",
+    "审校结论",
     "问题类型",
     "问题说明",
     "修改建议",
@@ -94,17 +94,15 @@ def generate_review_excel(task_id: str) -> Path:
             sheet.append(_styled_row(sheet, values))
             continue
 
-        has_issue = ""
-        if row["status"] == "failed":
-            has_issue = "失败"
-        elif row["has_issue"] is not None:
-            has_issue = "是" if row["has_issue"] else "否"
         verification=loads_json(row['raw_result_json'],{}).get('_verification') or {}
         issue = row["error_message"] or row["issue"] or ""
         label, detail = verification_display(verification, bool(row["has_issue"]))
-        if label and row['status'] != 'failed':
+        has_issue = ""
+        if row['status'] != 'failed' and row["has_issue"] is not None:
             has_issue = label
             issue = '\n'.join(filter(None, [issue, detail]))
+        elif row['status'] == 'failed':
+            issue = issue or '审校请求失败，未生成结论。'
         values = [
             row["source_file"],
             location,

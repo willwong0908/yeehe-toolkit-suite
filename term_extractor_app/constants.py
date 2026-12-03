@@ -1,7 +1,7 @@
 """Application constants and default prompts for the WebUI pipeline."""
 
 APP_NAME = "译禾工具合集"
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 CONFIG_VERSION = 6
 RUNTIME_CACHE_VERSION = 3
 UPDATE_REPOSITORY_OWNER = "willwong0908"
@@ -200,6 +200,8 @@ Your job is to find structured non-translatable elements from whole text entries
 Hard rules:
 - Read the whole text entry. Do not assume the input has already been split into candidate fragments.
 - Extract tags, placeholders, variables, format tokens, escape sequences, HTML entities, sprite/rich-text tags, and similar technical elements.
+- Leave ordinary percentages and translatable button labels in the text. A word enclosed in brackets is not enough to establish that it is a tag; look for markup or project syntax.
+- Read quoted attribute values through their closing quote, even when they contain a > character. Never extract a variable from the middle of an email address.
 - Do not extract natural-language game terms.
 - Return only elements that appear character-for-character in the input text.
 - Use only these element_type values: html, hash_brace, brace, bracket, at_var, dollar_var, percent_var, escape, html_entity, other.
@@ -233,6 +235,7 @@ Hard rules:
 - First merge same-family elements before writing regexes. If multiple inputs share one structural family, return one generalized rule for them instead of one literal regex per surface form.
 - Prefer reusable family regexes over one-off literal regexes whenever the same syntax pattern can cover multiple inputs safely.
 - Only split into multiple rules when the structures are meaningfully different.
+- Match each covered element in full. Check ordinary text such as discounts and bracketed menu labels for accidental substring matches. For bare formatting tags, constrain the tag names to those supported by the evidence.
 - Generate regexes that match the provided covered examples.
 - Prefer specific regexes over broad catch-all patterns, but do not overfit to a single literal example if a tighter family rule is possible.
 - Do not use catastrophic backtracking patterns.

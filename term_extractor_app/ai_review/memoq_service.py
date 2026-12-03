@@ -12,6 +12,10 @@ import ctypes
 import ctypes.wintypes as wintypes
 import json
 import hashlib
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -23,7 +27,7 @@ from .database import dumps_json, get_connection, loads_json, utc_now
 DEFAULT_BASE_URL = "https://memoq.iyeehe.com:8080"
 _CREDENTIAL_KEY = "memoq_server_credentials"
 _cache_lock = threading.Lock()
-_resource_cache: tuple[float, list[dict[str, Any]]] | None = None
+_resource_cache: tuple[float, list[dict[str, Any]], tuple[str,str]] | None = None
 
 
 class MemoQError(Exception):
@@ -70,8 +74,31 @@ def _load_credentials() -> dict[str, str] | None:
         row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (_CREDENTIAL_KEY,)).fetchone()
     if not row:
         return None
+    return _decode_credentials(row["value_json"])
+
+
+def _read_resource_credentials():
+    """Use the project's binding first, then the desktop profile's company login for resource reads."""
+    profile = os.environ.get("DSH_HOME")
+    if not profile:
+        return _load_credentials()
+    from .database import DB_PATH
+    paths = [DB_PATH, Path(profile) / "yeehe-feishu/data/app.sqlite3"]
+    for path in dict.fromkeys(paths):
+        if not path.is_file():
+            continue
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
+                continue
+            row = db.execute("SELECT value_json FROM settings WHERE key=?", (_CREDENTIAL_KEY,)).fetchone()
+        if row:
+            return _decode_credentials(row[0])
+    return None
+
+
+def _decode_credentials(encoded_json):
     try:
-        encoded = json.loads(row["value_json"])
+        encoded = json.loads(encoded_json)
         raw = _unprotect(base64.b64decode(str(encoded)))
         value = json.loads(raw.decode("utf-8"))
         return {"username": str(value.get("username") or ""), "password": str(value.get("password") or ""), "base_url": str(value.get("base_url") or DEFAULT_BASE_URL)}
@@ -187,20 +214,21 @@ def _collect_matches(value: Any, output: list[dict[str, Any]]) -> None:
 
 def list_termbases(query: str = "") -> list[dict[str, Any]]:
     global _resource_cache
+    credentials = _read_resource_credentials()
+    if not credentials:
+        raise MemoQError("尚未绑定 memoQ 账号")
+    owner = (credentials["base_url"], credentials["username"])
     now = time.monotonic()
     with _cache_lock:
         cached = _resource_cache
-    if cached is None or now - cached[0] > 300:
-        credentials = _load_credentials()
-        if not credentials:
-            raise MemoQError("尚未绑定 memoQ 账号")
+    if cached is None or now - cached[0] > 300 or cached[2] != owner:
         client = MemoQClient(credentials)
         try:
             resources = client.termbases()
         finally:
             client.close()
         with _cache_lock:
-            _resource_cache = (now, resources)
+            _resource_cache = (now, resources, owner)
     else:
         resources = cached[1]
     needle = query.strip().casefold()
@@ -208,7 +236,7 @@ def list_termbases(query: str = "") -> list[dict[str, Any]]:
 
 
 def lookup_terms(termbase_ids: list[str], source_language: str, target_language: str, segments: list[str]) -> list[dict[str, Any]]:
-    credentials = _load_credentials()
+    credentials = _read_resource_credentials()
     if not credentials:
         raise MemoQError("尚未绑定 memoQ 账号")
     client = MemoQClient(credentials)
@@ -221,7 +249,7 @@ def lookup_terms(termbase_ids: list[str], source_language: str, target_language:
 def lookup_terms_snapshot(termbase_ids: list[str], source_language: str, target_language: str,
                           segments: list[str]) -> tuple[list[dict[str, Any]], str]:
     """Fetch live library metadata and matched content in one authenticated client."""
-    credentials = _load_credentials()
+    credentials = _read_resource_credentials()
     if not credentials:
         raise MemoQError('尚未绑定 memoQ 账号')
     client = MemoQClient(credentials)

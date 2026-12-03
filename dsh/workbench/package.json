@@ -1,0 +1,59 @@
+{
+  "name": "@yeehe/dsh-workbench",
+  "version": "0.1.0",
+  "description": "译禾小助手 DSH 桌面工作台与项目会话",
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.mjs",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./preset-context.patch.yml": "./preset-context.patch.yml"
+  },
+  "files": [
+    "index.mjs",
+    "activity.mjs",
+    "help.mjs",
+    "plugin-repair.mjs",
+    "repair-feedback.mjs",
+    "projects.mjs",
+    "translation-preview.mjs",
+    "client.mjs",
+    "cordis.patch.yml",
+    "scoped-models.mjs",
+    "execution-model.mjs",
+    "legacy-route.mjs"
+  ],
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": "0.2.2-rc.5"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-credentials": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-llm-pi-ai": "0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": ["./cordis.patch.yml", "./preset-context.patch.yml"]
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-api-workspace-files",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-model-selection"
+      ]
+    }
+  }
+}

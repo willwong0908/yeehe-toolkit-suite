@@ -114,6 +114,7 @@ def create_review_task(
     monitor_expected_languages: dict[str, list[str]] | None = None,
     review_requirements: str = "",
     frozen_memory: dict[str, Any] | None = None,
+    tm_revision: list | None = None,
 ) -> str:
     if mode == "directional":
         raise ReviewTaskError("定向审校已移除，请使用提示词模板配置审校规则")
@@ -219,6 +220,8 @@ def create_review_task(
     config["memory_snapshot"] = copy.deepcopy(frozen_memory) if frozen_memory is not None else (memory_snapshot(str(session_id or "")) if options()['learning_enabled'] else {})
     config["evidence_enabled"] = bool(enable_ai_review and mode == "normal")
     config["review_requirements"] = str(review_requirements or "").strip()[:3000]
+    if tm_revision:
+        config["tm_revision"] = tm_revision
     with get_connection() as conn:
         conn.execute(
             """
@@ -655,7 +658,7 @@ def _run_review_task_impl(task_id: str) -> None:
             config["user_prompt"],
             config.get("source_language", ""),
             config.get("target_language", ""),
-            dumps_json({"local": config.get("term_base_hash", ""),
+            dumps_json({**({"tm_revision":config["tm_revision"]} if config.get("tm_revision") else {}),"local": config.get("term_base_hash", ""),
                         "remote_ids": sorted(memoq_ids),
                         "remote_revision": config.get('memoq_revision', ''),
                         "term_instruction": TERM_REVIEW_INSTRUCTION,
@@ -1899,12 +1902,14 @@ def _task_to_dict(row: Any) -> dict[str, Any]:
 def _result_to_dict(row: Any) -> dict[str, Any]:
     verification=(loads_json(row['raw_result_json'],{}).get('_verification') or {}) if 'raw_result_json' in row.keys() else {}
     label, detail = verification_display(verification, bool(row['has_issue']))
+    if row['status'] == 'failed' or row['has_issue'] is None:
+        label, detail = '', ''
     return {
         "id": row["id"],
         "item_id": row["item_id"],
         "status": row["status"],
         "has_issue": bool(row["has_issue"]) if row["has_issue"] is not None else None,
-        "verification_pending": bool(verification.get('unresolved')) and not bool(row['has_issue']),
+        "verification_pending": False,
         "issue_type": row["issue_type"],
         "verification_label": label,
         "issue": '\n'.join(filter(None, [row["issue"], detail])),

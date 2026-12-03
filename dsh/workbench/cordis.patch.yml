@@ -1,0 +1,11 @@
+- insert:
+    - id: yeehe-workbench
+      name: '@yeehe/dsh-workbench'
+- id: ui-settings-account
+  disabled: true
+- id: ui-account-notifications
+  disabled: true
+- id: ui-schedule
+  disabled: true
+- id: ui-plugin-manager
+  disabled: true

@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {runWorkbook} from './workbook-run.mjs'
+
+function sheet(name,n) {
+  return {name,headers:['zh','en','pt-BR','context'],languages:['zho','eng','por-BR','context'],
+    sourceColumns:[1],targetColumns:[2],pending:Array.from({length:n},(_,i)=>({
+      excelRow:i+2,sourceCol:1,targetCol:2,source:'获得道具 '+i,context:{4:'任务'}
+    }))}
+}
+function fixture(sheets,changes={}) {
+  const events={scans:0,batches:[],lookups:[],exports:[]}
+  const options={selected:{tm:[{languages:['zho-CN','eng']}],tb:[{languages:['zho-TW','zho-CN','eng']}]},
+    languages:{sourceLanguages:['auto'],targetLanguages:['eng']},languageCode:v=>v,options:{},signal:new AbortController().signal,
+    scan:()=>{events.scans++;return sheets},
+    lookup:(rows,src,dst)=>{events.lookups.push([rows,src,dst]);return {batchId:String(events.lookups.length),errors:[]}},
+    generate:batch=>{events.batches.push(batch);return {generationId:String(events.batches.length)}},
+    deliver:(ids,coordinates)=>{events.exports.push(ids);return {file:'QA.xlsx',written:coordinates.length}},
+    ...changes}
+  return {events,run:()=>runWorkbook(options)}
+}
+
+test('cross-sheet selected language and reference direction take one batch and one save',async()=>{
+  const {run,events}=fixture([sheet('功能文案',12),sheet('公告',5)])
+  const receipt=await run()
+  assert.equal(receipt.written,17)
+  assert.equal(events.scans,1)
+  assert.deepEqual(events.exports,[['1']])
+  assert.equal(events.batches.length,1)
+  assert.deepEqual(events.lookups[0].slice(1),['zho-CN','eng'])
+  assert.equal(events.batches[0].rows[12].context,'context：任务')
+  assert.equal(events.batches[0].rows[12].sheet,'公告')
+  assert(!JSON.stringify(receipt).includes('获得道具'))
+})
+test('scope and unknown/ambiguous mapping are decided before any model request',async()=>{
+  const duplicate={...sheet('UI',1),targetColumns:[2,3],languages:['zho','eng','eng']}
+  const a=fixture([sheet('按钮',2),duplicate])
+  assert.equal((await a.run()).state,'needs_mapping')
+  assert.equal(a.events.batches.length+a.events.lookups.length,0)
+  const b=fixture([sheet('UI',100)],{options:{firstRow:4,lastRow:7}})
+  assert.equal((await b.run()).written,4)
+  assert.deepEqual(b.events.batches[0].rows.map(r=>r.excelRow),[4,5,6,7])
+})
+test('large runs have at most two in flight, share one scan and one output',async()=>{
+  let busy=0,maxBusy=0,rows=0,calls=0
+  const {run,events}=fixture([sheet('UI',12000)],{generate:async batch=>{
+    assert(batch.rows.length<=32)
+    maxBusy=Math.max(maxBusy,++busy)
+    await new Promise(resolve=>setImmediate(resolve))
+    rows+=batch.rows.length
+    busy--
+    return {generationId:String(++calls)}
+  }})
+  await run()
+  assert.equal(maxBusy,2)
+  assert.equal(calls,375)
+  assert.equal(rows,12000)
+  assert.equal(events.scans,1)
+  assert.equal(events.exports.length,1)
+})
+test('cancelled work does not export an incomplete workbook',async()=>{
+  const controller=new AbortController()
+  const f=fixture([sheet('UI',100)],{signal:controller.signal,
+    generate:()=>{controller.abort();return {generationId:'skip'}}})
+  await assert.rejects(f.run(),{name:'AbortError'})
+  assert.equal(f.events.exports.length,0)
+})
+
+test('resume reuses only completed batches and exports all target coordinates at once',async()=>{
+  const checkpoint={plan(){},get:i=>i===0?'stored-first-batch':undefined,save(){}}
+  const scope=[]
+  const {run,events}=fixture([sheet('任务文本',68)],{checkpoint,deliver:(ids,coordinates)=>{
+    assert.equal(ids[0],'stored-first-batch')
+    assert.equal(ids.length,3)
+    scope.push(...coordinates)
+    return {file:'all.xlsx',written:coordinates.length}
+  }})
+  assert.equal((await run()).written,68)
+  assert.deepEqual(events.batches.map(b=>b.rows.length),[32,4])
+  assert.deepEqual(scope.map(c=>c.excelRow),Array.from({length:68},(_,i)=>i+2))
+})

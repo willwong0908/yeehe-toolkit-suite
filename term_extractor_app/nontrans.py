@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import json
 import os
@@ -150,20 +151,42 @@ def _normalized_nontrans_element_variants(element: str) -> List[str]:
     return variants
 
 
+HTML_ATTRIBUTE_VALUE = r"""(?:"[^"<\r\n]*"|'[^'<\r\n]*'|\\"[^"<\r\n]*\\"|\\'[^'<\r\n]*\\'|[^\s"'=<>\x60]+)"""
+HTML_TAG_HEAD = (
+    r"<[A-Za-z][A-Za-z0-9:_-]*(?:\s*=\s*" + HTML_ATTRIBUTE_VALUE + r")?"
+    r"(?:\s+[A-Za-z_:][A-Za-z0-9:._-]*(?:\s*=\s*" + HTML_ATTRIBUTE_VALUE + r")?)*\s*"
+)
+HTML_OPEN = HTML_TAG_HEAD + r"(?<!/)>"
+HTML_EMPTY = HTML_TAG_HEAD + r"/>"
+BRACKET_TAG = r"\[(?:/?(?i:b|i|u|s|sh|br|sub|sup|color|size|url|img|center|left|right)|/?[A-Za-z_][A-Za-z0-9]*[_:.|=+\-][A-Za-z0-9_#|:.+=\-]+|#[A-Za-z0-9_]+)\]"
+PRINTF_FIELD = r"(?:\d+\$)?[#0\- +']*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[A-Za-z]"
+PERCENT_NAME = r"[A-Za-z_][A-Za-z0-9_]*%"
+# A one-letter name is ambiguous before another conversion. Prefer %d + %% or %s + %d,
+# but retain adjacent named variables such as %X%%Y%.
+PERCENT_VAR = (
+    r"%(?:%|[A-Za-z](?=%%(?!" + PERCENT_NAME + r")|%(?=\S)" + PRINTF_FIELD + r"(?![A-Za-z0-9_%]))"
+    r"|" + PERCENT_NAME +
+    r"|(?!(?<=\d%)(?:\s|[A-Za-z]{2}))(?! +[A-Za-z]{2})" + PRINTF_FIELD + r")"
+)
+
+
+AT_VAR = r"(?!(?<=[A-Za-z0-9._%+\-])@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)@[A-Za-z_][A-Za-z0-9_]*"
+
+
 DEFAULT_NONTRANS_BUILTIN_RULES: List[Dict[str, object]] = [
     {
         "rule_id": "builtin_html_attr_open",
         "name": "HTML属性开始标签",
-        "pattern": r"<[A-Za-z][A-Za-z0-9:_-]*(?:\s*=\s*[^\s<>]+)?(?:\s+[A-Za-z_:][A-Za-z0-9:._-]*(?:\s*=\s*(?:\\\"[^\"<>\r\n]*\\\"|\\'[^'<> \r\n]*\\'|\"[^\"<>\r\n]*\"|'[^'<> \r\n]*'|[^\s\"'=<>`]+))?)*\s*>",
-        "open_pattern": r"<[A-Za-z][A-Za-z0-9:_-]*(?:\s*=\s*[^\s<>]+)?(?:\s+[A-Za-z_:][A-Za-z0-9:._-]*(?:\s*=\s*(?:\\\"[^\"<>\r\n]*\\\"|\\'[^'<> \r\n]*\\'|\"[^\"<>\r\n]*\"|'[^'<> \r\n]*'|[^\s\"'=<>`]+))?)*\s*>",
+        "pattern": HTML_OPEN,
+        "open_pattern": HTML_OPEN,
         "element_type": "html",
         "examples": ["<color=#FFAA00>", "<color = {1}>"],
     },
     {
         "rule_id": "builtin_html_attr_empty",
         "name": "HTML属性自闭合标签",
-        "pattern": r"<[A-Za-z][A-Za-z0-9:_-]*(?:\s*=\s*[^\s<>]+)?(?:\s+[A-Za-z_:][A-Za-z0-9:._-]*(?:\s*=\s*(?:\\\"[^\"<>\r\n]*\\\"|\\'[^'<> \r\n]*\\'|\"[^\"<>\r\n]*\"|'[^'<> \r\n]*'|[^\s\"'=<>`]+))?)*\s*/>",
-        "empty_pattern": r"<[A-Za-z][A-Za-z0-9:_-]*(?:\s*=\s*[^\s<>]+)?(?:\s+[A-Za-z_:][A-Za-z0-9:._-]*(?:\s*=\s*(?:\\\"[^\"<>\r\n]*\\\"|\\'[^'<> \r\n]*\\'|\"[^\"<>\r\n]*\"|'[^'<> \r\n]*'|[^\s\"'=<>`]+))?)*\s*/>",
+        "pattern": HTML_EMPTY,
+        "empty_pattern": HTML_EMPTY,
         "element_type": "html",
         "examples": ['<sprite width="24"/>'],
     },
@@ -194,8 +217,8 @@ DEFAULT_NONTRANS_BUILTIN_RULES: List[Dict[str, object]] = [
     {
         "rule_id": "builtin_bracket",
         "name": "方括号标签",
-        "pattern": r"\[(?:/?[A-Za-z_#][A-Za-z0-9_#|:.+\-]*|[A-Za-z_#][A-Za-z0-9_#|:.+\-]*=[A-Za-z0-9_#|:.+\-]+)\]",
-        "empty_pattern": r"\[(?:/?[A-Za-z_#][A-Za-z0-9_#|:.+\-]*|[A-Za-z_#][A-Za-z0-9_#|:.+\-]*=[A-Za-z0-9_#|:.+\-]+)\]",
+        "pattern": BRACKET_TAG,
+        "empty_pattern": BRACKET_TAG,
         "element_type": "bracket",
         "examples": ["[sprite=icon_coin]", "[BTN_A]"],
     },
@@ -210,16 +233,16 @@ DEFAULT_NONTRANS_BUILTIN_RULES: List[Dict[str, object]] = [
     {
         "rule_id": "builtin_at_var",
         "name": "@变量",
-        "pattern": r"@[A-Za-z_][A-Za-z0-9_]*",
-        "empty_pattern": r"@[A-Za-z_][A-Za-z0-9_]*",
+        "pattern": AT_VAR,
+        "empty_pattern": AT_VAR,
         "element_type": "at_var",
         "examples": ["@PlayerName"],
     },
     {
         "rule_id": "builtin_percent_var",
         "name": "%变量",
-        "pattern": r"%(?:[A-Za-z_][A-Za-z0-9_]*%|(?:\d+\$)?[#0\- +']*(?:\d+)?(?:\.\d+)?[A-Za-z])",
-        "empty_pattern": r"%(?:[A-Za-z_][A-Za-z0-9_]*%|(?:\d+\$)?[#0\- +']*(?:\d+)?(?:\.\d+)?[A-Za-z])",
+        "pattern": PERCENT_VAR,
+        "empty_pattern": PERCENT_VAR,
         "element_type": "percent_var",
         "examples": ["%s", "%PlayerName%"],
     },
@@ -257,6 +280,8 @@ def _appdata_nontrans_library_file() -> Path:
 def _candidate_builtin_library_files(library_file: Optional[Path] = None) -> List[Path]:
     if library_file is not None:
         return [Path(library_file)]
+    if os.environ.get("YEEHE_NONTRANS_PROJECT_LIBRARY"):
+        return [Path(os.environ["YEEHE_NONTRANS_PROJECT_LIBRARY"])]
     candidates = [
         BUILTIN_NONTRANS_LIBRARY_FILE,
         _appdata_nontrans_library_file(),
@@ -279,15 +304,15 @@ def _write_builtin_library_payload(path: Path, payload: Dict[str, object]) -> No
 
 def classify_nontrans_element(element: str) -> str:
     text = str(element or "").strip()
-    if re.fullmatch(r"</?[A-Za-z][A-Za-z0-9:_-]*(?:\s*=\s*[^\s<>]+)?(?:\s+[A-Za-z_:][A-Za-z0-9:._-]*(?:\s*=\s*(?:\\\"[^\"<>\r\n]*\\\"|\\'[^'<> \r\n]*\\'|\"[^\"<>\r\n]*\"|'[^'<> \r\n]*'|[^\s\"'=<>`]+))?)*\s*/?>", text):
+    if re.fullmatch(HTML_TAG_HEAD + r"/?>", text) or re.fullmatch(r"</[A-Za-z][A-Za-z0-9:_-]*\s*>", text):
         return "html"
     if re.fullmatch(r"#\{(?:\d+|[A-Za-z_][A-Za-z0-9_.\[\]-]*)(?::[A-Za-z0-9_.,#%+\-]+)?\}", text):
         return "hash_brace"
     if re.fullmatch(r"\{(?:\d+|[A-Za-z_][A-Za-z0-9_.\[\]-]*)(?::[A-Za-z0-9_.,#%+\-]+)?\}", text):
         return "brace"
-    if re.fullmatch(r"\[(?:/?[A-Za-z_#][A-Za-z0-9_#|:.+\-]*|[A-Za-z_#][A-Za-z0-9_#|:.+\-]*=[A-Za-z0-9_#|:.+\-]+)\]", text):
+    if re.fullmatch(BRACKET_TAG, text):
         return "bracket"
-    if re.fullmatch(r"@[A-Za-z_][A-Za-z0-9_]*", text):
+    if re.fullmatch(AT_VAR, text):
         return "at_var"
     if re.fullmatch(str(DEFAULT_NONTRANS_BUILTIN_RULES[6]["pattern"]), text):
         return "dollar_var"
@@ -300,6 +325,17 @@ def classify_nontrans_element(element: str) -> str:
     return "other"
 
 
+# Existing projects copy the shipped rules on first use. Upgrade only verbatim old patterns,
+# including the Python fallback and the packaged JSON variants; retain user edits and examples.
+_PREVIOUS_BUILTIN_SIGNATURES = {
+    "builtin_html_attr_open": ({"87675d3088550cc1d14a", "b8a5262295f4ef53326d"}, HTML_OPEN),
+    "builtin_html_attr_empty": ({"772a192477076ebb0ce6", "f08e4321513bc45a337a"}, HTML_EMPTY),
+    "builtin_bracket": ({"eb00b0ba5e50db81e905"}, BRACKET_TAG),
+    "builtin_percent_var": ({"777291d56fa7c43cb763"}, PERCENT_VAR),
+    "builtin_at_var": ({"2cc617f965ca8076f3c1"}, AT_VAR),
+}
+
+
 def load_builtin_nontrans_rules(library_file: Optional[Path] = None) -> List[NonTransRegexRule]:
     raw_rules = _load_builtin_nontrans_rule_dicts(library_file)
     rules = []
@@ -308,7 +344,20 @@ def load_builtin_nontrans_rules(library_file: Optional[Path] = None) -> List[Non
         data.setdefault("enabled", True)
         data.setdefault("source", "builtin")
         data["order_index"] = int(data.get("order_index", index) or index)
-        rules.append(NonTransRegexRule.from_dict(data))
+        rule = NonTransRegexRule.from_dict(data)
+        migration = _PREVIOUS_BUILTIN_SIGNATURES.get(rule.rule_id)
+        if migration and rule.source == "builtin":
+            signatures, fixed_pattern = migration
+            for field in ("pattern", "open_pattern", "empty_pattern"):
+                value = getattr(rule, field)
+                if value and hashlib.sha256(value.encode()).hexdigest()[:20] in signatures:
+                    setattr(rule, field, fixed_pattern)
+        if rule.enabled and rule.source in ("project", "ai_generated"):
+            issues = validate_nontrans_rule_minimal(rule)
+            if issues:
+                rule.enabled = False
+                rule.conflict_notes = "；".join(issues)
+        rules.append(rule)
     return rules
 
 
@@ -388,40 +437,13 @@ def _load_builtin_nontrans_rule_dicts(library_file: Optional[Path] = None) -> Li
 
 
 def validate_nontrans_rule(rule: NonTransRegexRule, examples: Optional[Sequence[str]] = None) -> List[str]:
-    issues: List[str] = []
-    if rule.element_type not in ALLOWED_NONTRANS_ELEMENT_TYPES:
-        issues.append("不支持的非译元素类型：{0}".format(rule.element_type or "空值"))
-
-    patterns = _rule_role_patterns(rule)
-    if not patterns:
-        issues.append("规则没有可执行正则")
+    issues = validate_nontrans_rule_minimal(rule)
+    if issues:
         return issues
-
-    for role, pattern in patterns:
-        if role not in ALLOWED_NONTRANS_ROLES:
-            issues.append("不支持的开始/结束/空类型：{0}".format(role))
-        try:
-            re.compile(pattern)
-        except re.error as exc:
-            issues.append("{0} 正则无法编译：{1}".format(role, exc))
-            continue
-        if _looks_like_dangerous_regex(pattern):
-            issues.append("{0} 正则疑似包含高风险回溯结构".format(role))
-
-        if _looks_like_overbroad_nontrans_regex(pattern):
-            issues.append("{0} 正则过宽，可能匹配普通文本".format(role))
-
-    sample_values = [str(item) for item in list(examples or rule.examples or []) if str(item or "").strip()]
-    if sample_values:
-        compiled_patterns = []
-        for _, pattern in patterns:
-            try:
-                compiled_patterns.append(re.compile(pattern))
-            except re.error:
-                pass
-        for sample in sample_values:
-            if not any(pattern.search(sample) for pattern in compiled_patterns):
-                issues.append("正则无法匹配样例：{0}".format(sample))
+    patterns = [re.compile(pattern) for _, pattern in _rule_role_patterns(rule)]
+    for sample in examples or rule.examples or []:
+        if str(sample).strip() and not any(pattern.search(str(sample)) for pattern in patterns):
+            issues.append(f"正则无法匹配样例：{sample}")
     return issues
 
 
@@ -527,9 +549,13 @@ def validate_nontrans_rule_minimal(rule: NonTransRegexRule) -> List[str]:
         if role not in ALLOWED_NONTRANS_ROLES:
             issues.append("unsupported role: {0}".format(role))
         try:
-            re.compile(pattern)
+            compiled = re.compile(pattern)
         except re.error as exc:
             issues.append("{0} regex compile failed: {1}".format(role, exc))
+            continue
+        conflict = _plain_text_conflict(compiled)
+        if conflict:
+            issues.append(f"{role} 正则未通过反例校验：{conflict}")
     return issues
 
 
@@ -798,6 +824,10 @@ def parse_nontrans_discovery_response(
             if element_type not in ALLOWED_NONTRANS_ELEMENT_TYPES:
                 item_issues.setdefault(item_id, []).append("非译元素类型不受支持：{0}".format(element_type or "空"))
                 continue
+            if element.startswith("@") and re.fullmatch(AT_VAR, element):
+                # The model can return a bare handle cut out of an address. Require a real source hit.
+                if not any(match.group() == element for match in re.finditer(AT_VAR, record.text)):
+                    continue
             key = (element, element_type, record.record_id)
             if key in seen_keys:
                 continue
@@ -949,6 +979,11 @@ def parse_missing_regex_generation_response(
             continue
         seen_rule_ids.add(rule.rule_id)
         issues = validate_nontrans_rule_minimal(rule)
+        if not issues:
+            patterns = [re.compile(pattern) for _, pattern in _rule_role_patterns(rule)]
+            for element in covered_elements:
+                if not any(pattern.fullmatch(element.element) for pattern in patterns):
+                    issues.append(f"规则未完整匹配申报的 Tag「{element.element}」")
         if issues:
             for item_id in covered_ids:
                 item_issues.setdefault(item_id, []).extend(issues)
@@ -1362,24 +1397,34 @@ def _overlaps_any(start: int, end: int, spans: Sequence[Tuple[int, int]]) -> boo
 
 def _looks_like_dangerous_regex(pattern: str) -> bool:
     compact = re.sub(r"\\.", "", str(pattern or ""))
-    return bool(re.search(r"\((?:[^()|]*[+*][^()]*)+\)[+*]", compact))
+    return bool(re.search(r"\([^()|]*[+*][^()]*\)[+*]", compact))
 
 
-def _looks_like_overbroad_nontrans_regex(pattern: str) -> bool:
-    pattern_text = str(pattern or "").strip()
-    if not pattern_text:
-        return False
-    try:
-        compiled = re.compile(pattern_text)
-    except re.error:
-        return False
-    plain_samples = (
-        "自动采集器",
-        "暴击伤害提高",
-        "前往活动页面领取奖励",
-        "角色露娜造成火焰伤害",
-    )
-    return any(compiled.fullmatch(sample) for sample in plain_samples)
+# These are translatable copy, including punctuation and UI labels, not Tag examples.
+_PLAIN_TEXT_PROBES = (
+    "自动采集器提高暴击伤害，前往活动页面领取奖励。",
+    "Tap [Save] or [Cancel] to close this window.",
+    "Choose [continue], [SETTINGS], [Start Game] or [保存].",
+    "Save 25% on supplies; capacity is now 90% full.",
+    "Bonus: +12% damage. Charge reaches 100%.",
+    "Version 2.4 costs $12.95. Compare 2 < 4 and 8 > 5.",
+    "Attaque +15 % pendant le combat.",
+)
+
+
+def _plain_text_conflict(pattern: re.Pattern) -> str:
+    if _looks_like_dangerous_regex(pattern.pattern):
+        return "疑似存在高风险回溯结构"
+    # Projects may protect an entire contact address. Never teach a rule that cuts one in two.
+    for address in ("helpdesk@west-studio.example", "feedback+ui@local.example"):
+        for match in pattern.finditer(address):
+            if match.span() != (0, len(address)):
+                return f"在邮箱「{address}」中只命中片段「{match.group()}」"
+    for sample in _PLAIN_TEXT_PROBES:
+        match = pattern.search(sample)
+        if match:
+            return f"在普通正文「{sample}」中命中「{match.group()}」"
+    return ""
 
 
 def _preserve_unique(items: Iterable[str]) -> List[str]:

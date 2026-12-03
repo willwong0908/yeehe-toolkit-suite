@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 import threading
 import uuid
-from typing import Any
+from typing import Any, BinaryIO
 
 from .database import get_connection, dumps_json, loads_json, utc_now
 from .settings_service import get_setting, set_setting
@@ -256,7 +256,9 @@ def apply_memory_update(old: list[dict], response: dict, feedback: list[dict] | 
     if any(not isinstance(t, str) or t not in ids for t in triggers):
         raise ValueError('学习响应引用未知规则')
     triggered = set(triggers)
-    rules = [{**r, 'weight': round(max(0, r['weight'] + (1 if r['id'] in triggered else -0.1)), 1)} for r in old]
+    # Imported revisions may predate deterministic weights. Preserve their wording
+    # and start them at the same weight as a newly accepted rule.
+    rules = [{**r, 'weight': round(max(0, r.get('weight', 1.0) + (1 if r['id'] in triggered else -0.1)), 1)} for r in old]
     known = {r['text'].strip() for r in rules}
     for entry in new:
         # Accept older responses without examples, including queued historical jobs.
@@ -398,9 +400,10 @@ def regenerate_output(session_id: str, task_id: str) -> dict:
         return {'output_path': '', 'export_error': '反馈已保存，Excel 输出失败，可重试：' + str(exc)}
 
 
-def import_feedback(session_id: str, content: bytes) -> dict:
+def import_feedback(session_id: str, content: bytes | BinaryIO) -> dict:
     from openpyxl import load_workbook
-    book = load_workbook(io.BytesIO(content), read_only=True, data_only=False)
+    book = load_workbook(io.BytesIO(content) if isinstance(content, (bytes, bytearray)) else content,
+                         read_only=True, data_only=False)
     try:
         if '_review_meta' not in book.sheetnames or '审校结果' not in book.sheetnames:
             raise ValueError('文件缺少反馈标识，请上传新版导出的审校结果')

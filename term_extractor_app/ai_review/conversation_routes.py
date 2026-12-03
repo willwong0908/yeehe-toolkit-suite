@@ -256,8 +256,8 @@ def create_conversation(payload: SessionCreatePayload) -> dict[str, Any]:
 
 
 @router.get("/{session_id}")
-def conversation(session_id: str) -> dict[str, Any]:
-    snapshot = get_session_snapshot(session_id)
+def conversation(session_id: str, composer: bool = False) -> dict[str, Any]:
+    snapshot = get_session_snapshot(session_id, composer=composer)
     if snapshot is None:
         raise HTTPException(status_code=404, detail="审校会话不存在")
     snapshot["task_results"] = get_session_task_results(session_id, snapshot=snapshot)
@@ -418,6 +418,8 @@ def remove_pending_attachment(session_id: str, attachment_id: str) -> dict[str, 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
+
+
 
 
 @router.post("/{session_id}/messages")

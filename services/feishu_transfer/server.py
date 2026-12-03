@@ -37,16 +37,28 @@ def authenticated(authorization: str = Header(default="")):
         if cache.get(fingerprint, 0) > time.monotonic():
             return
     try:
-        with httpx.stream(
-            "GET",
-            MEMOQ + "/tbs",
+        with httpx.Client(
             headers={"Authorization": "MQS-API " + token},
             timeout=15,
-        ) as result:
-            if result.status_code in (401, 403):
-                raise HTTPException(401, "memoQ 登录已过期，请重新登录")
-            if result.status_code != 200:
-                raise HTTPException(503, "暂时无法验证 memoQ 登录")
+        ) as client:
+            for resource in ("tbs", "tms"):
+                result = client.get(f"{MEMOQ}/{resource}")
+                if result.status_code == 401:
+                    raise HTTPException(401, "memoQ 登录已过期，请重新登录")
+                if result.status_code == 403:
+                    continue
+                if result.status_code != 200:
+                    raise HTTPException(503, "暂时无法验证 memoQ 权限")
+                rows = result.json()
+                if not isinstance(rows, list):
+                    raise HTTPException(503, "暂时无法验证 memoQ 权限")
+                if any(isinstance(row, dict) and type(row.get("AccessLevel")) is int
+                       and row["AccessLevel"] in (1, 2) for row in rows):
+                    break
+            else:
+                raise HTTPException(403, "当前 memoQ 账号缺少权限")
+    except ValueError:
+        raise HTTPException(503, "暂时无法验证 memoQ 权限")
     except httpx.RequestError:
         raise HTTPException(503, "无法连接 memoQ 服务器")
     with lock:

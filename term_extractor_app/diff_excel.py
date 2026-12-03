@@ -21,6 +21,7 @@ from xml.sax import handler, make_parser
 from xml.sax.saxutils import XMLGenerator
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.utils import get_column_letter
 
 from .excel_streaming import header_map_from_values, open_streaming_workbook
@@ -157,6 +158,7 @@ class CompareMeta:
     unmatched_reference_rows: int = 0
     skipped_field_count: int = 0
     compare_mode_label: str = ""
+    compared_field_count: int = 0
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -169,6 +171,7 @@ class CompareMeta:
             "paired_reference_rows": self.paired_reference_rows,
             "unmatched_reference_rows": self.unmatched_reference_rows,
             "skipped_field_count": self.skipped_field_count,
+            "compared_field_count": self.compared_field_count,
             "compare_mode_label": self.compare_mode_label,
         }
 
@@ -212,14 +215,28 @@ def scan_excel_files(path: str) -> List[str]:
     return sorted(str(item.resolve()) for item in root.rglob("*") if _is_supported_excel_file(item))
 
 
-def match_excel_files(files_a: Sequence[str], files_b: Sequence[str]) -> List[Tuple[str, str, str]]:
-    index_a: Dict[str, str] = {}
-    index_b: Dict[str, str] = {}
-    for file_path in files_a:
-        index_a.setdefault(Path(file_path).name, file_path)
-    for file_path in files_b:
-        index_b.setdefault(Path(file_path).name, file_path)
-    return [(index_a[name], index_b[name], name) for name in sorted(set(index_a) & set(index_b))]
+def match_excel_files(files_a: Sequence[str], files_b: Sequence[str], root_a: Path | None = None, root_b: Path | None = None) -> List[Tuple[str, str, str]]:
+    remaining_a, remaining_b = set(files_a), set(files_b)
+    pairs = []
+    if root_a and root_b:
+        by_a = {Path(path).relative_to(root_a).as_posix().casefold(): path for path in files_a}
+        by_b = {Path(path).relative_to(root_b).as_posix().casefold(): path for path in files_b}
+        for key in sorted(by_a.keys() & by_b.keys()):
+            a, b = by_a[key], by_b[key]
+            pairs.append((a, b, Path(a).name))
+            remaining_a.remove(a)
+            remaining_b.remove(b)
+    def by_name(paths):
+        groups = defaultdict(list)
+        for path in paths:
+            groups[Path(path).name.casefold()].append(path)
+        return groups
+    names_a, names_b = by_name(remaining_a), by_name(remaining_b)
+    for key in sorted(names_a.keys() & names_b.keys()):
+        if len(names_a[key]) == len(names_b[key]) == 1:
+            a, b = names_a[key][0], names_b[key][0]
+            pairs.append((a, b, Path(a).name))
+    return pairs
 
 
 def _header_columns(sheet) -> Dict[str, int]:
@@ -242,7 +259,8 @@ def _resolve_pairs(path_a: str, path_b: str) -> tuple[List[Tuple[str, str, str]]
         return [(str(file_a), str(file_b), file_a.name)], "文件对文件", 1, 1
     files_a, files_b = scan_excel_files(str(file_a)), scan_excel_files(str(file_b))
     mode_label = "目录对目录" if file_a.is_dir() or file_b.is_dir() else "混合模式"
-    return match_excel_files(files_a, files_b), mode_label, len(files_a), len(files_b)
+    both_dirs = file_a.is_dir() and file_b.is_dir()
+    return match_excel_files(files_a, files_b, file_a.resolve() if both_dirs else None, file_b.resolve() if both_dirs else None), mode_label, len(files_a), len(files_b)
 
 
 def scan_field_match_headers(path_a: str, path_b: str) -> Dict[str, object]:
@@ -263,13 +281,14 @@ def scan_field_match_headers(path_a: str, path_b: str) -> Dict[str, object]:
     }
 
 
-def _position_record(file_a: str, file_b: str, sheet_name: str, row: int, col: int, value_a: object, value_b: object) -> DiffRecord:
-    address = f"{get_column_letter(col)}{row}"
+def _position_record(file_a: str, file_b: str, name_a: str, name_b: str, row: int, col: int, value_a: object, value_b: object) -> DiffRecord:
+    address = f"{get_column_letter(col)}{row}" if row else ""
     return DiffRecord(
-        filename_a=Path(file_a).name, filename_b=Path(file_b).name, sheet=sheet_name, cell_address=address,
+        filename_a=Path(file_a).name, filename_b=Path(file_b).name, sheet=name_a or name_b, cell_address=address,
         value_a=format_cell_value(value_a), value_b=format_cell_value(value_b),
-        file_path_a=str(Path(file_a).resolve()), file_path_b=str(Path(file_b).resolve()),
-        sheet_a=sheet_name, sheet_b=sheet_name, cell_address_a=address, cell_address_b=address, row_a=row, row_b=row,
+        file_path_a=file_a, file_path_b=file_b,
+        sheet_a=name_a, sheet_b=name_b, cell_address_a=address if name_a else "", cell_address_b=address if name_b else "",
+        row_a=row if name_a else 0, row_b=row if name_b else 0, diff_kind="cell" if row else "sheet",
     )
 
 
@@ -281,27 +300,35 @@ def iter_compare_excel_records(
     trim_whitespace: bool = True,
     progress_callback: Callable[[str], None] | None = None,
 ) -> Iterator[DiffRecord]:
-    """Compare matching sheets without materializing either workbook."""
+    """Pair same-name sheets first, then remaining tabs in order. Include single-sided tabs."""
     progress = progress_callback or (lambda _message: None)
-    with open_streaming_workbook(file_a) as workbook_a, open_streaming_workbook(file_b) as workbook_b:
-        for sheet_name in sorted(set(workbook_a.sheetnames) & set(workbook_b.sheetnames)):
-            sheet_a, sheet_b = workbook_a[sheet_name], workbook_b[sheet_name]
-            rows_a, rows_b = sheet_a.iter_rows(values_only=True), sheet_b.iter_rows(values_only=True)
-            estimated_rows = max(int(sheet_a.max_row or 0), int(sheet_b.max_row or 0))
+    file_a, file_b = str(Path(file_a).resolve()), str(Path(file_b).resolve())
+    with open_streaming_workbook(file_a, data_only=False) as workbook_a, open_streaming_workbook(file_b, data_only=False) as workbook_b:
+        names_a = [sheet.title for sheet in workbook_a.worksheets]
+        names_b = [sheet.title for sheet in workbook_b.worksheets]
+        common = set(names_a).intersection(names_b)
+        remaining_b = iter(name for name in names_b if name not in common)
+        pairs = [(name, name if name in common else next(remaining_b, "")) for name in names_a]
+        pairs.extend(("", name) for name in remaining_b)
+        for name_a, name_b in pairs:
+            if name_a != name_b:
+                yield _position_record(file_a, file_b, name_a, name_b, 0, 0, name_a, name_b)
+            rows_a = workbook_a[name_a].iter_rows(values_only=True) if name_a else ()
+            rows_b = workbook_b[name_b].iter_rows(values_only=True) if name_b else ()
+            sheet_name = name_a if name_a == name_b else f"{name_a or '—'} / {name_b or '—'}"
             for row_number, (values_a, values_b) in enumerate(zip_longest(rows_a, rows_b, fillvalue=()), start=1):
                 if row_number == 1 or row_number % 1000 == 0:
-                    suffix = f" / {estimated_rows}" if estimated_rows else ""
-                    progress(f"正在按位置比对 {sheet_name}（第 {row_number}{suffix} 行）")
+                    progress(f"正在按位置比对 {sheet_name}（第 {row_number} 行）")
                 for column_number, (value_a, value_b) in enumerate(zip_longest(values_a, values_b, fillvalue=None), start=1):
                     if compare_text_values(value_a, value_b, ignore_case=ignore_case, trim_whitespace=trim_whitespace):
-                        yield _position_record(file_a, file_b, sheet_name, row_number, column_number, value_a, value_b)
+                        yield _position_record(file_a, file_b, name_a, name_b, row_number, column_number, value_a, value_b)
 
 
 def compare_excel_files(file_a: str, file_b: str, *, ignore_case: bool = False, trim_whitespace: bool = False) -> List[DiffRecord]:
     return list(iter_compare_excel_records(file_a, file_b, ignore_case=ignore_case, trim_whitespace=trim_whitespace))
 
 
-def _field_diff_record(file_a: str, file_b: str, row_a: sqlite3.Row | None, row_b: sqlite3.Row | None, reference_field: str, compare_field: str, *, unmatched: bool = False) -> DiffRecord:
+def _field_diff_record(file_a: str, file_b: str, row_a: sqlite3.Row | None, row_b: sqlite3.Row | None, reference_field: str, compare_field: str, *, unmatched: bool = False, reference_b: str = "", field_b: str = "") -> DiffRecord:
     active_row = row_a or row_b
     ref_value = str(active_row["reference_value"]) if active_row else ""
     values_a = json.loads(row_a["values_json"]) if row_a else {}
@@ -318,11 +345,15 @@ def _field_diff_record(file_a: str, file_b: str, row_a: sqlite3.Row | None, row_
         sheet_a=str(row_a["sheet_name"]) if row_a else "", sheet_b=str(row_b["sheet_name"]) if row_b else "",
         cell_address_a=address_a, cell_address_b=address_b,
         row_a=int(row_a["row_number"]) if row_a else 0, row_b=int(row_b["row_number"]) if row_b else 0,
-        reference_field=reference_field, reference_value=ref_value, compare_field=compare_field,
+        reference_field=_field_label(reference_field,reference_b), reference_value=ref_value, compare_field=_field_label(compare_field,field_b),
         diff_kind="unmatched_reference" if unmatched else "field_value",
         highlight_scope_a="row" if unmatched and row_a else "cell",
         highlight_scope_b="row" if unmatched and row_b else "cell",
     )
+
+
+def _field_label(a: str, b: str) -> str:
+    return f"{a} → {b}" if b and a != b else a
 
 
 def _create_field_index(connection: sqlite3.Connection) -> None:
@@ -351,6 +382,7 @@ def _index_field_rows(
     compare_fields: Sequence[str],
     stats: Dict[str, int],
     progress_callback: Callable[[str], None],
+    field_names: dict[str, str] | None = None,
 ) -> None:
     occurrence_counts: Dict[str, int] = defaultdict(int)
     insert_rows: list[tuple[object, ...]] = []
@@ -369,7 +401,7 @@ def _index_field_rows(
                     continue
                 values: Dict[str, str] = {}
                 for field in compare_fields:
-                    field_index = columns.get(field)
+                    field_index = columns.get((field_names or {}).get(field, field))
                     if field_index is None:
                         continue
                     values[field] = format_cell_value(row[field_index] if field_index < len(row) else None)
@@ -404,6 +436,8 @@ def iter_compare_field_records(
     include_unmatched: bool,
     stats: Dict[str, int],
     progress_callback: Callable[[str], None] | None = None,
+    reference_b: str = "",
+    fields_b: dict[str, str] | None = None,
 ) -> Iterator[DiffRecord]:
     progress = progress_callback or (lambda _message: None)
     with tempfile.NamedTemporaryFile(prefix="yeehe_diff_field_", suffix=".sqlite3", delete=False) as temporary:
@@ -413,7 +447,7 @@ def iter_compare_field_records(
     try:
         _create_field_index(connection)
         _index_field_rows(connection, file_a, "A", reference_field, compare_fields, stats, progress)
-        _index_field_rows(connection, file_b, "B", reference_field, compare_fields, stats, progress)
+        _index_field_rows(connection, file_b, "B", reference_b or reference_field, compare_fields, stats, progress, fields_b)
         progress("正在按字段配对并生成差异")
         query = """
             SELECT a.*, b.sheet_name AS b_sheet_name, b.row_number AS b_row_number,
@@ -436,8 +470,9 @@ def iter_compare_field_records(
                 if field not in values_a or field not in values_b:
                     stats["skipped_field_count"] += 1
                     continue
+                stats["compared_field_count"] += 1
                 if compare_text_values(values_a[field], values_b[field], trim_whitespace=False):
-                    yield _field_diff_record(file_a, file_b, row_a, row_b, reference_field, field)
+                    yield _field_diff_record(file_a, file_b, row_a, row_b, reference_field, field, reference_b=reference_b, field_b=(fields_b or {}).get(field,""))
 
         unmatched_query = """
             SELECT a.* FROM rows a LEFT JOIN rows b
@@ -448,7 +483,7 @@ def iter_compare_field_records(
             for row in connection.execute(unmatched_query, (other_side, side)):
                 stats["unmatched_reference_rows"] += 1
                 if include_unmatched:
-                    yield _field_diff_record(file_a, file_b, row if side == "A" else None, row if side == "B" else None, reference_field, reference_field, unmatched=True)
+                    yield _field_diff_record(file_a, file_b, row if side == "A" else None, row if side == "B" else None, reference_field, reference_field, unmatched=True, reference_b=reference_b, field_b=reference_b)
     finally:
         connection.close()
         Path(db_path).unlink(missing_ok=True)
@@ -469,8 +504,7 @@ def excel_color_from_hex(color_hex: str) -> str:
 
 
 def _highlight_index_path() -> Path:
-    cache_dir = _diff_cache_dir()
-    return cache_dir / f"highlight_{uuid4().hex}.sqlite3"
+    return Path(tempfile.gettempdir()) / f"yeehe-highlight-{uuid4().hex}.sqlite3"
 
 
 def _create_highlight_index(connection: sqlite3.Connection) -> None:
@@ -506,9 +540,9 @@ def _build_highlight_index(records: Iterable[DiffRecord], target: str) -> tuple[
         is_a = target == "A"
         for record in records:
             file_path = record.file_path_a if is_a else record.file_path_b
-            sheet_name = (record.sheet_a if is_a else record.sheet_b) or record.sheet
+            sheet_name = record.sheet_a if is_a else record.sheet_b
             scope = record.highlight_scope_a if is_a else record.highlight_scope_b
-            address = (record.cell_address_a if is_a else record.cell_address_b) or record.cell_address
+            address = record.cell_address_a if is_a else record.cell_address_b
             row_number = record.row_a if is_a else record.row_b
             if not file_path or not sheet_name:
                 continue
@@ -731,7 +765,7 @@ def _cache_meta_path(cache_file: str | Path) -> Path:
 
 def _compact_cache_item(record: DiffRecord, pair_index: int) -> dict[str, object]:
     """Remove pair-level strings repeated on every large-cache line."""
-    if record.diff_kind == "cell":
+    if record.diff_kind == "cell" and record.sheet_a == record.sheet_b:
         return {"p": pair_index, "s": record.sheet, "c": record.cell_address, "a": record.value_a, "b": record.value_b}
     return {
         "p": pair_index, "sa": record.sheet_a, "sb": record.sheet_b,
@@ -766,22 +800,26 @@ def _expand_cache_item(item: dict[str, object], manifest: dict[str, object]) -> 
     )
 
 
-def run_compare_to_cache(path_a: str, path_b: str, *, compare_mode: str = POSITION_MODE, reference_field: str = "", compare_fields: Sequence[str] = (), include_unmatched: bool = False, ignore_case: bool = False, trim_whitespace: bool = False, progress_callback: Callable[[str], None] | None = None, preview_limit: int = CACHE_PAGE_SIZE) -> Dict[str, object]:
+def run_compare_to_cache(path_a: str, path_b: str, *, compare_mode: str = POSITION_MODE, reference_field: str = "", compare_fields: Sequence[str] = (), reference_b: str = "", fields_b: dict[str, str] | None = None, include_unmatched: bool = False, ignore_case: bool = False, trim_whitespace: bool = False, progress_callback: Callable[[str], None] | None = None, preview_limit: int = CACHE_PAGE_SIZE, cache_dir: Path | None = None) -> Dict[str, object]:
     if compare_mode not in {POSITION_MODE, FIELD_MATCH_MODE}: raise ValueError("不支持的比对模式。")
     if compare_mode == FIELD_MATCH_MODE:
         reference_field = str(reference_field or "").strip()
         compare_fields = [str(field).strip() for field in compare_fields if str(field).strip()]
         if not reference_field or not compare_fields: raise ValueError("按字段匹配需要选择参考字段和至少一个比对字段。")
         if reference_field in compare_fields: raise ValueError("参考字段不能同时作为比对字段。")
+        right_fields = [(fields_b or {}).get(field, field) for field in compare_fields]
+        if len(set(right_fields)) != len(right_fields) or (reference_b or reference_field) in right_fields or not all(right_fields):
+            raise ValueError("请为每个比对字段选择不同的 B 表字段，并避开参考字段。")
     progress = progress_callback or (lambda _message: None)
     pairs, file_mode_label, files_in_a, files_in_b = _resolve_pairs(path_a, path_b)
     if not pairs:
         raise ValueError("未找到可配对的 Excel 文件，请确认两个路径有效，目录模式下文件名需要一致。")
     result_id = uuid4().hex
-    cache_path = _diff_cache_dir() / f"{result_id}.jsonl"
+    cache_path = (cache_dir or _diff_cache_dir()) / f"{result_id}.jsonl"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
     preview_records: List[Dict[str, object]] = []; diff_count = 0
     manifest: dict[str, object] = {"format": 2, "pairs": [], "page_size": CACHE_PAGE_SIZE, "page_offsets": []}
-    stats = {"valid_reference_rows": 0, "paired_reference_rows": 0, "unmatched_reference_rows": 0, "skipped_field_count": 0}
+    stats = {"valid_reference_rows": 0, "paired_reference_rows": 0, "unmatched_reference_rows": 0, "skipped_field_count": 0, "compared_field_count": 0}
     progress("正在比较两个 Excel 文件" if len(pairs) == 1 else "正在扫描并比较 Excel 文件")
     with cache_path.open("w", encoding="utf-8") as handle:
         for index, (paired_a, paired_b, name) in enumerate(pairs, start=1):
@@ -812,6 +850,8 @@ def run_compare_to_cache(path_a: str, path_b: str, *, compare_mode: str = POSITI
                     include_unmatched,
                     stats,
                     progress,
+                    reference_b,
+                    fields_b,
                 )
             )
             for record in records:
@@ -881,7 +921,9 @@ def read_cached_diff_preview(
         skip_count = safe_offset % page_size
         records: list[dict[str, object]] = []
         with path.open("r", encoding="utf-8") as handle:
-            if page_index < len(page_offsets):
+            if safe_offset >= int(manifest.get("total_count", 0)):
+                handle.seek(0, os.SEEK_END)
+            elif page_index < len(page_offsets):
                 handle.seek(int(page_offsets[page_index]))
             for _ in range(skip_count):
                 if not handle.readline():
@@ -933,12 +975,19 @@ def export_diff_records(records: Iterable[DiffRecord], output_path: str = "") ->
             row.reference_field,
             row.reference_value,
             row.compare_field,
-            row.sheet_a or row.sheet,
-            row.sheet_b or row.sheet,
-            row.cell_address_a or row.cell_address,
-            row.cell_address_b or row.cell_address,
+            row.sheet_a,
+            row.sheet_b,
+            row.cell_address_a,
+            row.cell_address_b,
         ]
-        worksheet.append(values); diff_count += 1
+        # Preserve formula source text as a literal in the report.
+        cells = []
+        for value in values:
+            cell = WriteOnlyCell(worksheet, value=value)
+            if cell.data_type == "f":
+                cell.data_type = "s"
+            cells.append(cell)
+        worksheet.append(cells); diff_count += 1
     # Write-only output avoids retaining every difference row in memory.  A
     # fixed width keeps the result readable without reopening it in normal mode.
     workbook.save(final_path); workbook.close()

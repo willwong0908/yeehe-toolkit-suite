@@ -1,0 +1,14 @@
+{
+  "name": "@yeehe/dsh-review",
+  "version": "0.1.0",
+  "description": "译禾 AI 审校，项目规范、多语言映射、按需查证和可反馈的结果报告",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {".":"./index.mjs","./client":"./client.mjs","./package.json":"./package.json","./cordis.patch.yml":"./cordis.patch.yml"},
+  "files": ["index.mjs","bridge.mjs","intake.mjs","advance.mjs","run-driver.mjs","client.mjs","backend.py","operations.py","engine.py","migration.py","translation_memory.py","language_scope.py","cordis.patch.yml","skills"],
+  "engines": {"node":">=24.9.0","dsh":"0.2.2-rc.5"},
+  "dependencies": {"@deepseek-ai/dsh-credentials":"0.2.2-rc.5","@deepseek-ai/dsh-tools":"0.2.2-rc.5","@deepseek-ai/dsh-skill":"0.2.2-rc.5"},
+  "dsh": {"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web","inject":["@deepseek-ai/dsh-client-ui-layout"]}}
+}
+

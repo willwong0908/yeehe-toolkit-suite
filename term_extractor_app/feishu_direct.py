@@ -1,7 +1,9 @@
 """Direct Feishu data plane. Credentials and upload bytes stay in process memory."""
 
 import asyncio
+import io
 import json
+import time
 from uuid import UUID, uuid5
 
 import httpx
@@ -11,6 +13,25 @@ from .ai_review.database import get_connection
 
 LIMIT = 30 * 1024 * 1024
 BASE = "https://open.feishu.cn/open-apis/"
+
+
+class _UploadBuffer(io.BytesIO):
+    """Report multipart payload consumption while HTTPX streams the attachment."""
+
+    def __init__(self, size, progress):
+        super().__init__()
+        self.size = size
+        self.progress = progress
+        self.last_update = 0.0
+
+    def read(self, n=-1):
+        chunk = super().read(n)
+        now = time.monotonic()
+        position = self.tell()
+        if self.progress and chunk and position < self.size and now - self.last_update >= 0.25:
+            self.progress(position)
+            self.last_update = now
+        return chunk
 
 
 class FeishuError(HTTPException):
@@ -89,20 +110,19 @@ class Feishu:
 
     async def upload(self, filename, size, stream, on_progress=None):
         if size <= LIMIT:
-            buf = bytearray()
-            async for chunk in stream:
-                if len(buf) + len(chunk) > size:
-                    raise HTTPException(400, "文件大小发生变化，请重新选择")
-                buf.extend(chunk)
-            if not buf or len(buf) != size:
-                raise HTTPException(400, "文件不完整")
-            result = await self.api(
-                "POST",
-                "im/v1/files",
-                "bot",
-                data={"file_type": "stream", "file_name": filename},
-                files={"file": (filename, bytes(buf), "application/octet-stream")},
-            )
+            with _UploadBuffer(size, on_progress) as buf:
+                async for chunk in stream:
+                    if buf.tell() + len(chunk) > size:
+                        raise HTTPException(400, "文件大小发生变化，请重新选择")
+                    buf.write(chunk)
+                if not size or buf.tell() != size:
+                    raise HTTPException(400, "文件不完整")
+                buf.seek(0)
+                result = await self.api(
+                    "POST", "im/v1/files", "bot",
+                    data={"file_type": "stream", "file_name": filename},
+                    files={"file": (filename, buf, "application/octet-stream")},
+                )
             if on_progress:
                 on_progress(size)
             return result["file_key"]

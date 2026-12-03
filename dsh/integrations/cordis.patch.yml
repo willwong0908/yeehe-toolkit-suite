@@ -1,0 +1,3 @@
+- insert:
+    - id: yeehe-integrations
+      name: '@yeehe/dsh-integrations'

@@ -28,3 +28,25 @@ Thumbs.db
 # Deployment-specific public transfer settings
 /feishu-transfer.json
 /feishu-transfer-ca.pem
+
+# Local native Agent verification profile (credentials and session data)
+/outputs/model-native-qa/
+
+# Local credentials and generated data
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+*.credentials.json
+.credentials.yaml
+.credentials.yml
+.dev.vars
+node_modules/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+outputs/
+.wrangler/

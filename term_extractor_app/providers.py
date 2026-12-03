@@ -10,6 +10,7 @@ import httpx
 
 from .constants import PROVIDER_PRESETS
 from .models import LLMRequest, LLMResponse, ProviderSettings
+from .dsh_provider import DshBatchAdapter, DshProviderSettings
 
 
 def _join_url(base_url: str, suffix: str) -> str:
@@ -26,7 +27,9 @@ class ProviderRegistry:
         return dict(PROVIDER_PRESETS[provider_name])
 
     @staticmethod
-    def create_adapter(provider_name: str, settings: ProviderSettings) -> "OpenAICompatibleAdapter":
+    def create_adapter(provider_name: str, settings: ProviderSettings) -> "OpenAICompatibleAdapter | DshBatchAdapter":
+        if isinstance(settings, DshProviderSettings):
+            return DshBatchAdapter(provider_name, settings)
         return OpenAICompatibleAdapter(provider_name, settings)
 
 

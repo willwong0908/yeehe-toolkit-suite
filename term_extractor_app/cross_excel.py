@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ class CrossExcelSearchMatch:
     row_index: int
     row_values: List[str]
     matched_columns: List[int]
+    relative_path: str = ""
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -36,6 +38,7 @@ class CrossExcelSearchMatch:
             "row_index": self.row_index,
             "row_values": list(self.row_values),
             "matched_columns": list(self.matched_columns),
+            "relative_path": self.relative_path or self.file_name,
         }
 
 
@@ -82,8 +85,8 @@ def collect_all_headers(excel_files: Sequence[Path]) -> tuple[List[str], Dict[st
     return sorted(all_headers), file_sheet_headers
 
 
-def scan_cross_excel_folder(folder_path: str) -> Dict[str, object]:
-    excel_files = get_all_excel_files(folder_path)
+def scan_cross_excel_folder(folder_path: str, *, files: Sequence[Path] | None = None) -> Dict[str, object]:
+    excel_files = get_all_excel_files(folder_path) if files is None else files
     headers, file_sheet_headers = collect_all_headers(excel_files)
     return {
         "folder_path": folder_path,
@@ -105,73 +108,55 @@ def _trim_row_values(values: Iterable[object]) -> List[str]:
     return normalized[: last_non_empty + 1]
 
 
-def search_excel_rows(folder_path: str, query: str, limit: int = 300) -> Dict[str, object]:
+@contextmanager
+def _search_sheets(file_path: Path):
+    if is_streamable_excel(file_path):
+        with open_streaming_workbook(file_path) as workbook:
+            yield ((sheet.title, sheet.iter_rows(values_only=True)) for sheet in workbook.worksheets)
+    else:
+        with _open_excel_file(str(file_path)) as excel_file:
+            yield ((sheet, pd.read_excel(excel_file, sheet_name=sheet, keep_default_na=False, header=None)
+                    .itertuples(index=False, name=None)) for sheet in excel_file.sheet_names)
+
+
+def search_excel_rows(folder_path: str, query: str, limit: int = 300, *, files: Sequence[Path] | None = None,
+                      include_headers: bool = False) -> Dict[str, object]:
     search_text = str(query or "").strip()
     if not search_text:
         raise ValueError("请输入要搜索的内容。")
 
-    excel_files = get_all_excel_files(folder_path)
+    excel_files = get_all_excel_files(folder_path) if files is None else files
     lowered = search_text.casefold()
     matches: List[CrossExcelSearchMatch] = []
     scanned_rows = 0
+    sheet_headers = {}
+
+    def result(truncated):
+        response = {"query": search_text, "file_count": len(excel_files), "scanned_rows": scanned_rows,
+                    "truncated": truncated, "items": [match.to_dict() for match in matches]}
+        if include_headers:
+            response["sheet_headers"] = sheet_headers
+        return response
 
     for file_path in excel_files:
-        if is_streamable_excel(file_path):
-            with open_streaming_workbook(file_path) as workbook:
-                source_sheets = ((sheet.title, sheet.iter_rows(values_only=True)) for sheet in workbook.worksheets)
-                for sheet_name, source_rows in source_sheets:
-                    for row_offset, row_values in enumerate(source_rows, start=1):
-                        scanned_rows += 1
-                        trimmed = _trim_row_values(row_values)
-                        if not trimmed:
-                            continue
-                        matched_columns = [index for index, cell_value in enumerate(trimmed) if lowered in str(cell_value or "").casefold()]
-                        if not matched_columns:
-                            continue
-                        matches.append(CrossExcelSearchMatch(file_path.name, sheet_name, row_offset, trimmed, matched_columns))
-                        if len(matches) >= max(1, int(limit or 300)):
-                            return {"query": search_text, "file_count": len(excel_files), "scanned_rows": scanned_rows, "truncated": True, "items": [item.to_dict() for item in matches]}
-        else:
-            with _open_excel_file(str(file_path)) as excel_file:
-                for sheet_name in excel_file.sheet_names:
-                    df = pd.read_excel(excel_file, sheet_name=sheet_name, keep_default_na=False, header=None)
-                    for row_offset, row_values in enumerate(df.itertuples(index=False, name=None), start=1):
-                        scanned_rows += 1
-                        trimmed = _trim_row_values(row_values)
-                        if not trimmed:
-                            continue
-                        matched_columns = [
-                            index
-                            for index, cell_value in enumerate(trimmed)
-                            if lowered in str(cell_value or "").casefold()
-                        ]
-                        if not matched_columns:
-                            continue
-                        matches.append(
-                            CrossExcelSearchMatch(
-                                file_name=file_path.name,
-                                sheet_name=sheet_name,
-                                row_index=row_offset,
-                                row_values=trimmed,
-                                matched_columns=matched_columns,
-                            )
-                        )
-                        if len(matches) >= max(1, int(limit or 300)):
-                            return {
-                                "query": search_text,
-                                "file_count": len(excel_files),
-                                "scanned_rows": scanned_rows,
-                                "truncated": True,
-                                "items": [item.to_dict() for item in matches],
-                            }
-
-    return {
-        "query": search_text,
-        "file_count": len(excel_files),
-        "scanned_rows": scanned_rows,
-        "truncated": False,
-        "items": [item.to_dict() for item in matches],
-    }
+        relative_path = file_path.relative_to(folder_path).as_posix()
+        with _search_sheets(file_path) as sheets:
+            for sheet_name, rows in sheets:
+                headers = []
+                for row_index, values in enumerate(rows, start=1):
+                    scanned_rows += 1
+                    trimmed = _trim_row_values(values)
+                    if include_headers and row_index == 1:
+                        headers = trimmed
+                    matched = [i for i, value in enumerate(trimmed) if lowered in value.casefold()]
+                    if not matched:
+                        continue
+                    if include_headers:
+                        sheet_headers.setdefault(relative_path, {})[sheet_name] = headers
+                    matches.append(CrossExcelSearchMatch(file_path.name, sheet_name, row_index, trimmed, matched, relative_path))
+                    if len(matches) >= max(1, int(limit or 300)):
+                        return result(True)
+    return result(False)
 
 
 def copy_cell_style(source_cell, target_cell) -> None:
@@ -202,14 +187,16 @@ def merge_excel_files_by_headers(
     folder_path: str,
     selected_headers: Sequence[str],
     apply_format: bool = True,
+    *, files: Sequence[Path] | None = None, output_dir: Path | None = None,
 ) -> Dict[str, object]:
     headers = [str(item).strip() for item in selected_headers if str(item).strip()]
     if not headers:
         raise ValueError("请至少选择一个表头。")
 
-    excel_files = get_all_excel_files(folder_path)
+    excel_files = get_all_excel_files(folder_path) if files is None else files
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    output_path = _cross_excel_output_dir() / f"合并结果_{timestamp}.xlsx"
+    output_path = (output_dir or _cross_excel_output_dir()) / f"合并结果_{timestamp}.xlsx"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     workbook = Workbook(write_only=True)
     worksheet = workbook.create_sheet("合并数据")
     output_headers = ["来源文件", "来源Sheet", *headers]

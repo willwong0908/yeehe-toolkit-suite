@@ -1,0 +1,177 @@
+"""Verify and announce a Windows assistant installer on its dedicated update feed."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib import request
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+if __package__:
+    from .atomgit_release_mirror import mirror_installer
+    from .sync_latest_release_to_worker import DEFAULT_REPO, DEFAULT_TOKEN_ENV, DEFAULT_WORKER_URL
+else:
+    from atomgit_release_mirror import mirror_installer
+    from sync_latest_release_to_worker import DEFAULT_REPO, DEFAULT_TOKEN_ENV, DEFAULT_WORKER_URL
+
+
+TAG = re.compile(r"assistant-v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))")
+BLOCK_SIZE = 1024 * 1024
+USER_AGENT = "Yeehe-Assistant-Release"
+
+
+def check_https(url: str) -> str:
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None or
+            parts.password is not None or parts.fragment or "\\" in url or
+            any(ord(char) < 32 or ord(char) == 127 for char in url)):
+        raise ValueError("Expected an HTTPS URL without embedded credentials or a fragment.")
+    if any(unquote(part) in {".", ".."} for part in parts.path.split("/")):
+        raise ValueError("Expected a canonical download URL without dot segments.")
+    host = parts.hostname.encode("idna").decode("ascii").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if parts.port is not None and parts.port != 443:
+        host += f":{parts.port}"
+    path = quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parts.query, safe="/%?:@!$&'()*+,;=-._~")
+    return urlunsplit(("https", host, path, query, ""))
+
+
+class DownloadRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, check_https(newurl))
+
+
+class NoAdminRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("The Worker administration endpoint redirected. Check --worker-url.")
+
+
+def verify_download(url: str, size: int, sha256: str) -> None:
+    download = request.Request(check_https(url), headers={
+        "User-Agent": USER_AGENT, "Accept-Encoding": "identity",
+    })
+    digest = hashlib.sha256()
+    received = 0
+    with request.build_opener(DownloadRedirect).open(download, timeout=90) as stream:
+        if stream.status != 200:
+            raise ValueError(f"Expected a complete installer, received HTTP {stream.status}.")
+        while data := stream.read(BLOCK_SIZE):
+            received += len(data)
+            if received > size:
+                raise ValueError("Download exceeds the local installer's size.")
+            digest.update(data)
+    if received != size or digest.hexdigest() != sha256:
+        raise ValueError("Public download differs from the local installer (size or SHA-256).")
+
+
+def verified_github_manifest(repo: str, tag: str, installer: Path, asset_name: str) -> dict:
+    version = TAG.fullmatch(tag)
+    if not version or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII):
+        raise ValueError("Use an OWNER/REPO and an explicit assistant-vX.Y.Z release tag.")
+    if not re.fullmatch(r'[^/\\\x00-\x1f:<>|"?*]+\.exe', asset_name, re.I):
+        raise ValueError("Expected the exact Windows installer asset name.")
+    with installer.open("rb") as source:
+        if source.read(2) != b"MZ":
+            raise ValueError("The local file has no Windows executable header.")
+        source.seek(0)
+        size = os.fstat(source.fileno()).st_size
+        sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+    proc = subprocess.run([
+        "gh", "release", "view", tag, "--repo", repo, "--json",
+        "tagName,isDraft,isPrerelease,publishedAt,body,assets",
+    ], check=True, capture_output=True, encoding="utf-8")
+    release = json.loads(proc.stdout)
+    if release["tagName"] != tag or release["isDraft"] or release["isPrerelease"] or not release["publishedAt"]:
+        raise ValueError("Only a published stable assistant release may be announced.")
+    assets = [asset for asset in release["assets"] if asset["name"] == asset_name]
+    if len(assets) != 1 or assets[0]["size"] != size:
+        raise ValueError("GitHub must contain the named installer with the matching size.")
+    expected = assets[0].get("digest")
+    if expected and expected.lower() != "sha256:" + sha256:
+        raise ValueError("GitHub asset digest differs from the local installer.")
+    # Use the public release URL so this also rejects private or sign-in-only downloads.
+    github_url = f"https://github.com/{repo}/releases/download/{tag}/{quote(asset_name, safe='')}"
+    verify_download(github_url, size, sha256)
+    return {
+        "product": "yeehe-assistant", "platform": "win32-x64", "latest_version": "v" + version[1],
+        "asset_name": asset_name, "size_bytes": size, "sha256": sha256,
+        "release_notes": release["body"] or "", "published_at": release["publishedAt"],
+        "download_url": github_url, "fallback_download_url": github_url,
+    }
+
+
+def add_verified_mirror(manifest: dict, mirror_url: str) -> dict:
+    mirror_url = check_https(mirror_url)
+    if urlsplit(mirror_url).query:
+        raise ValueError("Use a permanent mirror URL without a query string or temporary access token.")
+    size = manifest["size_bytes"]
+    sha256 = manifest["sha256"]
+    verify_download(mirror_url, size, sha256)
+    return {**manifest, "download_url": mirror_url,
+            "mirror_verification": {"url": mirror_url, "size_bytes": size, "sha256": sha256}}
+
+
+def publish(worker_url: str, token: str, manifest: dict) -> None:
+    endpoint = check_https(worker_url.rstrip("/") + "/admin/assistant-update")
+    data = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    post = request.Request(endpoint, data=data, method="POST", headers={
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": USER_AGENT,
+    })
+    with request.build_opener(NoAdminRedirect).open(post, timeout=30) as stream:
+        if json.load(stream).get("ok") is not True:
+            raise RuntimeError("The Worker did not acknowledge the new release.")
+    read_back = request.Request(worker_url.rstrip("/") + "/assistant-update",
+                                headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with request.build_opener(DownloadRedirect).open(read_back, timeout=30) as stream:
+        public = json.load(stream)
+    for key, expected in manifest.items():
+        if key not in {"published_at", "mirror_verification"} and public.get(key) != expected:
+            raise RuntimeError(f"Published manifest differs at {key}. Check the public feed.")
+
+
+def main(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", default=DEFAULT_REPO)
+    parser.add_argument("--tag", required=True, help="Exact release tag, for example assistant-v3.0.0.")
+    parser.add_argument("--installer", type=Path, required=True)
+    parser.add_argument("--asset-name", help="GitHub asset name if different from the local filename.")
+    mirror = parser.add_mutually_exclusive_group()
+    mirror.add_argument("--mirror-url", help="Existing permanent, anonymously downloadable HTTPS mirror URL.")
+    mirror.add_argument("--atomgit-repo", help="Upload the installer to the release in this AtomGit OWNER/REPO.")
+    parser.add_argument("--worker-url", default=DEFAULT_WORKER_URL)
+    parser.add_argument("--dry-run", action="store_true", help="Read and verify existing downloads, then print the manifest.")
+    args = parser.parse_args(argv)
+    if args.dry_run and args.atomgit_repo:
+        parser.error("--dry-run accepts --mirror-url for an existing mirror. --atomgit-repo uploads an asset.")
+    token = os.environ.get(DEFAULT_TOKEN_ENV, "").strip()
+    if not args.dry_run and not token:
+        raise ValueError(f"Set {DEFAULT_TOKEN_ENV} to publish.")
+    atomgit_token = os.environ.get("ATOMGIT_TOKEN", "").strip()
+    if args.atomgit_repo and not atomgit_token:
+        raise ValueError("Set ATOMGIT_TOKEN to upload a release asset.")
+    manifest = verified_github_manifest(args.repo, args.tag, args.installer, args.asset_name or args.installer.name)
+    mirror_url = args.mirror_url
+    if args.atomgit_repo:
+        mirror_url = mirror_installer(args.atomgit_repo, args.tag, args.installer, manifest["release_notes"], atomgit_token)
+    if mirror_url:
+        manifest = add_verified_mirror(manifest, mirror_url)
+    if not args.dry_run:
+        publish(args.worker_url, token, manifest)
+    print(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(1)

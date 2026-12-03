@@ -1,0 +1,36 @@
+{
+  "name": "@yeehe/dsh-preprocess",
+  "version": "0.1.0",
+  "private": true,
+  "description": "译禾文件预处理：抽样确认收录范围，分批提取并导出术语。",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.mjs",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": ["index.mjs", "client.mjs", "cordis.patch.yml", "backend.py", "classic.py", "term_review.py", "classic_term_review.py", "excel_streaming.py", "skills"],
+  "engines": { "node": ">=24.9.0", "dsh": "0.2.2-rc.5" },
+  "dependencies": {
+    "@deepseek-ai/dsh-credentials": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-skill": "0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remote-access",
+        "@deepseek-ai/dsh-api-workspace-files",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}

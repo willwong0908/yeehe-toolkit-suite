@@ -1,0 +1,42 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from term_extractor_app.dsh_provider import DshProviderSettings, request_completion
+
+
+@pytest.mark.parametrize("protocol,path,key_header", [
+    ("openai-completions","/tenant/v1/chat/completions","authorization"),
+    ("anthropic-messages","/tenant/v1/messages","x-api-key"),
+])
+def test_detached_worker_uses_the_selected_protocol_and_endpoint(protocol,path,key_header):
+    settings=DshProviderSettings.from_identity(dict(key="test-only",model="selected",provider="fixture",
+                                                   baseURL="https://fixture.invalid/tenant/v1",protocol=protocol))
+    def handle(request):
+        assert request.url.path==path
+        assert request.headers[key_header] == ("Bearer test-only" if key_header=="authorization" else "test-only")
+        data=json.loads(request.content)
+        assert data["model"]=="selected"
+        if protocol=="anthropic-messages":
+            assert data["system"]=="只答 JSON" and data["messages"]==[{"role":"user","content":"测试"}]
+            return httpx.Response(200,json={"content":[{"type":"text","text":"{}"}],"stop_reason":"end_turn",
+                "usage":{"input_tokens":2,"cache_read_input_tokens":5,"output_tokens":4}})
+        assert data["response_format"]=={"type":"json_object"}
+        return httpx.Response(200,json={"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await request_completion(client,settings,[{"role":"system","content":"只答 JSON"},
+                                            {"role":"user","content":"测试"}],json_output=True)
+    result=asyncio.run(run())
+    assert result["choices"][0]=={"message":{"content":"{}"},"finish_reason":"stop"}
+    if protocol=="anthropic-messages":
+        assert result["usage"]["total_tokens"]==11
+
+
+def test_only_the_legacy_official_contract_gets_the_historical_default():
+    old=DshProviderSettings.from_identity({"key":"old-fake","model":"old-model"})
+    assert (old.base_url,old.protocol)==("https://api.deepseek.com","openai-completions")
+    with pytest.raises(ValueError):
+        DshProviderSettings.from_identity({"key":"custom-fake","provider":"custom","model":"custom-model","protocol":"openai-completions"})

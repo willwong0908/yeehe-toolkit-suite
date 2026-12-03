@@ -23,6 +23,40 @@ def _first_child_by_local_name(element: ET.Element, name: str) -> ET.Element | N
     return None
 
 
+def iter_xliff_sources(stream):
+    """Yield (source, segment ID) in review order without retaining the full XML tree."""
+    stack = []
+    record = None
+    unit = None
+    count = 0
+    for event, node in ET.iterparse(stream, events=("start", "end")):
+        tag = _strip_namespace(node.tag)
+        if event == "start":
+            if not stack:
+                version2 = node.get("version", "").startswith("2")
+            stack.append(node)
+            if version2 and tag == "unit":
+                unit = node
+            if (version2 and tag == "segment" and unit is not None) or (not version2 and tag == "trans-unit"):
+                record = node
+            continue
+        stack.pop()
+        if node is record:
+            source = _text_content(_first_child_by_local_name(node, "source"))
+            if source or _text_content(_first_child_by_local_name(node, "target")):
+                count += 1
+                yield source, node.get("id") or (unit.get("id", "") if unit is not None else "")
+            record = None
+        if node is unit:
+            unit = None
+        if record is None:
+            if stack:
+                stack[-1].remove(node)
+            node.clear()
+    if not count:
+        raise ValueError("没有读取到 XLIFF 条目，请确认文件包含 source/target")
+
+
 def read_xliff_items(path: Path, source_file: str) -> list[dict[str, Any]]:
     tree = ET.parse(path)
     root = tree.getroot()

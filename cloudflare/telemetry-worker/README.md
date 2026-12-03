@@ -62,6 +62,20 @@
 3. 发布 Worker：
    `wrangler deploy`
 
+## 译禾小助手桌面更新
+
+桌面端通过 `GET /assistant-update` 检查 Windows x64 更新，首次发布前返回 HTTP 204。D1 仅保存版本、更新日志、下载地址、安装包大小和 SHA-256。客户端直接连接镜像或 GitHub 下载。旧合集继续使用 `/app-update`。
+
+1. 在 GitHub 将公开安装包作为 `assistant-vX.Y.Z` 正式 Release 的附件发布。如果与旧合集共用仓库，创建 Release 时使用 `--latest=false` 保留旧合集的 Latest 标记。
+2. 从仓库根目录运行下列命令。`--mirror-url` 接受已经存在的永久公开附件链接。`--dry-run` 匿名下载 GitHub 和镜像的完整文件，分别与本地安装包校验。可省略镜像参数以仅发布 GitHub 下载。
+
+```powershell
+python scripts/sync_assistant_release.py --tag assistant-v3.0.0 --installer ".\dist_clean\YeeheAssistant-3.0.0-x64.exe" --mirror-url "<镜像附件 HTTPS 直链>" --dry-run
+```
+
+3. 确认外放后提供环境变量 `YEEHE_WORKER_ADMIN_TOKEN`，移除 `--dry-run` 同步清单。若需同步上传 AtomGit 附件，提供 `ATOMGIT_TOKEN`，用 `--atomgit-repo OWNER/REPO` 代替 `--mirror-url`。目标仓库须可供同事匿名下载。此流程上传安装包，不同步仓库源码或提交历史。
+4. 发布工具读取公开清单核对结果。相同版本可更新镜像和日志，更改安装包内容需要提升版本。失败时保留上一次已发布清单。
+
 ## 查看统计
 
 可以直接查询 D1：

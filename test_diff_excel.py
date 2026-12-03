@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
@@ -145,6 +146,63 @@ class DiffExcelTests(unittest.TestCase):
             self.assertFalse((worksheet["B2"].fill.start_color.rgb or "").endswith("9DC3E6"))
         finally:
             workbook.close()
+
+    def test_position_pairs_reordered_renamed_and_added_sheets_with_real_coordinates(self):
+        a, b = Workbook(), Workbook()
+        a.active.title = "Old"
+        a.active["A1"] = "=1+1"
+        a.create_sheet("Common")["A1"] = "unchanged"
+        b.active.title = "Common"
+        b.active["A1"] = "unchanged"
+        b.create_sheet("New")["A1"] = "=1+2"
+        b.create_sheet("Added")["B3"] = "new"
+        b.create_sheet("Empty added")
+        a.save(self.path_a)
+        b.save(self.path_b)
+        a.close()
+        b.close()
+        result = run_compare_to_cache(self.path_a, self.path_b)
+        records = read_cached_diff_preview(result["cache_file"], limit=20)["records"]
+        self.assertEqual([(r["sheet_a"],r["sheet_b"],r["cell_address_a"],r["cell_address_b"])
+                          for r in records if r["diff_kind"]=="cell"], [("Old","New","A1","A1"),("","Added","","B3")])
+        self.assertEqual([(r["sheet_a"],r["sheet_b"]) for r in records if r["diff_kind"]=="sheet"],
+                         [("Old","New"),("","Added"),("","Empty added")])
+        self.assertEqual(apply_highlight_from_cache(result["cache_file"], "A", "#FFD966"), (1,1))
+        self.assertEqual(apply_highlight_from_cache(result["cache_file"], "B", "#FFD966"), (2,1))
+        output = os.path.join(self.temp_dir.name, "formula-diff.xlsx")
+        export_cached_diff_records(result["cache_file"], output, query="=1+1")
+        with open(output, "rb") as stream:
+            report = load_workbook(stream, read_only=True)
+            self.assertEqual((report.active["E2"].value,report.active["E2"].data_type), ("=1+1","s"))
+            self.assertEqual(report.active["L2"].value, "New")
+            report.close()
+
+    def test_duplicate_directory_filenames_match_relative_paths(self):
+        root = Path(self.temp_dir.name)
+        for side in ("before","after"):
+            for directory in ("project1","project2"):
+                target=root/side/directory
+                target.mkdir(parents=True)
+                create_sample_workbook(target/"content.xlsx", side if directory=="project2" else "same", "same")
+        rows, meta=compare_paths(str(root/"before"),str(root/"after"))
+        self.assertEqual((meta.matched_pairs,len(rows)),(2,1))
+        self.assertEqual(Path(rows[0].file_path_b).parent.name,"project2")
+
+    def test_field_match_accepts_different_headers_and_rejects_reused_reference(self):
+        a,b=Workbook(),Workbook()
+        for book,headings,values,path in [(a,["ID","English"],["1","Hi"],self.path_a),
+                                          (b,["译文","编号"],["Hello","1"],self.path_b)]:
+            book.active.append(headings)
+            book.active.append(values)
+            book.save(path)
+            book.close()
+        opts=dict(compare_mode="field_match",reference_field="ID",reference_b="编号",compare_fields=["English"])
+        result=run_compare_to_cache(self.path_a,self.path_b,fields_b={"English":"译文"},**opts)
+        self.assertEqual(result["meta"]["compared_field_count"],1)
+        r=result["preview_records"][0]
+        self.assertEqual((r["cell_address_a"],r["cell_address_b"],r["value_a"],r["value_b"]),("B2","A2","Hi","Hello"))
+        with self.assertRaisesRegex(ValueError,"参考字段"):
+            run_compare_to_cache(self.path_a,self.path_b,fields_b={"English":"编号"},**opts)
 
     def test_field_match_pairs_rows_across_sheet_names_and_positions(self) -> None:
         left = Workbook()

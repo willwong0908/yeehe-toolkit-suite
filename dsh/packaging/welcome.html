@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>译禾小助手</title>
+  <link rel="icon" type="image/png" href="yeehe-icon.png">
+  <link rel="stylesheet" href="yeehe-welcome.css">
+  <script defer src="yeehe-welcome.js"></script>
+</head>
+<body>
+  <header><img src="yeehe-icon.png" alt="" width="36" height="36"><strong>译禾小助手</strong></header>
+  <main>
+    <h1>绑定 DeepSeek API Key</h1>
+    <p>输入个人密钥，进入译禾工作台。</p>
+    <form>
+      <label for="key">个人 API Key</label>
+      <input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required autofocus>
+      <button type="submit" disabled>保存并进入工作台</button>
+      <div id="error" role="alert"></div>
+    </form>
+  </main>
+</body>
+</html>

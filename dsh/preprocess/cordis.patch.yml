@@ -1,0 +1,3 @@
+- insert:
+    - id: yeehe-preprocess
+      name: '@yeehe/dsh-preprocess'

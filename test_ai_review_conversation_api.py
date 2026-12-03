@@ -109,6 +109,21 @@ class ConversationApiTests(unittest.TestCase):
         self.assertEqual(attachment["status"], "uploaded")
         self.assertEqual(session_store.get_session(sid)["title"], "large.csv")
 
+    def test_reopen_with_drafts_and_remove_one(self):
+        sid = session_store.create_session()["id"]
+        url = f"/api/ai-review/conversations/{sid}"
+        sent = session_store.add_attachment(sid, "sent.csv", b"sent")
+        session_store.mark_attachments_sent(sid, [sent["id"]])
+        drafts = [session_store.add_attachment(sid, f"{i}.csv", b"draft") for i in range(24)]
+        snapshot = self.client.get(url, params={"composer": True}).json()
+        self.assertEqual({a["id"] for a in snapshot["attachments"]}, {a["id"] for a in drafts})
+        self.assertNotIn("manifest", snapshot["attachments"][0])
+        self.assertEqual(session_store.get_events(sid, snapshot["event_cursor"]), [])
+        self.assertEqual(self.client.delete(url + "/attachments/" + drafts[0]["id"]).status_code, 200)
+        self.assertTrue(Path(sent["stored_path"]).exists())
+        self.assertFalse(Path(drafts[0]["stored_path"]).exists())
+        self.assertEqual(len(self.client.get(url, params={"composer": True}).json()["attachments"]), 23)
+
     def test_failed_stream_does_not_leave_partial_file_or_attachment(self) -> None:
         sid = session_store.create_session()["id"]
         class BrokenStream:

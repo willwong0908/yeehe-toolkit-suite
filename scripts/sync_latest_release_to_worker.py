@@ -72,6 +72,8 @@ def validate_release_asset_version(release_data: dict, asset: dict) -> None:
 
 
 def build_payload(release_data: dict) -> dict:
+    if str(release_data.get("tagName") or "").lower().startswith("assistant-"):
+        raise RuntimeError("Desktop assistant releases use sync_assistant_release.py.")
     asset = pick_asset(list(release_data.get("assets") or []))
     validate_release_asset_version(release_data, asset)
     return {
