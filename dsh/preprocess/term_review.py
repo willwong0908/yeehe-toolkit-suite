@@ -1,14 +1,11 @@
 """Plan, checkpoint and audit the source-grounded review before term export."""
 
-from collections import Counter, defaultdict
 import hashlib
 import json
-import re
 
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 
-AUTO_FULL_BUDGET = 6000  # Approximate input tokens, including per-row serialization overhead.
 PAGE_CHARACTERS = 6500
 PAGE_ROWS = 40
 MODES = {"auto", "focused", "full"}
@@ -26,18 +23,6 @@ def dumps(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def family_of(text):
-    text = text.lstrip().casefold()
-    # Similar sentence openings are useful for expanding a demonstrated error.
-    match = re.match(r"(?:点击|前往|获得|获取|解锁|装备|使用|领取|消耗|收集|打开|开启|击败|完成|到达|进入|退出|返回|交付|提交|释放|施放|激活|穿过|拾取)|[a-z]+|[\u3400-\u9fff]{1,4}", text)
-    return match.group() if match else text[:6]
-
-
-def token_estimate(text):
-    ascii_count = sum(c.isascii() for c in text)
-    return len(text) - ascii_count + (ascii_count + 2) // 3
-
-
 def plan(db, inputs, preference):
     """Inputs yield (stable id, original text, context, initial terms dict, occurrences, sheet key)."""
     if preference not in MODES:
@@ -47,37 +32,14 @@ def plan(db, inputs, preference):
                selected INTEGER DEFAULT 0, done INTEGER DEFAULT 0, peer TEXT)""")
     db.execute("""CREATE TABLE review_changes(id INTEGER,op TEXT,term TEXT,previous TEXT,category TEXT,reason TEXT,
                PRIMARY KEY(id,term))""")
-    total = estimate = 0
-    vocab = defaultdict(dict)
-    evidence_counts = Counter()
+    total = 0
     for number, text, context, terms, weight, area in inputs:
-        if not terms:
-            continue
-        total += 1
-        initial = dumps(terms)
-        estimate += 20 + token_estimate(text + context + initial)
-        priority = hashlib.blake2s(dumps([area, number, text]).encode(), digest_size=8).hexdigest()
-        stratum = (3 if terms else 0) + (0 if len(text) < 24 else 1 if len(text) < 80 else 2)
-        db.execute("INSERT INTO review_rows(id,source,context,initial,weight,area,family,stratum,priority) VALUES(?,?,?,?,?,?,?,?,?)",
-                   (number, text, context, initial, weight, area, family_of(text), stratum, priority))
-        for term, category in terms.items():
-            vocab[term].setdefault(category, number)
-            evidence_counts[term] += 1
+        if terms:
+            db.execute("INSERT INTO review_rows(id,source,context,initial,weight,area,selected) VALUES(?,?,?,?,?,?,1)",
+                       (number, text, context, dumps(terms), weight, area))
+            total += 1
     db.execute("CREATE INDEX review_pending ON review_rows(selected,done,id)")
-    db.execute("CREATE INDEX review_family ON review_rows(area,family,selected)")
-    mode = "full"
-    if mode == "full":
-        db.execute("UPDATE review_rows SET selected=1")
-    else:
-        # Segment the actual input order within each sheet, then sample populated AND empty results.
-        db.execute("""WITH positions AS (SELECT id,area,stratum,priority,ntile(3) OVER
-                    (PARTITION BY area ORDER BY id) AS region FROM review_rows),
-                    ranked AS (SELECT id,row_number() OVER w AS n,count(*) OVER
-                    (PARTITION BY area,region,stratum) AS size FROM positions
-                    WINDOW w AS (PARTITION BY area,region,stratum ORDER BY priority,id))
-                    UPDATE review_rows SET selected=1 WHERE id IN (SELECT id FROM ranked WHERE n<=(size+4)/5)""")
-    selected = db.execute("SELECT count(*) FROM review_rows WHERE selected=1").fetchone()[0]
-    return dict(mode=mode, total=total, planned=selected, initialPlanned=selected, checked=0, coveredRows=0,
+    return dict(mode="full", total=total, planned=total, initialPlanned=total, checked=0, coveredRows=0,
                 added=0, removed=0, reclassified=0, calls=0, promptTokens=0, completionTokens=0, totalTokens=0)
 
 
@@ -169,7 +131,7 @@ def parse(data, rows):
                 category = category.strip()
                 if initial.get(term) == category:
                     continue
-                op = "reclassify" if term in initial else "add"
+                op = "reclassify"
                 reason = f"收录为{category}，依据「{quote}」"
             else:
                 if item["exclude"] is not True:
@@ -191,12 +153,12 @@ def run_page(db, stats, scope, identity):
     rows = page(db, stats.get("nextLimit", PAGE_ROWS))
     if not rows:
         return
-    if stats.get("reviewModel") and stats["reviewModel"] != identity.get("model"):
-        raise ValueError("请切回本任务首次复核时选择的模型：" + stats["reviewModel"])
     route = hashlib.sha256(dumps([identity.get(k) for k in ("provider", "model", "protocol", "baseURL")]).encode()).hexdigest()
-    if stats.get("reviewRoute") and stats["reviewRoute"] != route:
-        raise ValueError("请切回本任务首次复核时选择的模型提供方和服务地址")
     response = model_call(identity, scope, rows, stats.get("lastValidationError", ""))
+    models = stats.setdefault("reviewModels", [])
+    for model in (stats.get("reviewModel"), identity["model"]):
+        if model and model not in models:
+            models.append(model)
     stats["reviewModel"] = identity["model"]
     stats["reviewRoute"] = route
     stats["calls"] += 1

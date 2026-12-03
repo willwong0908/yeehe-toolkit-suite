@@ -621,6 +621,7 @@ class TermExtractionService:
                 sheet_selections=task_input.column_selections,
                 input_files=task_input.input_files,
                 file_mappings=task_input.file_mappings,
+                file_layouts=task_input.file_layouts,
                 progress_callback=lambda payload: self._on_read_progress(runtime, payload),
             )
             runtime.source_records = [item.to_dict() for item in source_records]

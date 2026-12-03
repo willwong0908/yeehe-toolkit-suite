@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtempDisposable, mkdir, writeFile, access } from 'node:fs/promises'
+import { mkdtempDisposable, mkdir, writeFile, access, readdir } from 'node:fs/promises'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
 import test from 'node:test'
 
 // Substitute only the desktop SDK exports. Registered tools still use the real Python worker.
@@ -31,13 +32,13 @@ test('registered tools use the project directory, accept scope revisions and exp
   process.env.LOCALAPPDATA = join(root, 'data')
   t.after(() => { if (oldLocal === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = oldLocal })
   const registered = new Map(), questions = []
-  let accept = false
+  let accept = false, sessionEvent, cleanup
   const ctx = {
-    effect() {}, on() {}, inject() {},
+    effect() {}, on(event,fn) {if(event==='session/event')sessionEvent=fn;if(event==='dispose')cleanup=fn}, inject() {},
     tools:{register(tool) { registered.set(tool.name, tool) }},
     skills:{registerProvider() {}},
     sandboxPolicy:{resolve:() => ({mode:'workspace-write'})},
-    yeeheWorkbench:{requireProject:async () => ({cwd}), recordTask() {}, legacyRoute:route=>legacyRoute(ctx,route),
+    yeeheWorkbench:{requireKey:async()=>{},requireProject:async () => ({cwd}), recordTask() {}, legacyRoute:route=>legacyRoute(ctx,route),
       projectModel:async (id,module) => {
         assert.equal(id,'offline-test')
         assert.equal(module,'preprocess')
@@ -54,13 +55,22 @@ test('registered tools use the project directory, accept scope revisions and exp
   apply(ctx)
   const exec = {agent:{session:{id:'offline-test', header:{cwd}}}}
   const run = (op, args = {}) => registered.get('yeehe_preprocess_' + op).execute(args, exec)
-  const revised = await run('classic_start', {mode:'term', headers:['原文'], scope:'专名'})
+  const revised = await run('classic_start', {mode:'term', files:[{path:'texts.csv',layouts:{CSV:{headerRow:1,dataStartRow:2,columns:['B']}}}], scope:'专名'})
   assert.equal(revised.status, 'scope_revision_requested')
-  assert.match(questions[0], /texts\.csv · 原文/)
+  assert.match(questions[0], /texts\.csv · CSV · B 列/)
   assert.match(questions[0], /术语导出前自动复核已提取术语/)
   assert.equal((await run('classic_status')).status, 'empty')
 
-  const preview = await run('preview', {file:'texts.csv'})
+  ctx.sandboxPolicy.resolve=()=>({mode:'read-only'})
+  assert.deepEqual((await run('inspect_source',{includeHeaders:true})).files[0].headers,['ID','原文'])
+  assert.equal((await run('classic_status')).status,'empty')
+  assert.equal((await run('history')).items.length,0)
+  assert.equal((await run('classic_stop')).status,'empty')
+  await assert.rejects(run('preview',{file:'texts.csv',column:'B',headerRow:1,dataStartRow:2}),/工作区写入/)
+  ctx.sandboxPolicy.resolve=()=>({mode:'workspace-write'})
+  const physical=await run('read_rows',{file:'texts.csv',limit:1})
+  assert.deepEqual(physical.rows,[{row:1,values:['ID','原文']}])
+  const preview = await run('preview', {file:'texts.csv',column:'B',headerRow:1,dataStartRow:2})
   const task = {taskId:preview.taskId}
   const proposal = await run('confirm', {...task, scope:'专名'})
   assert.equal(proposal.feedback, '只提取地点名')
@@ -79,4 +89,20 @@ test('registered tools use the project directory, accept scope revisions and exp
   assert.ok(registered.has('yeehe_preprocess_review_step'))
   assert.equal((await run('finish', task)).outputFile, undefined)
   await assert.rejects(access(join(cwd, '译禾输出')))
+  const store=join(process.env.LOCALAPPDATA,'YeeheToolkit','DshPreprocess')
+  const [folder]=await readdir(store)
+  const cache=new DatabaseSync(join(store,folder,'classic.sqlite'))
+  try{
+    cache.prepare('INSERT OR REPLACE INTO active(id,value) VALUES(1,?)').run(JSON.stringify({
+      job:'active-job',status:'running',started:Date.now()/1000,
+    }))
+    await run('classic_status')
+    const stopped=()=>JSON.parse(cache.prepare('SELECT value FROM active WHERE id=1').get().value).stop
+    await sessionEvent({id:'different-project'},{type:'model/selection'})
+    await sessionEvent(exec.agent.session,{type:'turn/end',data:{reason:{kind:'completed'}}})
+    assert.equal(stopped(),undefined)
+    ctx.sandboxPolicy.resolve=()=>({mode:'read-only'})
+    await sessionEvent(exec.agent.session,{type:'sandbox/mode'})
+    assert.equal(stopped(),true)
+  }finally{cache.close();cleanup()}
 })

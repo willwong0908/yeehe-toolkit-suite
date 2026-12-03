@@ -61,13 +61,6 @@ function general(ctx,session){
     session.header?.cwd && !ctx.yeeheWorkbench.getProject(session.id))
 }
 
-async function approve(ctx,exec,question){
-  const service=ctx.get('userQuestions')
-  if(!service)throw Error('当前客户端无法显示 memoQ 确认框')
-  const reply=await service.ask({agent:exec.agent,signal:exec.signal,questions:[{
-    id:'confirm',header:'memoQ',question,options:[{label:'确认执行'},{label:'取消'}]}]})
-  return reply.answers.some(a=>a.id==='confirm'&&a.selected?.includes('确认执行')&&!a.custom?.trim())
-}
 
 export function apply(ctx){
   ctx.effect(() => ctx.yeeheWorkbench.registerHelp('操作 memoQ',
@@ -80,11 +73,11 @@ export function apply(ctx){
     invocation:{modelInvocable:true,userInvocable:true},resourceBase:{kind:'directory',path:fileURLToPath(new URL('./skills/yeehe-memoq/',import.meta.url))}}
   ctx.skills.registerProvider(()=>({name:skillName,list:async()=>[{...skill,rank:BUNDLED_SKILL_RANK,locator:skillFile}],
     get:async()=>({...skill,content:await readFile(skillFile,'utf8')})}))
-  ctx.tools.register(defineTool({name:'yeehe_memoq',description:'用当前公司账号操作 memoQ。先读 yeehe-memoq 技能，可查项目、进度、交期和术语记忆，按角色更改指定文档的交期。',
-    parameters:{op:{type:'string',required:true,description:Object.keys(operations).join('、')},
-      args:{type:'object',properties:{},additionalProperties:true,required:true,description:'参数见技能'}},
+  ctx.tools.register(defineTool({name:'yeehe_memoq',description:'用当前公司账号操作 memoQ。可查项目、进度、交期和术语记忆，按角色更改指定文档的交期。参数示例见 yeehe-memoq。',
+    parameters:{op:{type:'string',required:true,enum:Object.keys(operations)},
+      args:{type:'object',properties:{},additionalProperties:true,description:Object.entries(operations).map(([op,keys])=>op+'('+keys.join(', ')+')').join('；')}},
     output:{schema:{type:'object',additionalProperties:true},render:(_args,r)=>[{type:'text',text:JSON.stringify(r)}]},
-    async execute({op,args},exec){
+    async execute({op,args={}},exec){
       const session=exec.agent.session
       if(!general(ctx,session))throw Error('请在通用对话中操作 memoQ')
       await ctx.yeeheWorkbench.requireKey()
@@ -94,19 +87,19 @@ export function apply(ctx){
       if(op==='changeDeadline'&&ctx.sandboxPolicy.resolve({session}).mode==='read-only')throw Error('当前对话处于只读模式')
       if(op==='bindProject'){
         const {account,project}=await call('projectPlan',args)
-        if(!await approve(ctx,exec,'将此对话绑定到「'+project.name+'」？\n账号：'+account+'\n项目 ID：'+project.id))return {cancelled:true}
+        if(!await ctx.yeeheWorkbench.confirmAction(exec,'将此对话绑定到「'+project.name+'」？\n账号：'+account+'\n项目 ID：'+project.id))return {cancelled:true}
         return call(op,{project},account)
       }
       if(op==='bindResources'){
         const plan=await call('resourcePlan',args)
         const list=k=>plan.selected[k].map(v=>v.name).join('、')||'未选择'
-        if(!await approve(ctx,exec,'保存「'+plan.project.name+'」'+plan.source+' → '+plan.target+' 的资源选择？\n术语库：'+list('tb')+'\n记忆库：'+list('tm')))return {cancelled:true}
+        if(!await ctx.yeeheWorkbench.confirmAction(exec,'保存「'+plan.project.name+'」'+plan.source+' → '+plan.target+' 的资源选择？\n术语库：'+list('tb')+'\n记忆库：'+list('tm')))return {cancelled:true}
         return call(op,plan,plan.account)
       }
       const {account,plan}=await call('deadlinePlan',args)
       const role={translator:'翻译',reviewer1:'一审',reviewer2:'二审'}[plan.role]
       const lines=plan.items.map(i=>i.name+'（'+(i.user||'负责人名称未知')+'，原交期 '+(i.before||'未设置')+'，文档 '+i.id+'）')
-      if(!await approve(ctx,exec,'修改「'+plan.project.name+'」以下 '+lines.length+' 份文档的'+role+'交期为 '+plan.deadline+'？\n'+lines.join('\n')))return {cancelled:true}
+      if(!await ctx.yeeheWorkbench.confirmAction(exec,'修改「'+plan.project.name+'」以下 '+lines.length+' 份文档的'+role+'交期为 '+plan.deadline+'？\n'+lines.join('\n'),{requiresWrite:true}))return {cancelled:true}
       exec.signal?.throwIfAborted()
       return call(op,{plan},account)
     }}),{when:({agent})=>general(ctx,agent?.session)})

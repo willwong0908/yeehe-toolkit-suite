@@ -5,6 +5,70 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
 
 from memoq_export import export
+from table_input import inspect
+from language_scope import columns
+
+
+def test_scan_and_write_generic_text_210_rows(tmp_path):
+    from lxml import etree
+    source, template, output = (tmp_path / n for n in ("input.xlsx", "template.xlsx", "output.xlsx"))
+    book = Workbook()
+    ws = book.active
+    ws.append(["Key", "Text", "en", "jp"])
+    for n in range(210):
+        ws.append([n, f"文本 {n}", "   " if n % 2 else "", None])
+    for value in ["Keep Me", 0, False, '=""']:
+        ws.append(["keep", "保留", value, None])
+    book.save(template)
+    book.close()
+    # Excel can keep a real zero-length inline string after clearing a cell.
+    with ZipFile(template) as old, ZipFile(source, "w") as new:
+        for item in old.infolist():
+            data = old.read(item)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                root = etree.fromstring(data)
+                for col in root.xpath('//*[local-name()="c" and @t="inlineStr" and not(*)]'):
+                    ns = etree.QName(col).namespace
+                    etree.SubElement(etree.SubElement(col, f"{{{ns}}}is"), f"{{{ns}}}t")
+                data = etree.tostring(root)
+            new.writestr(item, data)
+    scope = {"sourceLanguages": ["auto"], "targetLanguages": ["英语"]}
+    sheet, = inspect(source, {"bulk": True, "scope": scope})
+    assert sheet["sourceColumns"] == [2] and sheet["targetColumns"] == [3]
+    rows = [dict(row, sheet=sheet["name"], translation=f"Line {row['excelRow']}") for row in sheet["pending"]]
+    assert len(rows) == 210
+    assert export(source, output, {"scope": scope, "rows": rows, "expected": rows}) == {"written": 210, "preserved": []}
+    original, translated = load_workbook(source), load_workbook(output)
+    try:
+        assert original.active["C2"].value == ""
+        for row in original.active.iter_rows():
+            for cell in row:
+                expected = f"Line {cell.row}" if cell.column == 3 and 2 <= cell.row <= 211 else cell.value
+                assert translated.active[cell.coordinate].value == expected
+    finally:
+        original.close()
+        translated.close()
+
+
+@pytest.mark.parametrize("headers,source", [
+    (["Key", "jp", "en"], 2), (["Key", "Content", "en", "jp"], 2),
+    (["说明", "文本", "en", "jp"], 2), (["Text", "原文", "en", "jp"], 2),
+])
+def test_source_header_precedence(headers, source):
+    assert columns(headers, {"targetLanguages":["en"]})[:2] == ([source], [3])
+
+
+def test_explicit_regional_source_precedes_unlabelled_text():
+    assert columns(["Text", "zh", "en"], {"sourceLanguages":["简体中文"], "targetLanguages":["en"]})[:2] == ([2], [3])
+
+
+def test_all_planned_cells_preserved_cannot_deliver(tmp_path):
+    src, out = tmp_path/"input.xlsx", tmp_path/"result.xlsx"
+    source_book(src)
+    rows = [record(3, "钻石", "New translation")]
+    with pytest.raises(ValueError, match="写入 0 格"):
+        export(src, out, {"rows": rows, "expected": rows})
+    assert not out.exists()
 
 
 def source_book(path):

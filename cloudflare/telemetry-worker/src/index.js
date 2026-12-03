@@ -879,17 +879,24 @@ function normalizeFeedbackBody(body) {
 }
 
 async function createFeedbackRecord(env, body) {
-  const session = await createFeishuSession(env);
+  async function step(stage, operation) {
+    try {
+      return await operation();
+    } catch (error) {
+      throw Object.assign(new Error("Feedback submission failed.", { cause: error }), { stage });
+    }
+  }
   const normalized = normalizeFeedbackBody(body);
   if (!normalized.feedback) {
     throw new Error("Feedback text is required.");
   }
-  const { appToken, tableId } = await ensureFeedbackTable(session);
+  const session = await step("feishu_auth", () => createFeishuSession(env));
+  const { appToken, tableId } = await step("feedback_table", () => ensureFeedbackTable(session));
   const screenshotToken = normalized.screenshotAttachment
-    ? await uploadAttachment(session, appToken, normalized.screenshotAttachment)
+    ? await step("attachment", () => uploadAttachment(session, appToken, normalized.screenshotAttachment))
     : "";
   const logToken = normalized.logAttachment
-    ? await uploadAttachment(session, appToken, normalized.logAttachment)
+    ? await step("attachment", () => uploadAttachment(session, appToken, normalized.logAttachment))
     : "";
 
   const fields = {
@@ -903,11 +910,15 @@ async function createFeedbackRecord(env, body) {
     fields[FEEDBACK_FIELD_LOG] = [{ file_token: logToken }];
   }
 
-  const created = await feishuJson(session, `/open-apis/bitable/v1/apps/${appToken}/tables/${tableId}/records`, {
+  const hash = /^\[译禾插件修复 ([0-9a-f]{64})\]\n/.exec(normalized.feedback)?.[1];
+  // Retrying a repair after a lost response must reuse the same record creation token.
+  const query = hash ? `?client_token=${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}` : "";
+  const created = await step("record", () => feishuJson(session, `/open-apis/bitable/v1/apps/${appToken}/tables/${tableId}/records${query}`, {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
     body: JSON.stringify({ fields }),
-  });
+  }));
+  if (!created.record?.record_id) throw Object.assign(new Error("Missing feedback record receipt."), { stage: "record" });
 
   return {
     ok: true,
@@ -1296,6 +1307,7 @@ export default {
           {
             ok: false,
             message: String(error?.message || "Feedback submission failed."),
+            stage: error?.stage,
           },
           500
         );

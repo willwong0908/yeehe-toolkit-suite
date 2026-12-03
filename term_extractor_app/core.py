@@ -327,6 +327,7 @@ def read_source_records(
     input_files: Optional[Sequence[str]] = None,
     file_mappings: Optional[Dict[str, Dict[str, Sequence[str]]]] = None,
     progress_callback: Optional[Callable[[Dict[str, object]], None]] = None,
+    file_layouts: Optional[dict] = None,
 ) -> Tuple[List[SourceRecord], List[str]]:
     records: List[SourceRecord] = []
     processed_files: List[str] = []
@@ -366,6 +367,22 @@ def read_source_records(
             effective_type = "xliff"
         else:
             raise ValueError("不支持的输入文件类型：{0}".format(filename))
+        if file_layouts and file_path in file_layouts:
+            from .excel_streaming import source_table_rows, data_rows
+            from openpyxl.utils import column_index_from_string
+            for sheet, layout in file_layouts[file_path].items():
+                columns = [(letter, column_index_from_string(letter)-1) for letter in layout["columns"]]
+                with source_table_rows(Path(file_path), sheet) as (_, _, rows):
+                    _, rows = data_rows(rows, layout["headerRow"], layout["dataStartRow"])
+                    for number, values in rows:
+                        for letter, col in columns:
+                            text = _clean_text(values[col]) if col < len(values) else ""
+                            if text:
+                                records.append(SourceRecord(record_id=f"{filename}:{sheet}:{number}:{letter}",
+                                    file_name=filename, source_type=effective_type, sheet_or_unit=sheet,
+                                    row_index=number, column_name=letter, text=text))
+            processed_files.append(filename)
+            continue
         current_mapping = None
         if file_mappings and (file_path in file_mappings or filename in file_mappings):
             current_mapping = file_mappings.get(file_path, file_mappings.get(filename, {}))

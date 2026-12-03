@@ -15,16 +15,17 @@ const str = {type:'string'}, req = {type:'string',required:true}, integer = {typ
 const strings = {type:'array',items:str}
 const object = {type:'object',additionalProperties:true}
 const mapping = {type:'object',additionalProperties:false,properties:{attachment_id:req,language:req,
-  scope:str,source_language:str,source_column_index:integer,target_column_index:integer,reference_column_indexes:{type:'array',items:integer},
+  scope:str,header_row:integer,data_start_row:integer,source_language:str,source_column_index:integer,target_column_index:integer,reference_column_indexes:{type:'array',items:integer},
   source_pointer:str,target_pointer:str}}
 const ops = {
   status:['查看当前审校项目的任务和语言、进度、待确认学习问题。',{}],
-  inspect:['读取当前工作区文件的结构、真实同一行样例和附件 ID。',{files:{...strings,required:true}}],
-  attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或读取待审文件的 attachmentId、样例和列映射。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
+  readRows:['按物理行读取当前附件，可指定工作表及翻页。',{attachmentId:req,sheet:str,offset:integer,limit:integer}],
+  inspect:['读取当前工作区文件和附件 ID，表格从第一行开始。',{files:{...strings,required:true}}],
+  attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或取得待审文件的 attachmentId 和实际内容。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
   importFeedback:['导入本项目导出并由用户填写 agree/disagree 与理由的审校结果 Excel。用 attached 返回的 fileId；后端核验项目及条目，并按现有自动学习设置处理。',{fileId:req}],
   prepare:['冻结并预览多语言审校映射和用户本轮要求。表格列索引从 0 开始；非表格可用指针。',{attachments:strings,text:str,
     mappings:{type:'array',items:mapping},sourceLanguage:str,targetLanguages:strings,requirements:str,template:str,termBase:str,translationMemory:str,remoteBases:strings}],
-  start:['启动已核对映射的审校，并用返回的 runId 调用一次 next。用户新消息明确要求继续上次中断任务时，用原 runId 并传 resume:true，从已完成条目后接续。',{runId:req,resume:{type:'boolean'}}],
+  start:['启动已核对映射的审校。提供 exportFiles 即执行到完成或交给后台，true 导出 Excel，false 仅返回统计。省略可稍后用 next 推进。用户新消息明确要求继续上次中断任务时，用原 runId 并传 resume:true，从已完成条目后接续。',{runId:req,resume:{type:'boolean'},exportFiles:{type:'boolean'}}],
   next:['使用 start 返回的 runId。本地分批调用所选模型。长任务返回 background 后结束本轮，DSH 会在完成时自动通知。finished 含各语言统计；需要 Excel 时传 exportFiles:true。',{runId:req,exportFiles:{type:'boolean'}}],
   interruptRun:['停止指定审校任务，保留已提交结果。',{runId:req}],
   submit:['回传当前批次的结构化判断；用 context_requests 请求额外证据；后端核对 ID 覆盖并在复核时返回查证材料。',{packetId:req,response:{...object,required:true}}],
@@ -36,7 +37,7 @@ const ops = {
   lookupTM:['仅在需要核实历史译法时，用有歧义的原文短语搜索本任务选定的记忆库。',{runId:req,query:req,sourceLanguage:req,targetLanguage:req}],
 }
 const manual = new Set([...Object.keys(ops),'ignore','legacyDiscover','legacyList','legacyImport','legacyRuleSources','legacyRules','importLegacyRules','resources','feedbackFile','editMemory','restoreMemory','answerLearning','retryLearning','options'])
-const readOnly = new Set(['status','report','anchor','evidence','memory','lookupTM'])
+const readOnly = new Set(['readRows','status','report','anchor','evidence','memory','lookupTM'])
 for (const op of ['projectMemoQ','projectMemoQLogin','projectMemoQLogout','listRemoteBases','setRemoteBases','saveTemplate',
   'pendingFiles','resumeAttachment','removeAttachment','resourceCatalog','learningActivity','memoryRevision']) manual.add(op)
 async function identity(ctx,project,start,traditional) {
@@ -56,7 +57,7 @@ async function identity(ctx,project,start,traditional) {
 export function apply(ctx) {
   ctx.effect(() => ctx.yeeheWorkbench.registerHelp('AI 审校',
     '点左侧「AI 审校」，在旁边选择或新建审校项目。',
-    '在项目聊天框粘贴原译文或添加文件。文件会按表头和样例识别；也可以在聊天里直接指定工作表与列。在聊天框选源语种、目标语种和审校强度（默认中档），按需选择术语库和记忆库，写下本次要求后发送。完成后点「查看报告」，在右侧查看通过、不通过及修改建议。可忽略或追问具体条目，也可导出 Excel。'),
+    '在项目聊天框粘贴原译文或添加文件。Agent 会读取文件并判断原译列和正文位置；也可以在聊天里直接指定工作表与列。在聊天框选源语种、目标语种和审校强度（默认中档），按需选择术语库和记忆库，写下本次要求后发送。完成后点「查看报告」，在右侧查看通过、不通过及修改建议。可忽略或追问具体条目，也可导出 Excel。'),
     'AI 审校使用说明')
   const pool=workers()
   const driver=runDriver()
@@ -116,13 +117,15 @@ export function apply(ctx) {
     if(project.module==='review'&&runId)return interrupt(project,runId)
   })
   ctx.on('session/event',(session,event)=>{
+    if(!['model/selection','sandbox/mode','turn/end'].includes(event.type))return
     const project=ctx.yeeheWorkbench.getProject(session.id)
     if(project?.module!=='review')return
     const runId=driver.current(session.id)
     const stopped=event.type==='turn/end'&&['aborted','cancelled','canceled','interrupted'].includes(event.data.reason?.kind)
     const failed=event.type==='turn/end'&&['error','failed'].includes(event.data.reason?.kind)
     if(stopped)stopTurn(session.id)
-    if(runId&&(stopped||failed||event.type==='model/selection'&&!project.resources.executionModel))
+    const readOnly=event.type==='sandbox/mode'&&ctx.sandboxPolicy.resolve({session}).mode==='read-only'
+    if(runId&&(stopped||failed||readOnly||event.type==='model/selection'&&!project.resources?.executionModel))
       return interrupt(project,runId,{block:!failed})
   },{global:true})
   ctx.systemPrompt?.section({name:'yeehe-review-attachments',order:220,text:({agent})=>{
@@ -131,7 +134,7 @@ export function apply(ctx) {
     const r=project.resources||{}
     return [
       '当前审校语向（来自聊天框）：'+JSON.stringify({sourceLanguage:r.sourceLanguage||'auto',targetLanguage:r.targetLanguage||'auto'}),
-      '以明确选择的语种限定列和任务范围。auto 才需要识别。即使文件包含其他语言，也只审所选语向，不询问是否改做其他语种。可识别的表头直接交给 prepare，无需逐列编写映射。',
+      '以明确选择的语种限定列和任务范围。auto 才需要识别。即使文件包含其他语言，也只审所选语向，不询问是否改做其他语种。自行读各表，按需用 readRows 查看其他位置。向 prepare 传每张待审表的映射，列索引从 0 开始，header_row 为实际表头行或 0，data_start_row 为正文首行（从 1 开始）。',
       '审校对话中的附件先用 yeehe_review_attached 列出、按 fileId 识别。直接发送已填写的反馈结果表或要求从中学习时，对 kind=feedbackWorkbook 调用 yeehe_review_importFeedback，按返回结果报告；仅要求查看时不提交。普通审校文件继续正常审校。',
       '后台回执和任务停止通知都不是用户要求。停止或中断后禁止自动重新准备或启动。仅当用户在新消息明示继续时，用 status 查询原 runId，再以 resume:true 继续。'
     ].join('\n')
@@ -208,7 +211,7 @@ export function apply(ctx) {
   async function call(sessionId,op,args,signal) {
     const work=['prepare','start','next','submit'].includes(op)
     if(work){assertCanRun(sessionId);signal?.throwIfAborted()}
-    await ctx.yeeheWorkbench.requireKey()
+    if(op!=='interruptRun')await ctx.yeeheWorkbench.requireKey()
     const project=await ctx.yeeheWorkbench.requireProject(sessionId,'review')
     if (deleting.has(sessionId)) throw new Error('项目正在删除')
     if(op==='importFeedback'){
@@ -273,17 +276,23 @@ export function apply(ctx) {
       async execute(args,exec) {
         const session=exec.agent?.session
         if (!session?.id) throw new Error('请在审校项目对话中操作。')
-        if (!readOnly.has(op) && ctx.sandboxPolicy.resolve({session}).mode==='read-only') throw new Error('当前会话处于只读模式。')
+        if (!readOnly.has(op) && op!=='interruptRun' && !(op==='attached'&&!args.fileId) && ctx.sandboxPolicy.resolve({session}).mode==='read-only') throw new Error('当前会话处于只读模式。')
         if(op==='attached'){
           await ctx.yeeheWorkbench.requireKey()
           const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(session.id)||[]
           if(!args.fileId)return {files:files.map(({id,name})=>({id,name}))}
           const file=files.find(f=>f.id===args.fileId)
           if(!file?.path)throw Error('当前会话找不到此附件，请重新添加。')
-          const inspected=await call(session.id,'inspectStaged',{path:file.path,name:file.name,detectFeedback:!args.asReviewInput})
+          const inspected=await call(session.id,'inspectStaged',{path:file.path,name:file.name,detectFeedback:!args.asReviewInput,physical:true})
           return {...inspected,fileId:file.id}
         }
-        return call(session.id,op,op==='start'?{...args,mode:'agent'}:args,exec.signal)
+        if(op==='start'){
+          const {exportFiles,...startArgs}=args
+          const started=await call(session.id,'start',{...startArgs,mode:'agent'},exec.signal)
+          if(exportFiles===undefined)return started
+          return call(session.id,'next',{runId:startArgs.runId,exportFiles},exec.signal)
+        }
+        return call(session.id,op,['prepare','inspect'].includes(op)?{...args,physical:true}:args,exec.signal)
       }}),{when:({agent})=>ctx.yeeheWorkbench.getProject(agent.session.id)?.module==='review'})
   }
   const skill={name,description:'读取多语言文件并确认映射，按需查证，逐项审校、导出和回溯结果。',invocation:{modelInvocable:true,userInvocable:true},

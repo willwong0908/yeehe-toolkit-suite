@@ -20,10 +20,10 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   const project={module:'translate',cwd:dir,resources:{sourceLanguage:'简体中文,繁体中文',targetLanguage:'英语,日语'}},tools={},id='session'
   const ref={name:'demo.csv',attachmentId:'sha256:'+'a'.repeat(64)}
   writeFileSync(join(dir,ref.name),'中文,英语\n打开,Open\n')
-  let stream, endpoint, service
+  let stream, endpoint, service, sessionEvent, mode='workspace-write'
   const modelRequests=[]
   const jobs=new Map()
-  apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn},effect(){},yeeheWorkbench:{getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
+  apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
     executionJson:async (_route,_id,messages)=>{
       const request=JSON.parse(messages.at(-1).content)
       modelRequests.push(request)
@@ -31,6 +31,14 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
     }},
     provide:(_,value)=>{service=value},tools:{register:t=>tools[t.name]=t},get:()=>({fileHostPath:()=>join(dir,ref.name)}),
     inject:(_,fn)=>fn({connection:{fetch:{register:r=>endpoint=r.fetch}}})})
+  // DSH rejects the complete plugin if any nested object omits this flag.
+  function checkParameter(schema,path){
+    if(schema.type==='object')assert.equal(typeof schema.additionalProperties,'boolean',path)
+    for(const [name,child] of Object.entries(schema.properties||{}))checkParameter(child,path+'.'+name)
+    if(schema.items)checkParameter(schema.items,path+'[]')
+  }
+  for(const tool of Object.values(tools))
+    for(const [key,schema] of Object.entries(tool.parameters||{}))checkParameter(schema,tool.name+'.'+key)
   async function rpc(op,args={}){
     const response=await endpoint({json:async()=>({type:'client-request',method:'yeehe/translation-preview',rpcId:'1',payload:{op,sessionId:id,ref,...args}})})
     const {result}=await response.json()
@@ -52,7 +60,7 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   await send('first')
   const attached=await tools.yeehe_translation_context.execute({fileId:ref.name,raw:true},exec)
   assert.equal('manualMapping' in attached,false)
-  assert.deepEqual(attached.sheets[0].rows,[['打开','Open']])
+  assert.deepEqual(attached.sheets[0].rows,[['中文','英语'],['打开','Open']])
   assert.equal('fileMappings' in await rpc('status'),false)
   await assert.rejects(()=>rpc('setFileMapping',{mapping:legacy}))
   const name='台词 版本.xlsx',mention='@"'+name+'"',python=process.env.YEEHE_PYTHON||'python'
@@ -71,11 +79,12 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   const native=await tools.yeehe_translation_context.execute({fileId:name,raw:true},exec)
   assert.deepEqual(native.files.map(f=>f.name),[name])
   assert.deepEqual(native.targetLanguages,['英语'])
-  const pinned=await tools.yeehe_translation_workbook.execute({sheet:'台词',sourceCol:1,targetCol:4},exec)
+  const choose=column=>({layouts:[{sheet:'台词',headerRow:1,dataStartRow:2,sourceCol:1,sourceLanguage:'简体中文',targets:[{column,language:'英语'}]}]})
+  const pinned=await tools.yeehe_translation_workbook.execute(choose(4),exec)
   assert.equal(pinned.state,'failed')
   assert.match(pinned.error,/语种不符/)
   assert.equal(modelRequests.length,0)
-  const result=await tools.yeehe_translation_workbook.execute({sheet:'台词',sourceCol:1,targetCol:3},exec)
+  const result=await tools.yeehe_translation_workbook.execute(choose(3),exec)
   assert.equal(result.written,1,JSON.stringify(result))
   assert.deepEqual(modelRequests.map(r=>r.targetLanguage),['eng'])
   const cells=file=>JSON.parse(execFileSync(python,['-c',[
@@ -84,6 +93,60 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   ].join('\n'),file],{encoding:'utf8'}))
   assert.deepEqual(cells(result.file),['打开',null,'Open',null])
   assert.deepEqual(cells(join(dir,name)),['打开',null,null,null])
+  const larger='test.xlsx'
+  execFileSync(python,['-c',[
+    'from openpyxl import Workbook','import sys','w=Workbook();s=w.active',
+    's.append(["Key","Text","en","jp"])',
+    'for i in range(210): s.append([i,"界面文本 "+str(i)," " if i%2 else "",None])',
+    's.append([210,"已有","Keep Me",None]);w.save(sys.argv[1]);w.close()'
+  ].join('\n'),join(dir,larger)])
+  project.resources.sourceLanguage='自动检测';project.resources.targetLanguage='英语'
+  await Array.fromAsync(stream({messages:[{...message,id:'full',content:[{type:'text',text:'翻译 @"test.xlsx"'}]}],sessionId:id},async function*(){}))
+  const workbook=args=>tools.yeehe_translation_workbook.execute(args,exec)
+  assert.equal((await workbook({resume:true})).state,'no_checkpoint')
+  const mapping=await workbook({})
+  assert.equal(mapping.state,'needs_mapping')
+  const contents=await tools.yeehe_translation_context.execute({fileId:larger,offset:0,limit:2},exec)
+  assert.deepEqual(contents.sheets[0].rows[0],['Key','Text','en','jp'])
+  const completed=await workbook({layouts:[{sheet:'Sheet',headerRow:1,dataStartRow:2,sourceCol:2,
+    sourceLanguage:'中文',targets:[{column:3,language:'英语'}]}]})
+  assert.equal(completed.state,'completed',JSON.stringify(completed))
+  assert.equal(completed.written,210)
+  assert.equal((await workbook({resume:true})).file,completed.file)
+  execFileSync(python,['-c',[
+    'from openpyxl import load_workbook','import sys','s=load_workbook(sys.argv[1]).active',
+    'assert all(s.cell(i,3).value=="Open" and s.cell(i,4).value is None for i in range(2,212))',
+    'assert s["C212"].value=="Keep Me"'
+  ].join('\n'),completed.file])
+  const first='first.xlsx'
+  execFileSync(python,['-c','from openpyxl import Workbook;import sys;w=Workbook();w.active.append(["第一句"]);w.save(sys.argv[1])',join(dir,first)])
+  await Array.fromAsync(stream({messages:[{...message,id:'headerless',content:[{type:'text',text:'翻译 @"first.xlsx"'}]}],sessionId:id},async function*(){}))
+  const explicit=await workbook({layouts:[{sheet:'Sheet',headerRow:0,dataStartRow:1,sourceCol:1,
+    sourceLanguage:'中文',targets:[{column:2,language:'英语'}]}]})
+  assert.equal(explicit.written,1,JSON.stringify(explicit))
+  execFileSync(python,['-c','from openpyxl import load_workbook;import sys;s=load_workbook(sys.argv[1]).active;assert s["A1"].value=="第一句" and s["B1"].value=="Open"',explicit.file])
+  const current={id}
+  const event=(type,data={})=>sessionEvent(current,{type,data})
+  event('model/selection') // dedicated execution model keeps its own route
+  assert.equal((await workbook({resume:true})).file,explicit.file)
+  project.resources.executionModel=null
+  sessionEvent({id:'other'},{type:'model/selection'})
+  assert.equal((await workbook({resume:true})).file,explicit.file)
+  event('model/selection')
+  assert.equal((await workbook({})).state,'interrupted')
+  const nextTurn=async messageId=>Array.fromAsync(stream({messages:[{...message,id:messageId,content:[{type:'text',text:'继续 @"first.xlsx"'}]}],sessionId:id},async function*(){}))
+  await nextTurn('headerless') // a tool receipt in the same turn cannot restart the job
+  assert.equal((await workbook({})).state,'interrupted')
+  await nextTurn('resume-original')
+  assert.equal((await workbook({resume:true})).file,explicit.file)
+  mode='read-only'
+  event('sandbox/mode')
+  await assert.rejects(workbook({}),/只读/)
+  mode='workspace-write'
+  assert.equal((await workbook({})).state,'interrupted')
+  await nextTurn('new-request')
+  event('turn/end',{reason:{kind:'aborted'}})
+  assert.equal((await workbook({})).state,'interrupted')
   project.module='review'
   await send('review')
   assert.deepEqual(service.reviewAttachments(id).map(f=>[f.name,f.path,'mapping' in f]),[[ref.name,join(dir,ref.name),false]])

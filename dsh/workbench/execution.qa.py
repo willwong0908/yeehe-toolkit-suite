@@ -22,12 +22,12 @@ TRANSLATE = """
 const ctx=await tools.yeehe_translation_context({fileId:"route.xlsx"});
 const row={source:"打开",sheet:"UI",excelRow:2,sourceCol:1,targetCol:2};
 const generated=await tools.yeehe_translation_batch({sourceLanguage:"中文",targetLanguage:"英语",rows:[row]});
-console.log(await tools.yeehe_translation_export({fileId:"route.xlsx",rows:[{...row,generationId:generated.generationId,generationRow:1}]}));
+console.log(await tools.yeehe_translation_export({fileId:"route.xlsx",layouts:[{sheet:"UI",headerRow:1,dataStartRow:2,sourceCol:1,sourceLanguage:"中文",targets:[{column:2,language:"英语"}]}],rows:[{...row,generationId:generated.generationId,generationRow:1}]}));
 """
 REVIEW = """
 const inspected=await tools.yeehe_review_inspect({files:["review.xlsx"]});
 const attached=inspected.files[0].attachmentId;
-const plan=await tools.yeehe_review_prepare({attachments:[attached],mappings:[{attachment_id:attached,language:"英语",scope:"UI",source_column_index:0,target_column_index:1}],sourceLanguage:"中文"});
+const plan=await tools.yeehe_review_prepare({attachments:[attached],mappings:[{attachment_id:attached,language:"英语",scope:"UI",header_row:1,data_start_row:2,source_column_index:0,target_column_index:1}],sourceLanguage:"中文"});
 const launched=await tools.yeehe_review_start({runId:plan.runId});
 console.log(launched);
 """
@@ -66,7 +66,7 @@ def exchange(data):
         if messages[-1]["role"]=="tool":
             output=str(messages[-1].get("content",""))
             return ("QA workbook complete" if "completed" in output and "written" in output else "QA failed "+output[:420]),None
-        return None,'console.log(await tools.yeehe_translation_workbook({targetLanguage:"eng"}));'
+        return None,'const c=await tools.yeehe_translation_context({});const w=c.sheets?c:await tools.yeehe_translation_context({fileId:c.files[0].fileId});const layouts=w.sheets.map(s=>({sheet:s.name,headerRow:1,dataStartRow:2,sourceCol:1,sourceLanguage:"中文",targets:[{column:2,language:"英语"}]}));console.log(await tools.yeehe_translation_workbook({layouts}));'
     if model=="chat" and any(m.get("role")=="user" and "QA_PLUGIN_REPAIR_CHECK" in str(m.get("content")) for m in messages):
         if messages[-1]["role"]=="tool":
             output=str(messages[-1].get("content",""))
@@ -91,6 +91,8 @@ def exchange(data):
         return json.dumps({"items":[{"id":1,"translation":"Open from translator","used":[]}]}),None
     if model=="reviewer" or model=="chat" and review_batch_ids(data):
         ids = review_batch_ids(data)
+        if "Open window " in str(messages[-1]["content"]):
+            return json.dumps({"items":[{"id":i,"has_issue":False,"issue":"","issue_type":"","suggestion":""} for i in ids]}),None
         return json.dumps({"items":[{"id":i,"has_issue":True,"issue":"Open 和 Close 方向相反","issue_type":"错译","suggestion":"Open"} for i in ids]},ensure_ascii=False),None
     if "run_code" not in [t["function"]["name"] for t in data.get("tools",[])]:
         return "QA",None
@@ -118,7 +120,7 @@ def exchange(data):
         return None,'console.log(await tools.present({files:[{path:"route.xlsx",description:"工作簿预览验收"}]}));'
     if "QA_TRANSLATE" in transcript: return None,TRANSLATE
     if "QA_REVIEW_FOLLOW" in transcript or "QA_REVIEW_BACKGROUND" in transcript:
-        return None,REVIEW.replace('review.xlsx','review-large.xlsx')+'console.log(await tools.yeehe_review_next({runId:plan.runId,exportFiles:true}));'
+        return None,REVIEW.replace('review.xlsx','review-large.xlsx').replace('start({runId:plan.runId})','start({runId:plan.runId,exportFiles:true})')
     if "QA_REVIEW" in transcript: return None,REVIEW
     if "QA_TRIAL" in transcript:return None,TRANSLATE.split("console.log(await tools.yeehe_translation_export")[0]+"console.log(generated);"
     if "QA_EXPORT_LAST" in transcript:
@@ -127,7 +129,7 @@ def exchange(data):
         if not ids:return "QA error no specialist batch",None
         return None,TRANSLATE.split("const generated=")[0]+f'const generated={{generationId:"{ids[-1]}"}};\nconsole.log(await tools.yeehe_translation_export'+TRANSLATE.split("console.log(await tools.yeehe_translation_export")[1]
     if "QA_FOLLOW" in transcript or "QA_BYPASS" in transcript:
-        return None,'console.log(await tools.yeehe_translation_export({fileId:"route.xlsx",rows:[{sheet:"UI",excelRow:2,sourceCol:1,targetCol:2,source:"打开",translation:"Open from chat",used:[]}]}));'
+        return None,'console.log(await tools.yeehe_translation_export({fileId:"route.xlsx",layouts:[{sheet:"UI",headerRow:1,dataStartRow:2,sourceCol:1,sourceLanguage:"中文",targets:[{column:2,language:"英语"}]}],rows:[{sheet:"UI",excelRow:2,sourceCol:1,targetCol:2,source:"打开",translation:"Open from chat",used:[]}]}));'
     return "QA",None
 
 
@@ -143,8 +145,10 @@ class Handler(BaseHTTPRequestHandler):
         if data["model"]=="preprocessor" and self.headers.get("Authorization")!="Bearer local-preprocessor-only":
             self.send_error(403); return
         if data["model"]=="reviewer" and (self.server.directory/"delay-review").is_file():
-            (self.server.directory/"review-entered").touch()
-            time.sleep(6)
+            marker=self.server.directory/"review-entered"
+            if not marker.exists():
+                marker.touch()
+                time.sleep(17)  # Cross the real 15s foreground budget once per test.
         if data["model"]=="preprocessor" and (self.server.directory/"delay-classic").exists() and '"scope"' not in str(messages[-1]["content"]):
             (self.server.directory/"classic-entered").touch()
             time.sleep(5)

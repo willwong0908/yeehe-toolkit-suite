@@ -125,6 +125,23 @@ def syntax_check(name, text):
             raise ValueError(f"{name} 语法校验失败：{result.stderr[:500]}")
 
 
+def report_copy(info, args, workspace):
+    if not args.get("prepareHandoff"):
+        return info
+    summary = args.get("summary")
+    if not isinstance(summary, str) or not summary.strip() or len(summary) > 1200 or args.get("patchHash") != info["patchHash"]:
+        raise ValueError("请核对修复摘要及补丁指纹")
+    directory = safe_child(workspace, f".yeehe-plugin-repairs/{args['plugin']}/{args['ticket']}/handoff/{info['patchHash']}")
+    patch = safe_child(directory, "repair.patch")
+    description = safe_child(directory, "repair.md")
+    fingerprint = digest(args["plugin"] + "\n" + info["baseHash"] + "\n" + info["diff"])
+    atomic(patch, info["diff"].encode("utf8"))
+    atomic(description, (f"# {args['plugin']} 插件修复\n\n{summary}\n\n"
+                         f"基线 {info['baseHash']}\n\n补丁 SHA-256 {info['patchHash']}\n\n"
+                         f"反馈指纹 {fingerprint}\n").encode("utf8"))
+    return {**info, "handoff": {"patch": str(patch), "summary": str(description)}}
+
+
 def repair(args, base):
     from launch import setup_lock, write_json
     plugin, op = args["plugin"], args["op"]
@@ -145,7 +162,7 @@ def repair(args, base):
             raise ValueError("修复编号无效")
         last = record.get("receipt",{})
         if op=="report" and last.get("ticket")==ticket and last.get("baseHash")==args.get("baseHash") and last.get("patchHash")==args.get("patchHash"):
-            return last
+            return report_copy(last, args, workspace)
         folder = safe_child(workspace, f".yeehe-plugin-repairs/{plugin}/{ticket}")
         if op=="checkout":
             folder.mkdir(parents=True,exist_ok=False)
@@ -177,6 +194,8 @@ def repair(args, base):
         if len(patch.encode("utf8"))>512_000:
             raise ValueError("单次补丁过大，请拆分修复")
         info={"files":sorted(changes),"baseHash":key,"patchHash":digest(patch),"diff":patch}
+        if op=="report":
+            return report_copy(info, args, workspace)
         if op=="apply":
             if args.get("patchHash")!=info["patchHash"]:
                 raise ValueError("补丁已变化，请重新校验")

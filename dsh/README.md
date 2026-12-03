@@ -45,6 +45,8 @@
 
 助手可通过内置反馈渠道提交问题摘要和源码差异。维护端按修复指纹在内部反馈表查收补丁。需要 GitHub Issue 镜像时，在维护服务器配置 `scripts/sync_plugin_repair_issues.py` 文件开头所列的来源视图和仓库凭据，先运行默认预览，再用 `--apply` 同步。应用端无需安装 Git。
 
+提交前会在当前工作区保存 `repair.patch` 和 `repair.md`。选择“从不询问”时直接提交，选择“询问”时在同意后提交。取消时可通过返回的路径找到这两个文件。若发送后未收到记录编号，请先按指纹核对反馈表。
+
 ## 源码运行
 
 本地开发使用 Windows x64、官方 DSH Desktop `0.2.2-rc.5`、Python 3.12 和 Node.js 24（含 npm）。安装项目所需 Python 依赖后运行 `dsh/start_dsh_pilot.bat`。首次启动时会生成译禾桌面外壳，缺少 ASAR 工具时会通过 npm 安装。后续启动复用本机缓存。`python -X utf8 dsh/launch.py --prepare` 可提前准备外壳和插件。源码模式使用 `%LOCALAPPDATA%\YeeheToolkit\DSH-Pilot`，修改源码后从系统托盘退出译禾小助手，再运行启动器。
@@ -53,4 +55,6 @@
 
 构建机需要 Windows x64、Python 3.12 和 Pillow、Node.js 24、npm、7-Zip，以及项目根目录下的公开飞书网关配置与 CA 证书。从仓库根目录运行 `python dsh/build_windows.py`。脚本验证官方 Desktop 安装文件的 SHA-512，使用 Electron 的 ASAR 工具打包译禾欢迎页与桌面外壳，并对照原始档案核验全部 DSH 核心文件。脚本按每个插件的 `package.json.files` 收集发布文件，并从独立的 npm 与 Python 依赖树生成安装包。
 
-产物默认位于 `dist_clean/译禾小助手-0.1.1-内部测试-x64.exe`。构建结束后会输出完整路径、大小、SHA-256 和插件清单。`--output` 可指定其他产物路径。`--fixture` 供合成任务验收使用，此模式会关闭正式审校任务上报。构建时需要访问官方发行源和包管理器。用户安装时使用包内资源。
+产物默认位于 `dist_clean/译禾小助手-0.1.2-内部测试-x64.exe`。构建结束后会输出完整路径、大小、SHA-256 和插件清单。`--output` 可指定其他产物路径。`--fixture` 供合成任务验收使用，此模式会关闭正式审校任务上报。构建时需要访问官方发行源和包管理器。用户安装时使用包内资源。
+
+每次发布译禾小助手更新时，先将本次构建对应的源码、版本号和更新日志提交并推送至项目的 GitHub 仓库，再用该提交创建 `assistant-v<版本号>` 发布标签。核对远端提交与标签一致后发布安装包并更新客户端下载入口。

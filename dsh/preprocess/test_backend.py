@@ -119,7 +119,8 @@ def test_session_isolation_and_empty_terms(case):
     path.rename(workspace / "已移动.xlsx")
     assert len(call("batch", **task)["rows"]) == 4
     call("commit", offset=0, terms=[], **task)
-    result = complete_review(call, call("finish", **task))
+    result = call("finish", **task)
+    assert result["status"] == "finished" and result["review"]["calls"] == 0
     assert result["termCount"] == 0
     assert (workspace / result["outputFile"]).is_file()
 

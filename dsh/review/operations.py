@@ -20,7 +20,7 @@ from term_extractor_app.ai_review.prompt_service import list_prompt_templates, g
 from term_extractor_app.ai_review.prompt_service import save_prompt_template
 from term_extractor_app.ai_review import memoq_service as memoq
 from term_extractor_app.ai_review.memoq_references import main as memoq_references
-from term_extractor_app.ai_review.readers import build_default_registry
+from term_extractor_app.ai_review.readers import ExcelReader, DelimitedReader, build_default_registry, physical_table_page
 from term_extractor_app.ai_review.term_base_service import list_term_bases, upload_term_base, get_term_base, match_terms
 from term_extractor_app.ai_review.workflow_service import start_session_review
 
@@ -116,7 +116,7 @@ class ReviewProject:
                 "remoteBases":session["memoq_term_base_ids"],"tasks":tasks,"run":dict(run) if run else None,
                 "questions":learning_qa.questions(self.sid),"memoryVersion":learning.memory_snapshot(self.sid)["version"]}
 
-    def inspect(self, files, staged_name=None):
+    def inspect(self, files, staged_name=None, physical=False):
         if not isinstance(files,list) or not 1 <= len(files) <= 50:
             raise ValueError("请添加 1 至 50 个工作区文件")
         registry = build_default_registry()
@@ -127,6 +127,14 @@ class ReviewProject:
             with path.open("rb") as stream:
                 attachment = store.add_attachment_stream(self.sid,filename,stream)
             try:
+                suffix = Path(filename).suffix.lower()
+                if physical and suffix in ExcelReader.extensions + DelimitedReader.extensions:
+                    content = physical_table_page(Path(attachment["stored_path"]), filename)
+                    kind = "excel" if suffix in ExcelReader.extensions else suffix[1:]
+                    manifest = {"filename": filename, "file_type": kind, **content}
+                    store.update_attachment(attachment["id"],status="ready",file_type=kind,manifest_json=manifest)
+                    result.append({"attachmentId": attachment["id"], **manifest})
+                    continue
                 doc = registry.read(Path(attachment["stored_path"]),filename)
                 manifest = doc.to_manifest(sample_limit=6)
                 store.update_attachment(attachment["id"],status="ready",file_type=doc.file_type,manifest_json=manifest)
@@ -145,7 +153,30 @@ class ReviewProject:
             item = store.get_attachment(key)
             if not item or item["session_id"]!=self.sid or not Path(item["stored_path"]).is_file():
                 raise ValueError("附件不属于此项目或原文已释放，请重新读取")
-            docs[key] = build_default_registry().read(Path(item["stored_path"]),item["original_filename"])
+            layouts = None
+            mapped = [m for m in args.get("mappings", []) if m.get("attachment_id") == key]
+            tabular = Path(item["original_filename"]).suffix.lower() in ExcelReader.extensions + DelimitedReader.extensions
+            if tabular and (args.get("physical") or any("data_start_row" in m for m in mapped)):
+                layouts = {}
+                if not mapped:
+                    raise ValueError("请先读取实际工作表，并提交正文起始行和原译列映射")
+                for m in mapped:
+                    sheet = m.get("scope")
+                    layout = {k: m.get(k) for k in ("header_row", "data_start_row")}
+                    if not sheet or (sheet in layouts and layouts[sheet] != layout):
+                        raise ValueError("请为每张表指定一致的正文起始行和表头行")
+                    dest = m.get("target_column_index")
+                    origin = m.get("source_column_index")
+                    if type(dest) is not int or not 0 <= dest < 16384 or (
+                        origin is not None and (type(origin) is not int or not 0 <= origin < 16384 or origin == dest)
+                    ):
+                        raise ValueError("请为每张待审表提供有效的原译列坐标")
+                    layouts[sheet] = layout
+            docs[key] = build_default_registry(layouts).read(Path(item["stored_path"]),item["original_filename"])
+            if layouts:
+                actual = {s["name"] for s in docs[key].structure["sheets"]} if docs[key].file_type == "excel" else {"table"}
+                if not layouts.keys() <= actual:
+                    raise ValueError("映射中的工作表不存在")
         existing = store.get_session(self.sid)
         source_choices = selected(resources.get("sourceLanguage"))
         source = ",".join(source_choices) or str(args.get("sourceLanguage") or resources.get("sourceLanguage") or existing["source_language"])
@@ -190,7 +221,7 @@ class ReviewProject:
                     proposed = [{**m,"language":selected_targets[language_key(file_target)]} for m in proposed]
                     if not proposed:
                         proposed = [{"attachment_id":key,"target_pointer":"*","language":selected_targets[language_key(file_target)]}]
-            if target_choices and doc.file_type in {"excel","csv","tsv"}:
+            if target_choices and doc.file_type in {"excel","csv","tsv"} and not any("data_start_row" in m for m in proposed):
                 raw.extend(scoped_table_mappings(doc,key,proposed,source_choices,target_choices))
                 handled.add(key)
             else:
@@ -501,7 +532,7 @@ class ReviewProject:
         if op == "inspectStaged":
             if a.get("detectFeedback") and a["name"].lower().endswith(".xlsx") and is_feedback_workbook(a["path"]):
                 return {"kind":"feedbackWorkbook","filename":a["name"]}
-            return self.inspect([a["path"]], a["name"])
+            return self.inspect([a["path"]], a["name"], physical=a.get("physical", False))
         if op == "pendingFiles":
             # Listing a reopened project must not fetch manifests or workbook bytes.
             with get_connection() as db:
@@ -523,8 +554,14 @@ class ReviewProject:
             if item["sent_at"] or not item["manifest"] or not Path(item["stored_path"]).is_file():
                 raise ValueError("此附件已使用或未完整读取，请重新选择文件")
             return {"attachmentId":a["id"],**item["manifest"]}
+        if op == "readRows":
+            item = store.get_attachment(a["attachmentId"])
+            if not item or item["session_id"] != self.sid:
+                raise ValueError("附件不属于当前项目")
+            return physical_table_page(Path(item["stored_path"]), item["original_filename"], a.get("sheet"),
+                                       a.get("offset", 0), a.get("limit", 20))
         if op == "inspect":
-            return self.inspect(a["files"])
+            return self.inspect(a["files"], physical=a.get("physical", False))
         if op == "prepare":
             return self.prepare(a,resources)
         if op == "lookupTM":

@@ -43,20 +43,21 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
     if (new Set(sheet.targetColumns.map(targetFor)).size < sheet.targetColumns.length)
       return {state:'needs_mapping',sheet:sheet.name,columns:sheet.targetColumns,reason:'同一语种有多个目标列，请在对话中说明要回填哪一列。'}
     for (const row of sheet.pending) {
-      if (row.excelRow < (options.firstRow ?? 2) || row.excelRow > (options.lastRow ?? Infinity)) continue
+      if (row.excelRow < (options.firstRow ?? 1) || row.excelRow > (options.lastRow ?? Infinity)) continue
       if (!row.sourceCol) return {state:'needs_mapping',sheet:sheet.name,excelRow:row.excelRow,columns:sheet.sourceColumns,reason:'该行有多个可用原文列，请在对话中说明要使用哪一列。'}
       let sourceLanguage = sheet.languages[row.sourceCol - 1]
       if (src.length === 1 && (!sourceLanguage || !sourceLanguage.includes('-') || !src.includes(sourceLanguage))) sourceLanguage = src[0]
       if (['source','src','源文','原文','original','原文列','源语言'].includes(sourceLanguage) || !sourceLanguage)
         sourceLanguage = src.length === 1 ? src[0] : null
       const targetLanguage = resourceCode(targetFor(row.targetCol) || '',1,sourceLanguage||'')
-      if (!sourceLanguage || !targetLanguage) return {state:'needs_mapping',sheet:sheet.name,reason:'请确认源语言或目标语言。'}
+      if (!sourceLanguage || !targetLanguage) return {state:'needs_mapping',sheet:sheet.name,
+        reason:'请读取实际工作表，根据内容判断语种并提交工作表映射。'}
       sourceLanguage = resourceCode(sourceLanguage,0,targetLanguage)
       const source = String(row.source)
       if (!source.trim()) continue
       const key = JSON.stringify([sourceLanguage,targetLanguage])
       if (!directions.has(key)) directions.set(key, {sourceLanguage,targetLanguage,rows:[]})
-      const context = Object.entries(row.context || {}).map(([col,v]) => sheet.headers[Number(col)-1] + '：' + v).join('\n')
+      const context = Object.entries(row.context || {}).map(([col,v]) => (sheet.headers[Number(col)-1] || '列 '+col) + '：' + v).join('\n')
       directions.get(key).rows.push({sheet:sheet.name, excelRow:row.excelRow, sourceCol:row.sourceCol,targetCol:row.targetCol,source,context})
       count++
     }
@@ -113,6 +114,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
   await Promise.all(Array.from({length:Math.min(parallelBatches,batches.length)}, worker))
   if (failure) throw failure
   const receipt = await timed('exportMs', () => deliver(ids,coordinates))
+  if(!receipt.written)throw Error('本次写入 0 个待译单元格，不能作为已完成的翻译交付。')
   if(receipt.written+(receipt.preserved?.length||0)!==count)throw Error('导出覆盖不全，不能交付整表。')
   return {state:'completed',file:receipt.file,written:receipt.written,preserved:receipt.preserved?.length || 0,
     warnings:[...warnings],batches:batches.length,timings:{...timings,elapsedMs:Math.round(performance.now()-start)}}

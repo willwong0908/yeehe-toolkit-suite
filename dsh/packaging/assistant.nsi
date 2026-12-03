@@ -12,6 +12,7 @@ VIAddVersionKey /LANG=2052 "FileDescription" "译禾小助手安装程序"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "译禾"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\YeeheAssistant"
+InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YeeheAssistant" "InstallLocation"
 Icon "${APP_ICON}"
 UninstallIcon "${APP_ICON}"
 !define MUI_ICON "${APP_ICON}"
@@ -20,6 +21,7 @@ ShowInstDetails show
 SetCompressor zlib
 !define MUI_FINISHPAGE_RUN "$INSTDIR\译禾小助手.exe"
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -88,6 +90,7 @@ Section "安装译禾小助手"
   FileClose $2
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YeeheAssistant" "DisplayName" "译禾小助手"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YeeheAssistant" "DisplayVersion" "${PRODUCT_VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YeeheAssistant" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YeeheAssistant" "DisplayIcon" "$INSTDIR\译禾小助手.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\YeeheAssistant" "UninstallString" '"$INSTDIR\卸载译禾小助手.exe"'
   done:

@@ -10,8 +10,8 @@ from zipfile import ZipFile
 from lxml import etree
 from openpyxl import load_workbook
 from openpyxl.cell.cell import MergedCell
-from openpyxl.utils import column_index_from_string, get_column_letter
-from language_scope import explicit, resolve_columns
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
+from language_scope import explicit, resolve_columns, vacant
 
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -96,19 +96,26 @@ def export(source, output, payload):
             if name not in dimensions:
                 dimensions[name] = (ws.max_row, ws.max_column)
             last_row, last_col = dimensions[name]
-            if any(type(i) is not int for i in (number,src,dst)) or not 2 <= number <= last_row or not 1 <= src <= last_col or not 1 <= dst <= last_col or src == dst:
+            hints = (payload.get("columnHints") or {}).get(name) or {}
+            if not hints and any("targets" in v for v in (payload.get("columnHints") or {}).values()):
+                raise ValueError("写入范围不包含此工作表")
+            layout = "targets" in hints
+            start = hints.get("dataStartRow", 2)
+            if any(type(i) is not int for i in (number,src,dst)) or not start <= number <= last_row or not 1 <= src <= last_col or not 1 <= dst <= (16384 if layout else last_col) or src == dst:
                 raise ValueError("无效的行号、原文列或译文列")
-            hints = (payload.get("columnHints") or {}).get(name)
             if hints or check_target or check_source:
                 if name not in allowed:
-                    headers = [c.value for c in ws[1]]
+                    header = hints.get("headerRow", 1)
+                    if not 0 <= header < start:
+                        raise ValueError("表头或正文起始行无效")
+                    headers = [ws.cell(header, col).value for col in range(1,last_col+1)] if header else [None]*last_col
                     src_columns, dst_columns, _ = resolve_columns(headers, scope, hints)
                     allowed[name] = set(src_columns), set(dst_columns)
-                if (check_target or (hints or {}).get("targetCol")) and dst not in allowed[name][1]:
+                if (layout or check_target or hints.get("targetCol")) and dst not in allowed[name][1]:
                     raise ValueError(f"{name} 的 {get_column_letter(dst)} 列不属于本轮目标语种或指定译文列")
                 if (check_source or (hints or {}).get("sourceCol")) and src not in allowed[name][0]:
                     raise ValueError(f"{name} 的 {get_column_letter(src)} 列不属于本轮原文语种或指定原文列")
-            if not ws.cell(1,dst).value and not (hints or {}).get("targetCol"):
+            if not layout and not ws.cell(1,dst).value and not hints.get("targetCol"):
                 raise ValueError("没有找到译文列表头，请在对话中说明需要填写哪一列")
             target = ws.cell(number,dst)
             address = f"{name}!{target.coordinate}"
@@ -124,14 +131,15 @@ def export(source, output, payload):
             seen.add(address)
             if isinstance(target,MergedCell) or (ws.protection.sheet and target.protection.locked):
                 raise ValueError(f"{address} 为合并或保护单元格，请核对映射")
-            keep = target.value is not None
-            if keep:
+            if not vacant(target.value):
                 skipped.append(address)
             else:
                 value = record["translation"]
                 if not isinstance(value,str) or not value.strip() or len(value)>32767:
                     raise ValueError(f"{address} 译文为空或超过 Excel 单元格字数限制")
                 changed.setdefault(name,[]).append((number,target.coordinate,dst,value))
+        if expected and not changed:
+            raise ValueError("待译目标格已全部有内容，本次写入 0 格。请重新扫描文件。")
         if formulas:
             verify_formula_sources(source, formulas)
         with ZipFile(source) as archive:
@@ -150,6 +158,22 @@ def export(source, output, payload):
                 rows = {int(r.get("r")):r for r in data.iterchildren(X+"row")}
                 for number,coord,col,text in edits:
                     write_translation(rows[number],coord,col,text)
+                name = sheet.get("name")
+                hints = (payload.get("columnHints") or {}).get(name) or {}
+                appended = {col for _,_,col,_ in edits if col > dimensions[name][1]}
+                if appended:
+                    header = hints.get("headerRow")
+                    if header:
+                        if header not in rows:
+                            raise ValueError("指定的表头行为空，请核对工作表映射")
+                        for target in hints["targets"]:
+                            col = target["column"]
+                            if col in appended:
+                                write_translation(rows[header],f"{get_column_letter(col)}{header}",col,target["language"])
+                    dimension = tree.find(X+"dimension")
+                    if dimension is not None:
+                        left, top, right, bottom = range_boundaries(dimension.get("ref"))
+                        dimension.set("ref", f"{get_column_letter(left)}{top}:{get_column_letter(max(right,max(appended)))}{bottom}")
                 updated[part] = serialize(tree)
             with NamedTemporaryFile(dir=output.parent,suffix=".xlsx",delete=False) as tmp:
                 staging = Path(tmp.name)

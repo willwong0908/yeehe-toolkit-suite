@@ -6,6 +6,7 @@ import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.m
 import {createActivity} from './activity.mjs'
 import {installHelp} from './help.mjs'
 import {installPluginRepair} from './plugin-repair.mjs'
+import {confirmAction} from './interaction.mjs'
 import {createHash} from 'node:crypto'
 import {mkdir} from 'node:fs/promises'
 import {dirname,join} from 'node:path'
@@ -13,7 +14,7 @@ import {bindPreview,createPreviewFolder,installPreviewModel,isPreviewDirectory,p
 const languageOptions=["简体中文","繁体中文","英语","日语","韩语","法语","德语","西班牙语","葡萄牙语","葡萄牙语（巴西）","葡萄牙语（葡萄牙）","意大利语","俄语","阿拉伯语","泰语","越南语","印尼语","土耳其语","波兰语","荷兰语","瑞典语","挪威语","丹麦语","芬兰语","捷克语","匈牙利语","罗马尼亚语","希腊语","希伯来语","乌克兰语"]
 export {getProject, requireProject}
 export const name = 'yeehe-workbench'
-export const inject = ['llm','settings','credentials','agents','tools','systemPrompt','sessionProjections','sessionQuery']
+export const inject = ['llm','settings','credentials','agents','tools','systemPrompt','sessionProjections','sessionQuery','approval','sandboxPolicy']
 export function apply(ctx) {
   const registerHelp = installHelp(ctx)
   ctx.inject(['sandboxPolicy','approval'],installPluginRepair)
@@ -33,7 +34,21 @@ export function apply(ctx) {
     const ns = ctx.settings.describe({redactSecrets:true}).find(item => item.ns === provider.settingsNs)
     const profile = provider.settingsPath.reduce((value,key) => value?.[key],ns?.value)
     const ref = credentialRef(profile?.apiKeyEnv || 'DEEPSEEK_API_KEY')
-    return {ref,configured:(await ctx.credentials.describe(ref)).configured}
+    let configured = (await ctx.credentials.describe(ref)).configured
+    if (!configured) {
+      // The desktop welcome writes to llm-deepseek's reference; the official
+      // provider may use a different one. Reuse the welcome credential locally.
+      const welcome = ctx.settings.describe({redactSecrets:true}).find(item => item.ns === 'llm-deepseek')
+      const welcomeRef = credentialRef(welcome?.value?.apiKeyEnv || 'DEEPSEEK_API_KEY')
+      if (welcomeRef !== ref) {
+        const saved = await ctx.credentials.resolve(welcomeRef)
+        if (saved?.value) {
+          await ctx.credentials.set(ref, saved.value)
+          configured = (await ctx.credentials.describe(ref)).configured
+        }
+      }
+    }
+    return {ref,configured}
   }
   async function requireKey() {
     if (!(await auth()).configured) throw Error('请先在译禾小助手绑定个人 DeepSeek API Key。')
@@ -67,6 +82,7 @@ export function apply(ctx) {
     }catch(e){if(acquired&&!changesStarted)endRemoval(id,false);throw e}finally{removing.delete(id)}
   }
   ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
+    confirmAction:(exec,question,options)=>confirmAction(ctx,exec,question,options),
     executionJson:(...args)=>requestExecutionJson(ctx.llm,...args), legacyRoute:selection=>legacyRoute(ctx,selection),
     isTaskRunning:()=>activity.running, onTaskActivity:activity.subscribe,
     duringTask:activity.during, recordTask(sessionId,module,task) {

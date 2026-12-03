@@ -104,6 +104,7 @@ class TaskInput:
     column_selections: Dict[str, List[str]] = field(default_factory=dict)
     input_files: List[str] = field(default_factory=list)
     file_mappings: Dict[str, Dict[str, List[str]]] = field(default_factory=dict)
+    file_layouts: Dict[str, dict] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -124,6 +125,7 @@ class TaskInput:
             memoq_term_base_ids=[str(x) for x in (data.get("memoq_term_base_ids") or []) if str(x).strip()],
             column_selections={str(k): [str(x) for x in (v or []) if str(x).strip()] for k, v in (data.get("column_selections") or {}).items()},
             input_files=[str(x) for x in (data.get("input_files") or []) if str(x).strip()],
+            file_layouts=dict(data.get("file_layouts") or {}),
             file_mappings={str(k): {str(sk): [str(x) for x in (sv or []) if str(x).strip()] for sk, sv in (v or {}).items()} for k, v in (data.get("file_mappings") or {}).items()},
         )
 

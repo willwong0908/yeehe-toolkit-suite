@@ -82,16 +82,33 @@ def mapped_input(workspace, request):
     if chosen is not None and (not isinstance(chosen,list) or not chosen):
         raise ValueError("请选择至少一个文件")
     overrides={item["path"]:item for item in chosen or []}
-    discovered = inspect(workspace, request.get("path", "."), selected_paths=overrides if chosen is not None else None)
+    legacy_headers = not overrides or any("layouts" not in v for v in overrides.values()
+                                          if Path(v["path"]).suffix.lower() not in (".xlf", ".xliff"))
+    discovered = inspect(workspace, request.get("path", "."), include_headers=legacy_headers,
+                         selected_paths=overrides if chosen is not None else None)
     if set(overrides)-{f["path"] for f in discovered["files"]}:
         raise ValueError("所选文件不属于刚读取的项目路径")
-    paths,mappings=[],{}
+    paths,mappings,layouts=[],{},{}
     for f in discovered["files"]:
         if chosen is not None and f["path"] not in overrides:continue
         full=str(workspace / f["path"])
         paths.append(full)
         if f["type"]=="xliff":continue
         config=overrides.get(f["path"],{})
+        if "layouts" in config:
+            from openpyxl.utils import column_index_from_string
+            from term_extractor_app.excel_streaming import source_table_rows, data_rows
+            layouts[full] = config["layouts"]
+            if not isinstance(layouts[full], dict) or not layouts[full]:
+                raise ValueError("请选择需要处理的工作表")
+            for sheet, layout in layouts[full].items():
+                cols = layout.get("columns")
+                if not sheet or not isinstance(cols,list) or not cols or any(not isinstance(c,str) or
+                        not re.fullmatch("[A-Z]{1,3}",c) or column_index_from_string(c)>16384 for c in cols):
+                    raise ValueError("请提供有效的原文列字母")
+                with source_table_rows(Path(full),sheet):
+                    data_rows(iter(()),layout.get("headerRow"),layout.get("dataStartRow"))
+            continue
         names=config.get("headers",request.get("headers",[]))
         sheets=config.get("sheets")
         if not isinstance(names,list) or not all(isinstance(n,str) for n in names):
@@ -105,7 +122,7 @@ def mapped_input(workspace, request):
     if mode not in ("term","nontrans","both"):raise ValueError("请选择提取方式")
     return TaskInput(str(workspace),"",request.get("language") or "自动检测",500,5000,file_type=discovered["fileType"],
                      extraction_mode="nontrans_only" if mode=="nontrans" else "terms",export_review_sheet=True,
-                     input_files=paths,file_mappings=mappings,memoq_term_base_ids=request.get("termBaseIds") or [])
+                     input_files=paths,file_mappings=mappings,file_layouts=layouts,memoq_term_base_ids=request.get("termBaseIds") or [])
 
 
 def db_open(root):
@@ -181,7 +198,10 @@ def project_library(root):
         shutil.copyfile(REPO/"term_extractor_app/nontrans_builtin_regex_library.json",temp)
         try:
             # Publish a complete seed without replacing another worker's learning.
-            os.link(temp,path)
+            if os.name == "nt":
+                temp.rename(path)  # Atomic on Windows and refuses to overwrite an existing file.
+            else:
+                os.link(temp,path)
         except FileExistsError:
             pass
         finally:temp.unlink(missing_ok=True)
@@ -225,6 +245,9 @@ def worker(payload):
         with closing(db_open(root)) as db:
             data=read(db)
         if data["job"]!=job:return
+        if data.get("stop"):
+            update(root,job,status="stopped",message="已停止")
+            return
         from term_extractor_app import storage
         project=root/"local"
         storage.get_app_root=lambda:project
@@ -276,6 +299,10 @@ def worker(payload):
             snapshot=facade.snapshot()
             latest=update(root,job,progress=snapshot.progress_current,total=snapshot.progress_total,message=snapshot.message or snapshot.stage_label)
             if latest.get("stop"):facade.stop()
+        with closing(db_open(root)) as db:
+            if read(db).get("stop"):
+                update(root,job,status="stopped",message="已停止")
+                return
         result=facade.snapshot()
         if result.output_file and Path(result.output_file).is_file() and not result.last_error:
             workspace=Path(data["workspace"])
@@ -329,7 +356,8 @@ def dispatch(request,workspace,root):
         return {"opened":True}
     if op=="classic_stop":
         current=read_status(root)
-        if current.get("status")=="running":update(root,current["job"],stop=True,message="正在停止")
+        if current.get("status")=="running" and request.get("job",current["job"])==current["job"]:
+            update(root,current["job"],stop=True,message="正在停止")
         return read_status(root)
     if op not in ("classic_start","classic_resume"):raise ValueError("未知批处理操作")
     identity=request.get("_identity")
@@ -345,8 +373,6 @@ def dispatch(request,workspace,root):
             archive(db,current)
             current={"job":uuid4().hex,"input":candidate,"workspace":str(workspace),"mode":request.get("mode","both"),"scope":request.get("scope",""),"reviewMode":"full"}
         elif current.get("status") not in ("failed","stopped"):raise ValueError("当前没有可继续的任务")
-        elif current.get("modelRoute") and current["modelRoute"]!=route:
-            raise ValueError("请切回上次批处理时选择的模型和提供方后继续任务")
         current["modelRoute"]=route
         current.update(status="running",started=time.time(),stop=False,message="正在启动",progress=0,total=0)
         write(db,current)

@@ -7,6 +7,8 @@ worksheet-sized list or DataFrame.
 
 from __future__ import annotations
 
+import csv
+from itertools import chain, islice
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator, Sequence
@@ -70,3 +72,60 @@ def iter_sheet_rows(worksheet, *, min_row: int = 1, max_col: int | None = None, 
         options["max_col"] = max_col
     for row_number, row in enumerate(worksheet.iter_rows(**options), start=min_row):
         yield row_number, tuple(row)
+
+
+def data_rows(rows, header_row, data_start):
+    """Split numbered physical records, leaving the first data record in the stream."""
+    if type(header_row) is not int or type(data_start) is not int or not 0 <= header_row < data_start <= 1048576:
+        raise ValueError("请核对表头行和正文起始行，无表头时表头行为 0")
+    header = ()
+    for number, values in rows:
+        if number >= data_start:
+            return header, chain(((number, values),), rows)
+        if number == header_row:
+            header = values
+    return header, iter(())
+
+
+def page(rows, offset=0, limit=20):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("请提供有效的读取位置与行数（1 至 100）")
+    chunk = list(islice(rows, offset, offset + limit + 1))
+    return {"rows": [{"row": n, "values": [x if isinstance(x, (int, float, str, bool)) or x is None else str(x) for x in v]} for n, v in chunk[:limit]],
+            "nextOffset": offset + limit if len(chunk) > limit else None}
+
+
+@contextmanager
+def source_table_rows(path, selected):
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        sheet = "CSV"
+        if selected and selected != sheet:
+            raise ValueError("找不到指定的工作表")
+        with path.open("rb") as binary:
+            prefix = binary.read(65536)
+        if prefix.startswith((b"\xff\xfe",b"\xfe\xff")):
+            encoding = "utf-16"
+        else:
+            import codecs
+            try:
+                codecs.getincrementaldecoder("utf-8-sig")().decode(prefix, final=False)
+                encoding = "utf-8-sig"
+            except UnicodeDecodeError:
+                encoding = "gb18030"
+        with path.open(encoding=encoding,newline="") as stream:
+            yield [sheet],sheet,enumerate(csv.reader(stream),start=1)
+        return
+    if suffix == ".xls":
+        from term_extractor_app.ai_review.excel_compat import open_review_workbook
+        reader = open_review_workbook
+    else:
+        reader = open_streaming_workbook
+    with reader(path) as workbook:
+        by_name = {sheet.title:sheet for sheet in workbook.worksheets}
+        if not by_name:
+            raise ValueError("工作簿没有工作表")
+        sheet = selected or next(iter(by_name))
+        if sheet not in by_name:
+            raise ValueError("找不到指定的工作表")
+        yield list(by_name),sheet,iter_sheet_rows(by_name[sheet])

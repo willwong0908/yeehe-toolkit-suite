@@ -2,23 +2,25 @@ import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 
 export const name = 'yeehe-preprocess'
-export const inject = ['tools', 'skills', 'sandboxPolicy', 'credentials', 'settings', 'llm', 'yeeheWorkbench']
+export const inject = ['tools', 'skills', 'sandboxPolicy', 'llm', 'yeeheWorkbench']
 
 const backendPath = fileURLToPath(new URL('./backend.py', import.meta.url))
 const skillPath = fileURLToPath(new URL('./skills/yeehe-preprocess/SKILL.md', import.meta.url))
 const taskId = { type: 'string', required: true, description: '此会话内预览生成的任务 ID。' }
 const scope = { type: 'string', required: true, description: '本次术语收录与排除范围。' }
 const operations = {
+  read_rows: {description:'读取项目文件的实际行列。指定工作表及 offset 可继续读取任意位置。',parameters:{
+    file:{type:'string',required:true},sheet:{type:'string'},offset:{type:'integer'},limit:{type:'integer'}}},
   preview: {
-    description: '预览文件开头的工作表、列和去重样例。column 为空时先依据用户要求或询问用户选择原文列，再重新预览。先加载 yeehe-preprocess skill。',
+    description: '根据读取实际文件后确定的列与正文范围，预览拟提取的内容。先加载 yeehe-preprocess skill。',
     parameters: {
       file: { type: 'string', required: true, description: '当前工作区内 Excel、CSV 或 XLIFF 的相对路径。' },
       sheet: { type: 'string', description: '工作表名。' },
+      headerRow:{type:'integer',description:'物理表头行，无表头为 0。'},dataStartRow:{type:'integer',description:'正文首行，从 1 开始。'},
       fullSample: {type:'boolean', description:'开头样例不足以确定范围时，通读选定列抽取差异样例。仅返回最多六条。'},
       column: { type: 'string', description: '源文列的 Excel 字母，如 B。' },
     },
@@ -64,9 +66,9 @@ operations.tag_library = {description:'查看当前项目内置和已学习的 T
 operations.tag_learn = {description:'用当前任务的原文行验证新 Tag 表达式，验证通过后仅保存在本项目。',
   parameters:{taskId,name:{...textParam,required:true},pattern:{...textParam,required:true},elementType:{...textParam,required:true},
     examples:{type:'array',required:true,items:{type:'object',additionalProperties:false,properties:{row:{type:'integer',required:true},text:{type:'string',required:true}}}}}}
-operations.classic_start = {description:'按指定表头启动多文件传统批处理，支持术语、非译或联合提取。',parameters:{
+operations.classic_start = {description:'按工作表、正文起始行和列字母启动多文件批处理，支持术语、非译或联合提取。',parameters:{
   path:{...textParam,description:'未附文件时使用项目文件夹。'},headers:strings,language:textParam,mode:textParam,scope:textParam,termBaseIds:strings,
-  files:{type:'array',items:{type:'object',additionalProperties:false,properties:{path:{...textParam,required:true},headers:strings,sheets:{type:'object',additionalProperties:true}}}}}}
+  files:{type:'array',items:{type:'object',additionalProperties:false,properties:{path:{...textParam,required:true},headers:strings,sheets:{type:'object',additionalProperties:true},layouts:{type:'object',description:'按表名填 {headerRow,dataStartRow,columns:[列字母]}。',additionalProperties:true}}}}}}
 for (const [op, description] of Object.entries({classic_status:'查看批处理进度。',classic_stop:'停止并保存进度。',classic_resume:'继续上一次中断的批处理。',classic_open:'打开批处理导出的 Excel。'})) {
   operations[op] = {description,parameters:{}}
 }
@@ -75,15 +77,10 @@ operations.history = {description:'恢复本会话已确认及已导出的历史
 operations.open_result = {description:'打开本次导出的 Excel。',parameters:{taskId}}
 operations.classic_status.parameters = {job:{type:'string'}}
 operations.classic_open.parameters = {job:{type:'string'}}
+operations.classic_stop.parameters = {job:{type:'string'}}
 
 async function requireDeepSeekKey(ctx, sessionId, needSecret = false) {
-  const provider = ctx.llm.listConfigurableProviders().find(item => item.provider === 'deepseek-official')
-  const ns = provider && ctx.settings.describe({ redactSecrets: true }).find(item => item.ns === provider.settingsNs)
-  const profile = provider?.settingsPath.reduce((value, key) => value?.[key], ns?.value)
-  const reference = profile?.apiKeyEnv || 'DEEPSEEK_API_KEY'
-  if (!provider || !(await ctx.credentials.describe(credentialRef(reference))).configured) {
-    throw new Error('请先在 DSH 的「设置 → 模型 → DeepSeek」中配置个人 API Key，然后重试。')
-  }
+  await ctx.yeeheWorkbench.requireKey()
   if (needSecret) {
     const selected = await ctx.yeeheWorkbench.projectModel(sessionId,'preprocess')
     return ctx.yeeheWorkbench.legacyRoute(await ctx.llm.resolveCallConfig(selected))
@@ -148,8 +145,18 @@ function invokeBackend(op, args, sessionId, workspace, signal, identity) {
 
 function historyTracking(ctx) {
   const known = new Map(), timers = new Map()
+  const running = new Map(), launching = new Set()
   const abort = new AbortController()
   ctx.on('dispose',()=>{abort.abort();for(const timer of timers.values())clearTimeout(timer)})
+  ctx.on('session/event',async(session,event)=>{
+    if(!['turn/end','sandbox/mode','model/selection'].includes(event.type))return
+    const stopped=event.type==='turn/end'&&['aborted','cancelled','canceled','interrupted'].includes(event.data.reason?.kind)
+    const readOnly=event.type==='sandbox/mode'&&ctx.sandboxPolicy.resolve({session}).mode==='read-only'
+    if(!stopped&&!readOnly&&event.type!=='model/selection')return
+    for(const launch of launching)if(launch.sessionId===session.id)launch.cancelled=true
+    const job=running.get(session.id)
+    if(job)await runBackend('classic_stop',{job:job.id},session.id,job.workspace,abort.signal)
+  },{global:true})
   function record(sessionId,workspace,item) {
     const classic=Boolean(item.job)
     const rawId=item.job || item.taskId
@@ -165,10 +172,12 @@ function historyTracking(ctx) {
     }
     if (!classic || abort.signal.aborted) return
     if (status!=='running') {
+      if(running.get(sessionId)?.id===rawId)running.delete(sessionId)
       clearTimeout(timers.get(key))
       timers.delete(key)
       return
     }
+    running.set(sessionId,{id:rawId,workspace})
     if (!timers.has(key)) {
       const check=async()=>{
         try{
@@ -187,25 +196,42 @@ function historyTracking(ctx) {
     }
   }
   return async (op,args,sessionId,workspace,signal,identity)=>{
-    const value=await runBackend(op,args,sessionId,workspace,signal,identity)
-    for(const item of (op==='history'?value.items:[value])) record(sessionId,workspace,item)
-    return value
+    // Finish the short launcher handshake even if the turn stops, so the
+    // detached worker has a known job ID that can be cancelled precisely.
+    const starting=op==='classic_start'||op==='classic_resume'
+    signal?.throwIfAborted()
+    const launch=starting?{sessionId,cancelled:false}:null
+    if(launch)launching.add(launch)
+    try{
+      const value=await runBackend(op,args,sessionId,workspace,launch?undefined:signal,identity)
+      for(const item of (op==='history'?value.items:[value]))record(sessionId,workspace,item)
+      if(launch && value.status==='running' && (signal?.aborted||launch.cancelled)){
+        const result=await runBackend('classic_stop',{job:value.job},sessionId,workspace)
+        signal?.throwIfAborted()
+        return result
+      }
+      return value
+    }finally{if(launch)launching.delete(launch)}
   }
 }
 
 async function agentOperation(ctx, op, args, exec, trackedBackend) {
   const session = exec.agent?.session
-  if (!session?.header.cwd) throw new Error('请从当前工作区的任务会话调用此工具。')
+  if (!session?.id) throw new Error('请从当前项目会话调用此工具。')
   const project=await ctx.yeeheWorkbench.requireProject(session.id, 'preprocess')
   const settings=project?.resources||{}
   const preferences={mode:settings.extractionMode||'term', language:settings.sourceLanguage||'自动检测',
     termBaseIds:JSON.parse(settings.remoteTB||'[]').map(row=>row.id)}
+  if(op==='inspect_source') args={includeHeaders:false,...args}
+  if(op==='preview'&&!/\.(xlf|xliff)$/i.test(args.file)&&
+    (!args.column||!Number.isInteger(args.headerRow)||!Number.isInteger(args.dataStartRow)))
+    throw Error('请读取实际工作表，指定 column、headerRow 和 dataStartRow。')
   if(op==='classic_start') args={...preferences,...args}
-  const identity = await requireDeepSeekKey(ctx, session.id, ['classic_start','classic_resume','review_step'].includes(op))
-  if (op !== 'status' && ctx.sandboxPolicy.resolve({ session }).mode === 'read-only') {
+  if (!['status','classic_status','classic_stop','tag_library','inspect_source','read_rows','history'].includes(op) && ctx.sandboxPolicy.resolve({ session }).mode === 'read-only') {
     throw new Error('预处理需要在工作区保存任务。请先将会话切换至允许工作区写入的模式。')
   }
-  const run = (operation, payload) => trackedBackend(operation, payload, session.id, session.header.cwd, exec.signal, identity)
+  const identity = op==='classic_stop'?undefined:await requireDeepSeekKey(ctx, session.id, ['classic_start','classic_resume','review_step'].includes(op))
+  const run = (operation, payload) => trackedBackend(operation, payload, session.id, project.cwd, exec.signal, identity)
   if (op === 'confirm' || op === 'classic_start') {
     let question
     if (op === 'confirm') {
@@ -223,7 +249,10 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
       }
       if (!args.files.length) throw new Error('请选择要处理的文件。')
       const lines = args.files.map(file => {
-        const mapping = file.sheets ? Object.entries(file.sheets).map(([sheet, cols]) => sheet + ' · ' + cols.join('、')).join(' / ')
+        if (!/\.(xlf|xliff)$/i.test(file.path) && !Object.keys(file.layouts||{}).length)
+          throw Error('请先读取 '+file.path+'，提交每张待处理表的 layouts。')
+        const mapping = file.layouts ? Object.entries(file.layouts).map(([sheet, layout]) =>
+          sheet+' · '+layout.columns.join('、')+' 列，从第 '+layout.dataStartRow+' 行开始').join(' / ') : file.sheets ? Object.entries(file.sheets).map(([sheet, cols]) => sheet + ' · ' + cols.join('、')).join(' / ')
           : (file.headers ?? args.headers ?? []).join('、')
         return [file.path, mapping].filter(Boolean).join(' · ')
       })
@@ -241,9 +270,11 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
       }],
     })
     const answer = result.answers.find(item => item.id === 'scope')
+    exec.signal?.throwIfAborted()
     if (!answer?.selected?.includes(accept) || answer.custom?.trim()) {
       return { taskId: args.taskId, status: 'scope_revision_requested', feedback: answer?.custom ?? '' }
     }
+    if(ctx.sandboxPolicy.resolve({session}).mode==='read-only')throw Error('当前会话已切换至只读模式。')
   }
   const value=await run(op,args)
   return op==='inspect_source'||op==='preview'?{...value,preferences}:value
@@ -252,7 +283,7 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
 export function apply(ctx) {
   ctx.effect(() => ctx.yeeheWorkbench.registerHelp('文件预处理',
     '点左侧「文件预处理」，在旁边选择或新建项目。',
-    '在项目聊天框添加文件，或说明要处理项目文件夹的哪些文件。可以提取术语、非译元素（例如变量和 Tag），也可两者都提取。选择源语言并说明范围。助手先读表头和真实样例，给出拟收录和排除的例子；可在对话中调整，确认后再批量处理。交付前检查结果文件中的术语、Tag 和其他本次提取内容。'),
+    '在项目聊天框添加文件，或说明要处理项目文件夹的哪些文件。可以提取术语、非译元素（例如变量和 Tag），也可两者都提取。选择源语言并说明范围。助手直接读取实际文件，判断正文位置，再给出拟收录和排除的例子；可在对话中调整，确认后再批量处理。交付前检查结果文件中的术语、Tag 和其他本次提取内容。'),
     '文件预处理使用说明')
   const trackedBackend = historyTracking(ctx)
   ctx.effect(()=>ctx.yeeheWorkbench.registerCleaner('preprocess',{
@@ -264,7 +295,7 @@ export function apply(ctx) {
     },
   }), '译禾预处理项目清理')
   for (const [op, definition] of Object.entries(operations)) {
-    if (['classic_open','open_result','history','resourceCatalog'].includes(op)) continue
+    if (['classic_open','open_result','resourceCatalog'].includes(op)) continue
     ctx.tools.register(defineTool({
       ...definition,
       name: 'yeehe_preprocess_' + op,
@@ -287,9 +318,8 @@ export function apply(ctx) {
     get: async () => ({ ...skill, content: await readFile(skillPath, 'utf8') }),
   }))
 
-  // Desktop forms use the existing authenticated DSH connection. Workspace paths
-  // come only from the host's session header, including when resuming a cold session.
-  ctx.inject(['connection', 'sessions'], host => {
+  // Desktop and Agent calls resolve the workspace from the same project binding.
+  ctx.inject(['connection'], host => {
     host.connection.fetch.register({
       path: '/api/yeehe/preprocess', methods: ['POST'], requestBody: 'buffered',
       async fetch(request) {
@@ -302,12 +332,9 @@ export function apply(ctx) {
         try {
           const { sessionId, op, ...args } = message.payload
           if (typeof sessionId !== 'string' || !sessionId) throw new Error('请先选择项目会话。')
-          await ctx.yeeheWorkbench.requireProject(sessionId, 'preprocess')
-          const identity = await requireDeepSeekKey(ctx,sessionId,['classic_start','classic_resume','review_step'].includes(op))
-          const live = host.sessions.get(sessionId)?.header
-          const header = live ?? (await host.get('sessionPersistence')?.stat(sessionId))?.header
-          if (!header?.cwd) throw new Error('所选会话没有可用工作区。')
-          const value = await trackedBackend(op,args,sessionId,header.cwd,request.signal,identity)
+          const project=await ctx.yeeheWorkbench.requireProject(sessionId, 'preprocess')
+          const identity = op==='classic_stop'?undefined:await requireDeepSeekKey(ctx,sessionId,['classic_start','classic_resume','review_step'].includes(op))
+          const value = await trackedBackend(op,args,sessionId,project.cwd,request.signal,identity)
           return reply({ ok: true, value })
         } catch (error) {
           return reply({ ok: false, error: { code: 'yeehe/preprocess-error', message: error.message, details: {} } })

@@ -1033,9 +1033,6 @@ window.__ModuleLoader__.load({
         const preview=await api.isTranslationPreview();
         if(!active)return;
         if(preview){ctx.layout.selectPanel("yeehe-translate-workbench");return;}
-        if(!localStorage.getItem("yeehe.workbench.opened")&&ctx.layout.panelInfo.getSnapshot().activePanelId===null) {
-          ctx.layout.selectPanel("yeehe-review-workbench");localStorage.setItem("yeehe.workbench.opened","1");
-        }
       }catch{}},350);return()=>{active=false;clearTimeout(launch)}},"首次打开工作区");
       const tabId="@yeehe/dsh-workbench/report";
       ctx.effect(()=>ctx.sidebarRightTabs.register({id:tabId,kind:"yeeheReport",priority:"builtin",title:()=>"项目报告"}),"译禾报告标签页");

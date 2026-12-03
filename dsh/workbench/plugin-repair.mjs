@@ -1,7 +1,8 @@
 import {spawn} from 'node:child_process'
 import {join} from 'node:path'
 import {defineTool} from '@deepseek-ai/dsh-tools'
-import {reportRepair} from './repair-feedback.mjs'
+import {repairFeedbackPayload, reportRepair} from './repair-feedback.mjs'
+import {asksForConfirmation} from './interaction.mjs'
 
 const plugins=['workbench','review','translation-preview','integrations','preprocess','memoq','mascot']
 
@@ -39,19 +40,34 @@ export function installPluginRepair(ctx){
       const payload={...args,workspace:session.header.cwd}
       let result
       if(['apply','report'].includes(args.op)){
-        result=await local({...payload,op:args.op==='apply'?'inspect':'report'},exec.signal)
+        result=await local({...payload,prepareHandoff:false,op:args.op==='apply'?'inspect':'report'},exec.signal)
         if(args.patchHash!==result.patchHash)throw Error('当前补丁与已检查的版本不一致，请先 inspect。')
       }
-      if(args.op==='report'||(['apply','reset'].includes(args.op)&&mode!=='danger-full-access')){
+      let report, fingerprint
+      if(args.op==='report'){
+        report={plugin:args.plugin,baseHash:result.baseHash,diff:result.diff,summary:args.summary,version:process.env.YEEHE_DSH_VERSION}
+        fingerprint=repairFeedbackPayload(report).fingerprint
+        // Prepare only the validated diff, before an approval-policy change can cancel the turn.
+        result=await local({...payload,prepareHandoff:true},exec.signal)
+      }
+      const pending=(reason,state)=>({submitted:false,state,reason,fingerprint,handoff:result.handoff})
+      const askToReport=args.op==='report'&&asksForConfirmation(ctx.approval,session)
+      if(askToReport||(['apply','reset'].includes(args.op)&&mode!=='danger-full-access')){
         const action=args.op==='report'?'提交到译禾维护反馈渠道':args.op==='apply'?'在下次启动时启用':'在下次启动时撤销'
         const reason=action+' '+args.plugin+' 的插件修复'+(result?'（'+result.files.join('、')+'，'+result.patchHash.slice(0,12)+'）':'')+
           (args.op==='report'?'。提交内容为问题摘要及上述源码差异。摘要：'+String(args.summary||'').slice(0,1200):'。')
         const decision=await ctx.approval.request({agent:exec.agent,toolName:'yeehe_plugin_repair',callId:exec.callId,reason,signal:exec.signal})
-        if(decision!=='allowed-once')throw Error('操作未获授权，工作副本仍可保留。')
+        if(decision!=='allowed-once'){
+          const detail=!asksForConfirmation(ctx.approval,session)?'当前工作区权限不含此次操作，且会话已关闭审批提示。':
+            decision==='cancelled'?'审批已取消。':decision==='unavailable'?'审批界面不可用。':'本次审批未获同意。'
+          if(report)return pending(detail+'可直接交付本地补丁和说明，也可在允许询问的会话中重新提交。','not_sent')
+          throw Error(detail+'工作副本已保留。')
+        }
       }
       if(args.op==='report'){
-        return reportRepair({plugin:args.plugin,baseHash:result.baseHash,diff:result.diff,summary:args.summary,
-          version:process.env.YEEHE_DSH_VERSION},{signal:exec.signal})
+        if(exec.signal?.aborted)return pending('提交前已取消。','not_sent')
+        try{return await reportRepair(report,{signal:exec.signal})}
+        catch(error){return pending(error.message,'unconfirmed')}
       }
       const response=await local(payload,exec.signal)
       if(args.op==='inspect' && response.diff.length>18000){

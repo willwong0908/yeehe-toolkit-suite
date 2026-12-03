@@ -304,3 +304,18 @@ def test_open_matching_cell_in_nested_books_and_project_cleanup(tmp_path,monkeyp
     call("_remove")
     assert call("status")=={} and call("status",session="two")==second
     assert (root/first["outputFile"]).is_file()
+
+
+def test_general_table_reader_preserves_first_record_and_scopes_paths(tmp_path):
+    root = tmp_path/"workspace"
+    root.mkdir()
+    sheet = root/"scene.tsv"
+    sheet.write_bytes('开门\tOpen\r\n"两行\r\n内容"\tTwo lines'.encode("utf-16"))
+    args = dict(module="table",op="read",workspace=str(root),file=sheet.name,limit=1)
+    first = bridge.dispatch(args)["tables"][0]
+    assert first["rows"] == [{"row":1,"values":["开门","Open"]}]
+    second = bridge.dispatch({**args,"offset":first["nextOffset"]})["tables"][0]
+    assert second["rows"] == [{"row":2,"values":["两行\r\n内容","Two lines"]}]
+    assert second["nextOffset"] is None
+    with pytest.raises(ValueError):
+        bridge.dispatch({**args,"file":"../outside.tsv"})

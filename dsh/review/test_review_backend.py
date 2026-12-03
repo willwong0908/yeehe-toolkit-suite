@@ -570,3 +570,37 @@ if __name__ == "__main__":
     report=seed_report(Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3]))
     print(json.dumps({"task":report["id"],"issue":report["rows"][0]["id"],"counts":report["counts"]}))
 
+
+
+def test_agent_reads_and_prepares_physical_rows(tmp_path):
+    ws = tmp_path/"project"
+    ws.mkdir()
+    book = Workbook()
+    book.active.title = "一"
+    book.active.append(["星港", "Starport", "Porto"])
+    tab = book.create_sheet("二")
+    tab.append(["交付说明"])
+    tab.append(["甲", "乙"])
+    tab.append(["Moon", "月岛"])
+    book.save(ws/"demo.xlsx")
+    (ws/"one.csv").write_text("开门,Open", encoding="utf8")
+    w = Worker(tmp_path,ws,"physical")
+    try:
+        excel, csv = w.call("inspect",files=["demo.xlsx","one.csv"],physical=True)["files"]
+        assert excel["tables"][0]["rows"][0]["values"][0] == "星港"
+        assert csv["tables"][0]["rows"][0]["values"] == ["开门","Open"]
+        aid, cid = excel["attachmentId"], csv["attachmentId"]
+        assert w.call("readRows",attachmentId=aid,sheet="二",offset=2,limit=1)["tables"][0]["rows"][0]["row"] == 3
+        maps = [{"attachment_id":key,"scope":sheet,"header_row":head,"data_start_row":start,
+                 "source_column_index":src,"target_column_index":dst,"language":"英语"}
+                for key,sheet,head,start,src,dst in [(aid,"一",0,1,0,1),(aid,"二",2,3,1,0),(cid,"table",0,1,0,1)]]
+        with pytest.raises(ValueError,match="映射"):
+            w.call("prepare",attachments=[aid],physical=True)
+        plan = w.call("prepare",attachments=[aid,cid],mappings=maps,physical=True,_resources={"targetLanguage":"英语"})
+        assert len(plan["targets"]) == 1
+        target = plan["targets"][0]
+        assert target["total"] == 3
+        assert [(r["pointer"],r["source_text"],r["target_text"]) for r in target["samples"]] == [
+            ("sheet:一/cell:B1","星港","Starport"),("sheet:二/cell:A3","月岛","Moon")]
+    finally:
+        w.close()

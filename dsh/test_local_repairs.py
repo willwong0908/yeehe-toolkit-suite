@@ -53,6 +53,9 @@ def test_activate_report_restart_and_restore(project):
     assert dest.read_bytes()==file.read_bytes()
     report=repairs.repair({**args,"op":"report"},base)
     assert report["diff"]==diff["diff"] and "user-notes" not in report["diff"]
+    handoff=repairs.repair({**args,"op":"report","summary":"复现并验证","prepareHandoff":True},base)["handoff"]
+    assert Path(handoff["patch"]).read_bytes()==diff["diff"].encode()
+    assert "复现并验证" in Path(handoff["summary"]).read_text("utf8")
     with pytest.raises(ValueError,match="版本已变化"):
         repairs.repair({**args,"op":"apply"},base)
     repairs.repair({**args,"op":"reset"},base)

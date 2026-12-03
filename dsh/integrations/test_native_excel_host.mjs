@@ -17,8 +17,10 @@ export async function verifyNativeExcel(ctx,workspace,bindProject,onCall=()=>{})
     sets.push(toolSet)
     const names=ctx.tools.schemas(agent,toolSet).map(i=>i.name).filter(n=>n.startsWith('yeehe_')).sort()
     const hasMemoQ=ctx.tools.definitions().some(tool=>tool.name==='yeehe_memoq')
-    const generalTools=hasMemoQ?['yeehe_diff','yeehe_help','yeehe_memoq','yeehe_search']:['yeehe_diff','yeehe_help','yeehe_search']
-    assert.deepEqual(names,module?['yeehe_'+module,'yeehe_help'].sort():generalTools)
+    assert(names.includes('yeehe_help') && names.includes('yeehe_read_table'))
+    const scopedTools=names.filter(name=>['yeehe_diff','yeehe_search','yeehe_memoq','yeehe_feishu'].includes(name))
+    const generalTools=hasMemoQ?['yeehe_diff','yeehe_memoq','yeehe_search']:['yeehe_diff','yeehe_search']
+    assert.deepEqual(scopedTools,module?['yeehe_'+module]:generalTools)
     async function call(module,op,args,failure){
       onCall(module,op)
       const {results}=await ctx.tools.execute({agent,toolSet,signal,calls:[{

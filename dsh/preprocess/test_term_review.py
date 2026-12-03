@@ -44,7 +44,8 @@ def test_amber_compass_admission_is_derived_from_final_category():
         with pytest.raises(ValueError):
             parse({"checked":[12],"decisions":invalid})
     result = {"checked":[12],"decisions":[decision]}
-    assert parse(result)[0][:5] == (12,"add","琥珀罗盘","","道具")
+    with pytest.raises(ValueError,match="已提取"):
+        parse(result)
     row["initial"]["琥珀罗盘"] = "地点"
     assert parse(result)[0][:5] == (12,"reclassify","琥珀罗盘","地点","道具")
     row["initial"]["琥珀罗盘"] = "道具"
@@ -52,26 +53,35 @@ def test_amber_compass_admission_is_derived_from_final_category():
     assert parse({"checked":[12],"decisions":[excluded]})[0][:5] == (12,"remove","琥珀罗盘","道具","")
 
 
-def test_consistency_sampling_expansion_and_auto_budget():
+def test_legacy_focused_setting_reviews_all_deliverable_candidates():
     data = [(i, f"获得道具{i}号，然后打开列表。", "", {}, 1, "表一") for i in range(1,101)]
     data[0] = (1,"获得星钥匙。","",{"星钥匙":"道具"},1,"表一")
     data[1] = (2,"使用星钥匙。","",{"星钥匙":"道具"},1,"表一")
     data[97] = (98,"获得星钥匙后请打开列表。","",{},1,"表一")
     with closing(sqlite3.connect(":memory:")) as db:
         stats = term_review.plan(db,data,"focused")
-        assert 0 < stats["planned"] < 100
+        assert stats["planned"] == stats["total"] == 2
         first = term_review.page(db)
-        assert next(r for r in first if r["id"] == 98)["verify"] == ["星钥匙"]
-        with pytest.raises(ValueError,match="疑点"):
-            term_review.parse(answer(first),first)
-        result = answer(first, [{"id":98,"op":"add","term":"星钥匙","category":"道具","reason":"原文道具名"}])
+        assert [r["id"] for r in first] == [1,2]
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(term_review,"model_call",lambda *_: result)
+            mp.setattr(term_review,"model_call",lambda *_: answer(first))
             term_review.run_page(db,stats,"道具",{"model":"mock"})
-        assert stats["planned"] > stats["initialPlanned"] and stats["added"] == 1
-    for text, expected in (("源文","full"),("长"*7000,"focused")):
-        with closing(sqlite3.connect(":memory:")) as db:
-            assert term_review.plan(db,[(1,text,"",{},1,"表一")],"auto")["mode"] == expected
+        assert stats["checked"] == 2 and stats["added"] == 0
+
+
+def test_changed_model_reviews_only_unfinished_rows(monkeypatch):
+    calls = []
+    def respond(identity, scope, rows, feedback):
+        calls.append((identity["model"], [r["id"] for r in rows]))
+        return answer(rows)
+    monkeypatch.setattr(term_review, "model_call", respond)
+    with closing(sqlite3.connect(":memory:")) as db:
+        stats = term_review.plan(db, [(i,"星钥匙","",{"星钥匙":"道具"},1,"表一") for i in (1,2)], "full")
+        stats["nextLimit"] = 1
+        term_review.run_page(db, stats, "道具", {"model":"first"})
+        term_review.run_page(db, stats, "道具", {"model":"second"})
+        assert calls == [("first", [1]), ("second", [2])]
+        assert stats["reviewModels"] == ["first", "second"] and stats["checked"] == 2
 
 
 @pytest.mark.parametrize("preferences", [{}, {"reviewMode":"focused"}, {"reviewMode":"auto"}])
@@ -99,7 +109,7 @@ def test_paid_failed_reply_does_not_export_or_double_apply(tmp_path,monkeypatch)
     task={"taskId":call("preview",file="样例.csv")["taskId"]}
     call("confirm",**task,scope="道具",reviewMode="full")
     call("batch",**task)
-    pending=call("advance",**task,offset=0,terms=[])
+    pending=call("advance",**task,offset=0,terms=[{"row":2,"term":"星钥匙","category":"地点"}])
     assert pending["status"]=="reviewing" and not (workspace/"译禾输出").exists()
     monkeypatch.setattr(term_review,"model_call",lambda ident,scope,rows,feedback: answer(rows,checked=[]))
     ident={"_identity":{"model":"offline"}}
@@ -118,7 +128,7 @@ def test_paid_failed_reply_does_not_export_or_double_apply(tmp_path,monkeypatch)
     assert call("review_step",**task,**ident,cursor=0)==result and len(calls)==1
     with closing(load_workbook(workspace/result["outputFile"],read_only=True)) as book:
         assert [r[5] for r in list(book["来源"].values)[1:]]==[2,3]
-        assert [r[1] for r in list(book["复核变更"].values)[1:]]==["补入"]
+        assert [r[1] for r in list(book["复核变更"].values)[1:]]==["改分类"]
 
 
 def test_classic_reconcile_preserves_locations_and_reuses_checkpoints(tmp_path, monkeypatch):
@@ -127,7 +137,7 @@ def test_classic_reconcile_preserves_locations_and_reuses_checkpoints(tmp_path, 
              for i,text in enumerate(("前往镜海港。","点击按钮领取星钥匙。","镜海港已解锁。"),2)]
     initial=[ReviewedTerm("1","镜海港","地点","approved",[records[0],records[2]],"原有理由",[],2),
              ReviewedTerm("2","点击","道具","approved",[records[1]],"初提",[],1)]
-    changes=[dict(id=2,op="remove",term="点击",reason="动作"),dict(id=2,op="add",term="星钥匙",category="道具",reason="物品")]
+    changes=[dict(id=2,op="remove",term="点击",reason="动作")]
     count=[]
     def respond(identity,scope,rows,feedback):
         count.append(1)
@@ -135,8 +145,8 @@ def test_classic_reconcile_preserves_locations_and_reuses_checkpoints(tmp_path, 
     monkeypatch.setattr(term_review,"model_call",respond)
     args=(SimpleNamespace(source_records=records),initial,tmp_path,"job","道具地点","full",{"model":"offline"},lambda _:None,lambda:None)
     updated,stats,ledger=classic_term_review.reconcile(*args)
-    assert [(r.surface_form,r.occurrence_count) for r in updated]==[("镜海港",2),("星钥匙",1)]
-    assert stats["checked"]==3 and updated[1].source_locations[0]["row_index"]==3
+    assert [(r.surface_form,r.occurrence_count) for r in updated]==[("镜海港",2)]
+    assert stats["checked"]==3 and stats["removed"]==1
     assert classic_term_review.reconcile(*args)[1]==stats and len(count)==1
     book=Workbook()
     classic_term_review.append_audit(book,ledger,records,stats)
@@ -151,16 +161,18 @@ def test_classic_duplicate_context_fans_out_only_to_matching_rows(tmp_path, monk
         {"source_record_id":str(i),"context_text":ctx} for i,ctx in enumerate(("道具名","道具名","通用词"))])
     def respond(identity, scope, inputs, feedback):
         assert [r["id"] for r in inputs] == [1,3]
-        return answer(inputs,[{"id":1,"op":"add","term":"信标","category":"道具","reason":"本行道具名"}])
+        return answer(inputs,[{"id":1,"op":"reclassify","term":"信标","category":"道具"},{"id":3,"op":"remove","term":"信标"}])
     monkeypatch.setattr(term_review,"model_call",respond)
-    terms, stats, _ = classic_term_review.reconcile(runtime,[],tmp_path,"job","道具","full",
+    from term_extractor_app.models import ReviewedTerm
+    initial = [ReviewedTerm("1","信标","其他","approved",rows,"初提",[],3)]
+    terms, stats, _ = classic_term_review.reconcile(runtime,initial,tmp_path,"job","道具","full",
                                                      {"model":"offline"},lambda _:None,lambda:None)
     assert stats["checked"] == 2 and stats["coveredRows"] == 3
     assert [term.source_locations[0]["row_index"] for term in terms] == [2,3]
 
 
 @pytest.mark.parametrize("mode",["term","both"])
-def test_classic_worker_recovers_from_empty_initial_results(tmp_path,monkeypatch,mode):
+def test_classic_worker_skips_model_review_for_empty_delivery(tmp_path,monkeypatch,mode):
     from uuid import uuid4
     from term_extractor_app import recovery_supervisor
     from term_extractor_app.pipeline import TermExtractionService
@@ -187,6 +199,6 @@ def test_classic_worker_recovers_from_empty_initial_results(tmp_path,monkeypatch
     classic.worker(dict(root=str(root),job=job,identity={"key":"fixture","model":"offline"},resume=False))
     status=classic.read_status(root)
     assert status["status"]=="finished",status
-    assert status["review"]["added"]==1
+    assert status["review"]["planned"]==status["review"]["calls"]==0
     with closing(load_workbook(workspace/status["outputFile"],read_only=True)) as book:
-        assert book["术语库"]["A2"].value=="星钥匙" and book["复核变更"]["F2"].value=="星钥匙"
+        assert book["术语库"]["A2"].value is None and book["复核变更"]["F2"].value is None

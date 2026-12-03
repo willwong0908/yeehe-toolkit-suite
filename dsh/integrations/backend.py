@@ -201,6 +201,11 @@ def dispatch(request):
         if op == "_remove" and folder.is_dir():
             shutil.rmtree(folder)
         return {"busy": False}
+    if module == "table" and op == "read":
+        from term_extractor_app.ai_review.readers import physical_table_page
+        workspace = Path(request["workspace"]).resolve(strict=True)
+        path = within(workspace, request["file"])
+        return physical_table_page(path,path.name,request.get("sheet"),request.get("offset",0),request.get("limit",20))
     if module == "feishu":
         import feishu
         return feishu.execute(request)

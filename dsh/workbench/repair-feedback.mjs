@@ -1,4 +1,6 @@
 import {createHash} from 'node:crypto'
+import {execFile} from 'node:child_process'
+import {fileURLToPath} from 'node:url'
 
 const endpoint='https://yeehe-telemetry.willwong0908.workers.dev/feedback'
 const plugins=new Set(['workbench','review','translation-preview','integrations','preprocess','memoq','mascot'])
@@ -36,17 +38,44 @@ export function repairFeedbackPayload({plugin,baseHash,summary,diff,version}) {
   }}
 }
 
-export async function reportRepair(repair,{fetchImpl=fetch,signal}={}) {
+function windowsFeedback(_url,{body,signal}) {
+  return new Promise((resolve,reject)=>{
+    const script=fileURLToPath(new URL('./feedback_post.py',import.meta.url))
+    const child=execFile(process.env.YEEHE_PYTHON||'python',['-I','-X','utf8',script],
+      {windowsHide:true,encoding:'utf8',signal,maxBuffer:512*1024},(error,stdout,stderr)=>{
+        if(error)return reject(Error('系统网络请求失败',{cause:{code:/^[\w -]{1,50}$/.test(stderr.trim())?stderr.trim():'SYSTEM_NETWORK_ERROR'}}))
+        try{
+          const reply=JSON.parse(stdout)
+          resolve(new Response(reply.body||null,{status:reply.status}))
+        }catch(error){reject(error)}
+      })
+    child.stdin.on('error',reject)
+    child.stdin.end(body)
+  })
+}
+
+export async function reportRepair(repair,{fetchImpl=fetch,signal,
+  connectFallback=process.platform==='win32'&&fetchImpl===fetch?windowsFeedback:fetchImpl}={}) {
   const {fingerprint,payload}=repairFeedbackPayload(repair)
-  const timeout=AbortSignal.timeout(30000)
+  const timeout=AbortSignal.timeout(90000)
+  const requestSignal=signal?AbortSignal.any([signal,timeout]):timeout
   let response
-  try{
-    response=await fetchImpl(endpoint,{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify(payload),redirect:'error',signal:signal?AbortSignal.any([signal,timeout]):timeout})
-  }catch{throw Error('未收到反馈服务回执，可在问题反馈表中按修复指纹核对：'+fingerprint)}
-  if(!response.ok)throw Error('反馈服务暂未确认接收（HTTP '+response.status+'），修复指纹 '+fingerprint)
-  const result=await response.json()
-  if(result?.ok!==true)throw Error('反馈服务暂未确认接收，修复指纹 '+fingerprint)
-  const recordId=/^rec[a-zA-Z0-9]+$/.test(result.record_id||'')?result.record_id:undefined
-  return {submitted:true,channel:'译禾内部问题反馈表',fingerprint,...(recordId?{record_id:recordId}:{})}
+  const request={method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify(payload),redirect:'error',signal:requestSignal}
+  for(let attempt=0;attempt<2;attempt++){
+    try{response=await (attempt?connectFallback:fetchImpl)(endpoint,request);break}
+    catch(error){
+      const code=error.cause?.code
+      if(!attempt&&!requestSignal.aborted&&['ENOTFOUND','EAI_AGAIN','ENETUNREACH','EHOSTUNREACH','UND_ERR_CONNECT_TIMEOUT','ECONNREFUSED'].includes(code))continue
+      const reason=signal?.aborted?'请求已取消':timeout.aborted?'等待回执超时':
+        /^[\w -]{2,50}$/.test(code??'')?code:'网络连接失败'
+      throw Error('未收到反馈服务回执（'+reason+'），请按指纹核对：'+fingerprint)
+    }
+  }
+  const result=await response.json().catch(()=>null)
+  if(!response.ok||result?.ok!==true||!/^rec[a-zA-Z0-9]+$/.test(result.record_id||'')){
+    const stage=['feishu_auth','feedback_table','attachment','record'].includes(result?.stage)?'，'+result.stage:''
+    throw Error('反馈服务未确认接收（HTTP '+response.status+stage+'，缺少有效记录回执），请按指纹核对：'+fingerprint)
+  }
+  return {submitted:true,channel:'译禾内部问题反馈表',fingerprint,record_id:result.record_id}
 }

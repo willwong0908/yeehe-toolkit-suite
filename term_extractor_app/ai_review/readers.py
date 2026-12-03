@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
 import io
@@ -7,6 +8,7 @@ import json
 import re
 import zipfile
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable
 from xml.etree import ElementTree as ET
@@ -51,7 +53,17 @@ class BaseReader(ABC):
         raise NotImplementedError
 
 
-class ExcelReader(BaseReader):
+class TabularReader(BaseReader):
+    def __init__(self, layouts=None):
+        self.layouts = layouts
+
+    def rows_for(self, sheet, rows):
+        from ..excel_streaming import data_rows
+        layout = (self.layouts or {}).get(sheet, {})
+        return data_rows(enumerate(rows, 1), layout.get("header_row", 1), layout.get("data_start_row", 2))
+
+
+class ExcelReader(TabularReader):
     name = "excel"
     extensions = (".xlsx", ".xlsm", ".xls")
 
@@ -64,12 +76,13 @@ class ExcelReader(BaseReader):
             raise ReaderError(str(exc)) from exc
         with workbook:
             for sheet in workbook.worksheets:
-                rows = sheet.iter_rows(values_only=True)
-                header_row = next(rows, None) or ()
+                if self.layouts is not None and sheet.title not in self.layouts:
+                    continue
+                header_row, rows = self.rows_for(sheet.title, sheet.iter_rows(values_only=True))
                 headers = [_text(value) for value in header_row]
                 used_columns: set[int] = {index for index, value in enumerate(headers) if value}
                 row_count = 1
-                for row_number, row in enumerate(rows, start=2):
+                for row_number, row in rows:
                     row_count = row_number
                     for column_index, value in enumerate(row):
                         value_text = _text(value)
@@ -155,14 +168,35 @@ class XliffReader(BaseReader):
         )
 
 
-class DelimitedReader(BaseReader):
+@contextmanager
+def delimited_rows(path, filename):
+    with path.open("rb") as stream:
+        prefix = stream.read(65536)
+    if prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        try:
+            codecs.getincrementaldecoder("utf-8-sig")().decode(prefix)
+            encoding = "utf-8-sig"
+        except UnicodeDecodeError:
+            _, encoding = decode_text(prefix)
+    with path.open(encoding=encoding, newline="") as stream:
+        delimiter = "\t" if Path(filename).suffix.lower() == ".tsv" else _sniff_delimiter(stream.read(8192))
+        stream.seek(0)
+        try:
+            yield csv.reader(stream, delimiter=delimiter), encoding, delimiter
+        except csv.Error as exc:
+            raise ReaderError(f"表格文本无法解析，请检查分隔符和引号是否匹配：{exc}") from exc
+
+
+class DelimitedReader(TabularReader):
     name = "delimited"
     extensions = (".csv", ".tsv")
 
     def read(self, path: Path, original_filename: str) -> ReaderDocument:
         raw = path.read_bytes()
         text, encoding = decode_text(raw)
-        delimiter = "\t" if path.suffix.lower() == ".tsv" else _sniff_delimiter(text)
+        delimiter = "\t" if Path(original_filename).suffix.lower() == ".tsv" else _sniff_delimiter(text)
         try:
             # Preserve quoted cell line breaks while accepting CR, LF and CRLF records.
             rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
@@ -170,9 +204,10 @@ class DelimitedReader(BaseReader):
             raise ReaderError(f"表格文本无法解析，请检查分隔符和引号是否匹配：{exc}") from exc
         if not rows:
             raise ReaderError("表格文件为空")
-        headers = [_text(value) for value in rows[0]]
+        header, numbered = self.rows_for("table", rows)
+        headers = [_text(value) for value in header]
         blocks: list[ReaderBlock] = []
-        for row_number, row in enumerate(rows[1:], start=2):
+        for row_number, row in numbered:
             for column_index, value in enumerate(row):
                 value_text = _text(value)
                 if not value_text:
@@ -190,12 +225,36 @@ class DelimitedReader(BaseReader):
             raise ReaderError("表格文件没有可读取的正文")
         return ReaderDocument(
             reader_name=self.name,
-            file_type=path.suffix.lower().lstrip("."),
+            file_type=Path(original_filename).suffix.lower().lstrip("."),
             filename=original_filename,
             file_hash=file_sha256(path),
             structure={"encoding": encoding, "delimiter": delimiter, "headers": headers, "row_count": len(rows)},
             blocks=blocks,
         )
+
+
+def physical_table_page(path, filename, sheet=None, offset=0, limit=20):
+    from ..excel_streaming import page
+    suffix = Path(filename).suffix.lower()
+    if suffix in ExcelReader.extensions:
+        with open_review_workbook(path) as book:
+            names = [s.title for s in book.worksheets]
+            selected = [s for s in book.worksheets if sheet is None or s.title == sheet]
+            if not selected:
+                raise ValueError("指定的工作表不存在")
+            return {"sheets": names, "tables": [
+                {"name": s.title, **page(enumerate(s.iter_rows(values_only=True), 1), offset, limit)}
+                for s in selected]}
+    if suffix not in DelimitedReader.extensions or sheet not in (None, "table"):
+        raise ValueError("请选择有效的表格附件和工作表")
+    with delimited_rows(path, filename) as (rows, _, _):
+        try:
+            result = page(enumerate(rows, 1), offset, limit)
+        except UnicodeDecodeError:
+            text, _ = decode_text(path.read_bytes())
+            delimiter = "\t" if suffix == ".tsv" else _sniff_delimiter(text)
+            result = page(enumerate(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter), 1), offset, limit)
+    return {"sheets": ["table"], "tables": [{"name": "table", **result}]}
 
 
 class TextReader(BaseReader):
@@ -398,10 +457,10 @@ class ReaderRegistry:
         return tuple(sorted(self._readers))
 
 
-def build_default_registry() -> ReaderRegistry:
+def build_default_registry(table_layouts=None) -> ReaderRegistry:
     registry = ReaderRegistry()
     for reader in (
-        ExcelReader(), XliffReader(), DelimitedReader(), TextReader(), JsonReader(), XmlReader(),
+        ExcelReader(table_layouts), XliffReader(), DelimitedReader(table_layouts), TextReader(), JsonReader(), XmlReader(),
         DocxReader(), PptxReader(), PdfReader(),
     ):
         registry.register(reader)

@@ -27,9 +27,9 @@ sys.path.insert(0, str(HERE))
 if (HERE / "excel_streaming.py").is_file():
     # The standalone plugin includes a copy of the toolkit's streaming reader.
     sys.path.insert(0, str(HERE))
-    from excel_streaming import cell_text, iter_sheet_rows, open_streaming_workbook
+    from excel_streaming import cell_text, data_rows, page, source_table_rows
 else:
-    from term_extractor_app.excel_streaming import cell_text, iter_sheet_rows, open_streaming_workbook
+    from term_extractor_app.excel_streaming import cell_text, data_rows, page, source_table_rows
 
 
 def required_text(request, key):
@@ -141,47 +141,16 @@ def store_meta(db, meta):
 
 @contextmanager
 def source_rows(path, selected):
-    suffix = path.suffix.lower()
-    if suffix in (".csv", ".xliff", ".xlf"):
-        sheet = "CSV" if suffix == ".csv" else "XLIFF"
-        if selected and selected != sheet:
-            raise ValueError("找不到指定的工作表")
-        if suffix == ".csv":
-            with path.open("rb") as binary:
-                prefix = binary.read(65536)
-            if prefix.startswith((b"\xff\xfe",b"\xfe\xff")):
-                encoding = "utf-16"
-            else:
-                import codecs
-                try:
-                    codecs.getincrementaldecoder("utf-8-sig")().decode(prefix, final=False)
-                    encoding = "utf-8-sig"
-                except UnicodeDecodeError:
-                    encoding = "gb18030"
-            with path.open(encoding=encoding,newline="") as stream:
-                yield [sheet],sheet,enumerate(csv.reader(stream),start=1)
-        else:
-            from term_extractor_app.ai_review.xliff_reader import iter_xliff_sources
-            def units():
-                yield 0, ("原文","段落标识")
-                for number, item in enumerate(iter_xliff_sources(stream), start=1):
-                    yield number, item
-            with path.open("rb") as stream:
-                yield [sheet], sheet, units()
+    if path.suffix.lower() not in (".xlf", ".xliff"):
+        with source_table_rows(path, selected) as source:
+            yield source
         return
-    if suffix == ".xls":
-        from term_extractor_app.ai_review.excel_compat import open_review_workbook
-        reader = open_review_workbook
-    else:
-        reader = open_streaming_workbook
-    with reader(path) as workbook:
-        by_name = {sheet.title:sheet for sheet in workbook.worksheets}
-        if not by_name:
-            raise ValueError("工作簿没有工作表")
-        sheet = selected or next(iter(by_name))
-        if sheet not in by_name:
-            raise ValueError("找不到指定的工作表")
-        yield list(by_name),sheet,iter_sheet_rows(by_name[sheet])
+    if selected and selected != "XLIFF":
+        raise ValueError("找不到指定的工作表")
+    from term_extractor_app.ai_review.xliff_reader import iter_xliff_sources
+    with path.open("rb") as stream:
+        rows = enumerate(iter_xliff_sources(stream), start=1)
+        yield ["XLIFF"], "XLIFF", chain([(0, ("原文", "段落标识"))], rows)
 
 
 def file_stamp(path):
@@ -193,7 +162,10 @@ def preview(request, workspace, directory):
     path = source_file(workspace, required_text(request, "file"))
     stamp = file_stamp(path)
     with source_rows(path, request.get("sheet")) as (sheets, sheet, rows):
-        header = [cell_text(v).strip() for v in next(rows, (1, ()))[1]]
+        header_row = request.get("headerRow", 0 if sheet == "XLIFF" and path.suffix.lower() in (".xlf", ".xliff") else 1)
+        start = request.get("dataStartRow", header_row + 1)
+        labels, rows = data_rows(rows, header_row, start)
+        header = [cell_text(v).strip() for v in labels]
         probe = list(islice(rows, PREVIEW_LIMIT + 1))
         limited = len(probe) > PREVIEW_LIMIT
         head = probe[:PREVIEW_LIMIT]
@@ -220,7 +192,7 @@ def preview(request, workspace, directory):
             "columns": columns, "column": get_column_letter(column) if column else "", "columnExamples": examples,
             "scope": "", "total": total, "offset": 0, "status": "preview",
             "samples": samples, "previewLimited": limited, "previewRows": scanned,
-            "schemaVersion": 2, "fileStamp": stamp}
+            "schemaVersion": 2, "fileStamp": stamp, "headerRow": header_row, "dataStartRow": start}
     directory.mkdir(parents=True, exist_ok=True)
     database = directory / (task_id + ".pending")
     try:
@@ -256,7 +228,9 @@ def snapshot(workspace, db, meta):
     index = column_index_from_string(meta["column"]) - 1
     is_xliff = path.suffix.casefold() in {".xliff", ".xlf"}
     with source_rows(path, meta["sheet"]) as (_, _, rows):
-        header = [cell_text(v).strip() for v in next(rows, (1, ()))[1]]
+        header_row = meta.get("headerRow", 0 if is_xliff else 1)
+        labels, rows = data_rows(rows, header_row, meta.get("dataStartRow", header_row + 1))
+        header = [cell_text(v).strip() for v in labels]
         id_columns = {i for i, name in enumerate(header) if ID_HEADER.fullmatch(name)}
         hint_columns = {i for i, name in enumerate(header) if CONTEXT_HEADER.search(name)} | id_columns
         def entries():
@@ -610,6 +584,10 @@ def dispatch(request):
         if op != "tag_learn":
             return classic.dispatch(request, workspace, directory)
         return learn_from_task(request, directory, classic)
+    if op == "read_rows":
+        path = source_file(workspace, required_text(request, "file"))
+        with source_rows(path, request.get("sheet")) as (sheets, sheet, rows):
+            return {"sheets": sheets, "sheet": sheet, **page(rows, request.get("offset", 0), request.get("limit", 20))}
     if op == "preview":
         return preview(request, workspace, directory)
     if op == "status" and request.get("taskId") is None:

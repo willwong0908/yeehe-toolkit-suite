@@ -93,3 +93,43 @@ def test_classic_worker_exports_local_nontrans(tmp_path,monkeypatch):
     assert out.sheetnames and len(list(out.active.values))>=1
     out.close()
     assert b"test-fixture-only" not in (root/"classic.sqlite").read_bytes()
+
+
+def test_physical_rows_shared_by_term_and_tag_workflows(tmp_path, monkeypatch):
+    from term_extractor_app.core import read_source_records
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path/"state"))
+    root = tmp_path/"project"
+    root.mkdir()
+    path = root/"game.xlsx"
+    book = Workbook()
+    book.active.title = "开场"
+    book.active.append(["前往星港 {city}", "Go to {city}"])
+    tab = book.create_sheet("次章")
+    tab.append(["本周交付说明"])
+    tab.append(["甲", "乙"])
+    tab.append(["不要提取", "月岛 <b>"])
+    book.save(path)
+    layouts = {"开场": {"headerRow":0,"dataStartRow":1,"columns":["A"]},
+               "次章": {"headerRow":2,"dataStartRow":3,"columns":["B"]}}
+    def call(op, **args):
+        return worker.dispatch(dict(workspace=str(root),sessionId="rows",op=op,**args))
+    for sheet, layout in layouts.items():
+        first = layout["dataStartRow"]
+        contents = call("read_rows",file=path.name,sheet=sheet,offset=first-1,limit=1)
+        assert contents["rows"][0]["row"] == first
+        task = call("preview",file=path.name,sheet=sheet,column=layout["columns"][0],
+                    headerRow=layout["headerRow"],dataStartRow=first)
+        call("confirm",taskId=task["taskId"],scope="收录地名和标记")
+        rows = call("batch",taskId=task["taskId"])["rows"]
+        assert [r["row"] for r in rows] == [first]
+        term = "星港" if first == 1 else "月岛"
+        pending = call("advance",taskId=task["taskId"],offset=0,terms=[{"term":term,"row":first,"category":"地名"}])
+        receipt = complete_review(call,pending)
+        with open(root/receipt["outputFile"],"rb") as handle:
+            out = load_workbook(handle,read_only=True)
+            source = list(out["来源"].values)[1]
+            assert first in source and term in source
+            out.close()
+    config = classic.mapped_input(root, {"files":[{"path":path.name,"layouts":layouts}],"mode":"nontrans"})
+    records,_ = read_source_records(str(root),"excel","",input_files=config.input_files,file_layouts=config.file_layouts)
+    assert [(r.row_index,r.text) for r in records] == [(1,"前往星港 {city}"),(3,"月岛 <b>")]
