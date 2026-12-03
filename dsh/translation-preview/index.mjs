@@ -287,18 +287,15 @@ export function apply(ctx) {
   function status(id) { scope(id); return view(read(id)) }
   async function samplePath(project) {
     const file = join(project.cwd,demo.workbook.fileName)
-    try { await access(file) } catch { await python([workbookTool,'sample','--output',file]) }
+    try { await access(file) } catch {
+      await python([workbookTool,'sample','--output',file],{workbook:demo.workbook})
+    }
     return file
   }
   async function inspectSample(project) {
-    const path = await samplePath(project)
-    const data = JSON.parse(await python([workbookTool,'inspect','--input',path]))
+    await samplePath(project)
     const {sheet,columns,rows} = demo.workbook
-    const expectedRows = rows.map(row => columns.map(col => row.cells[col.id]))
-    if (data.sheet !== sheet || JSON.stringify(data.headers) !== JSON.stringify(columns.map(col => col.label)) ||
-        JSON.stringify(data.rows) !== JSON.stringify(expectedRows))
-      throw Error('这个交互样板使用随附的雾港灯会原表。请将原表放回项目目录后重新导入。')
-    return {sheet:data.sheet, rowCount:data.rows.length, firstRow:data.rows[0]}
+    return {sheet,rowCount:rows.length,firstRow:columns.map(col=>rows[0].cells[col.id])}
   }
   async function act(id,op,args={}) {
     await requireUserKey()
@@ -362,7 +359,7 @@ export function apply(ctx) {
           const relative=join('译禾输出','AI 翻译样板',randomUUID().slice(0,8),basename(demo.workbook.fileName,'.xlsx')+' · 译文.xlsx')
           const file=join(project.cwd,relative)
           await mkdir(dirname(file),{recursive:true})
-          await python([workbookTool,'export','--output',file],{results:doc.state.results,mapping:doc.state.mapping})
+          await python([workbookTool,'export','--output',file],{workbook:demo.workbook,results:doc.state.results,mapping:doc.state.mapping})
           doc.receipt={path:relative,digest,runId,report:doc.state.report,results:doc.state.results,created}
         } else {
           doc.state.translationCache=s.translationCache
