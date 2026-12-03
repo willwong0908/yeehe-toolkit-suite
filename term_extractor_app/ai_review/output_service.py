@@ -130,14 +130,13 @@ def _iter_rows(task_id: str):
         cursor = conn.execute(
             """
             SELECT r.id AS result_id, r.status, r.has_issue, r.issue_type, r.issue, r.suggestion,
-                   fb.decision AS feedback_decision, fb.reason AS feedback_reason,
+                   r.feedback_decision, r.feedback_reason,
                    r.directional_checks_json, r.error_message, r.raw_result_json,
                    COALESCE(f.matched_words, '') AS matched_words,
                    i.source_file, i.sheet_name, i.segment_id, i.row_number,
                    i.source_text, i.target_text
-            FROM review_results r
+            FROM review_resolved_results r
             JOIN file_items i ON i.id = r.item_id
-            LEFT JOIN review_feedback fb ON fb.result_id = r.id
             LEFT JOIN forbidden_results f ON f.task_id = r.task_id AND f.item_id = r.item_id
             WHERE r.task_id = ?
             ORDER BY i.item_order ASC

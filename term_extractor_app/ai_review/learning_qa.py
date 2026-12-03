@@ -5,9 +5,14 @@ import uuid
 from .database import get_connection, dumps_json, loads_json, utc_now
 
 
-def questions(session_id: str) -> list[dict]:
+def questions(session_id: str, task_id: str | None = None) -> list[dict]:
+    scope = " AND e.task_id=?" if task_id is not None else ""
+    params = (session_id, task_id) if task_id is not None else (session_id,)
     with get_connection() as conn:
-        rows=conn.execute("SELECT * FROM review_learning_questions WHERE session_id=? AND status='pending' ORDER BY created_at,rowid LIMIT 100",(session_id,)).fetchall()
+        rows=conn.execute(f"""SELECT q.* FROM review_learning_questions q
+            JOIN review_learning_events e ON e.id=q.event_id AND e.session_id=q.session_id
+            WHERE q.session_id=? AND q.status='pending' AND e.status='needs_input'{scope}
+            ORDER BY q.created_at,q.rowid LIMIT 100""", params).fetchall()
     return [{'id':row['id'],'event_id':row['event_id'],'status':row['status'],
              **loads_json(row['payload_json'],{})} for row in rows]
 
@@ -60,10 +65,10 @@ def answer(session_id: str, question_id: str, *, option: int | None = None, text
         for i in payload['feedback_indexes']:
             item=feedback[i]
             current=conn.execute('SELECT decision,reason FROM review_feedback WHERE result_id=? AND session_id=?',(item['result_id'],session_id)).fetchone()
-            if not current or current['decision']!=item.get('decision','disagree') or current['reason']!=str(item.get('reason') or ''):
+            feedback_reason = item.get('feedback_reason', item.get('reason') or '')
+            if not current or current['decision']!=item.get('decision','disagree') or current['reason']!=feedback_reason:
                 raise ValueError('这条反馈已经修改，请使用最新反馈重新学习')
-            item.update(reason=answer_text,learning_scope=scope,qa_confirmed=True)
-            conn.execute('UPDATE review_feedback SET reason=?,updated_at=? WHERE result_id=? AND session_id=?',(answer_text,utc_now(),item['result_id'],session_id))
+            item.update(reason=answer_text,feedback_reason=feedback_reason,learning_scope=scope,qa_confirmed=True)
         conn.execute("UPDATE review_learning_questions SET status='answered',answer_json=?,updated_at=?,answered_at=? WHERE id=?",
                      (dumps_json({'text':answer_text,'scope':scope}),utc_now(),utc_now(),question_id))
         pending=conn.execute("SELECT 1 FROM review_learning_questions WHERE event_id=? AND status='pending'",(event['id'],)).fetchone()
@@ -85,7 +90,7 @@ def save_revision(conn, session_id: str, version: int, rules: list[dict], reason
 
 
 def restore_previous(session_id: str, expected_version: int) -> dict:
-    from .learning_service import memory_snapshot
+    from .learning_service import memory_snapshot, memory_prompt
     from .session_store import add_message
     with get_connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -98,5 +103,8 @@ def restore_previous(session_id: str, expected_version: int) -> dict:
         save_revision(conn,session_id,expected_version,loads_json(current['rules_json'],[]),'撤回前')
         conn.execute('UPDATE review_memory SET version=?,rules_json=?,updated_at=? WHERE session_id=?',
                      (expected_version+1,previous['rules_json'],utc_now(),session_id))
+        restored = loads_json(previous['rules_json'],[])
+        conn.execute('INSERT OR REPLACE INTO review_compaction_baseline(session_id,rule_count,prompt_chars) VALUES (?,?,?)',
+                     (session_id,len(restored),len(memory_prompt({'rules':restored}))))
     add_message(session_id,'assistant','learning_confirmation',f'已恢复更新前的规范，并保存为 v{expected_version+1}；后续任务和缓存将使用新版本。')
     return memory_snapshot(session_id)

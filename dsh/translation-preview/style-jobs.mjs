@@ -1,4 +1,5 @@
 import {createHash, randomUUID} from 'node:crypto'
+import {alreadyCovered,compactionDue} from './style-compaction.mjs'
 
 export const DAY = 86_400_000
 export const SAMPLE_LIMIT = 16
@@ -126,6 +127,26 @@ export function yieldStyleJob(db,j,now=Date.now()){
     .run(now+15*60_000,j.session,j.task,j.lease)
 }
 const erase=(db,j)=>db.prepare('DELETE FROM style_jobs WHERE session=? AND task=? AND lease=?').run(j.session,j.task,j.lease)
+export function queueStyleCompaction(db,session,guide,now=Date.now()){
+  if(compactionDue(guide))db.prepare('INSERT OR IGNORE INTO style_jobs(session,task,due,data) VALUES(?,?,?,?)')
+    .run(session,'compact/guide',now,'{}')
+}
+export function finishStyleCompaction(db,job,expected,next){
+  return transaction(db,()=>{
+    if(!owns(db,job))return false
+    const row=db.prepare('SELECT data FROM previews WHERE id=?').get(job.session)
+    if(!row){erase(db,job);return false}
+    const doc=JSON.parse(row.data)
+    if(JSON.stringify(doc.state.guide)!==JSON.stringify(expected)){yieldStyleJob(db,job);return false}
+    if(next!==expected){
+      doc.state.guide=next
+      doc.revision++
+      db.prepare('UPDATE previews SET data=? WHERE id=?').run(JSON.stringify(doc),job.session)
+    }
+    erase(db,job)
+    return true
+  })
+}
 export function saveObservation(db,job,rows,result,now=Date.now()){
   return transaction(db,()=>{
     if(!owns(db,job))return
@@ -193,9 +214,10 @@ export function addLearnedStyles(guide,edits,proposals){
     const line=scope+'：'+text
     // Keep the old evidence key format so withdrawn rules stay withdrawn.
     const key='tm/'+fingerprint(evidence.map(e=>e.id).sort()).slice(0,16)
-    if(guide.learned.length>=30||guide.dismissedLearningIds?.includes(key)||
-       guide.learned.some(r=>r.id===key||r.text===line)||guide.text.includes(line))continue
-    guide.learned.push({id:key,source:'记忆库确认稿',text:line,evidence});changed=true
+    const direction=evidence[0].direction
+    if(guide.dismissedLearningIds?.includes(key)||guide.learned.some(r=>r.id===key||r.members?.some(m=>m.id===key))||
+       alreadyCovered(guide,line,proposal.reuseId,direction))continue
+    guide.learned.push({id:key,source:'记忆库确认稿',text:line,scope,direction,evidence});changed=true
   }
   return changed
 }

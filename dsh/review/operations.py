@@ -91,12 +91,6 @@ class ReviewProject:
         row = review_service.get_review_result_detail(task_id,result_id)
         if not row:
             raise ValueError("找不到当前项目中的报告条目")
-        if (row.get("feedback") or {}).get("decision") == "disagree":
-            with get_connection() as db:
-                old = db.execute("SELECT original_json FROM review_feedback WHERE session_id=? AND result_id=?",
-                                 (self.sid,result_id)).fetchone()
-            if old:
-                row["original_issue"] = json.loads(old[0]).get("issue","")
         return row
 
     def status(self):
@@ -434,8 +428,7 @@ class ReviewProject:
         with get_connection() as db:
             condition = """CASE WHEN r.status='failed' OR r.has_issue IS NULL THEN 'failed'
                 WHEN r.has_issue THEN 'issue' ELSE 'clean' END"""
-            source = """FROM review_results r JOIN file_items i ON i.id=r.item_id
-                        LEFT JOIN review_feedback fb ON fb.result_id=r.id WHERE r.task_id=?"""
+            source = """FROM review_resolved_results r JOIN file_items i ON i.id=r.item_id WHERE r.task_id=?"""
             counts = {r[0]:r[1] for r in db.execute(f"SELECT {condition} AS kind,COUNT(*) {source} GROUP BY kind",(task_id,))}
             total = sum(counts.values())
             if summary_only:
@@ -443,7 +436,10 @@ class ReviewProject:
                         "expected":task["total_count"],"processed":task["completed_count"],"counts":counts}
             filtered = total if kind == "all" else counts.get(kind, 0)
             args = [task_id]
-            if kind != "all":
+            if kind == "ignored":
+                source += " AND r.feedback_decision='disagree'"
+                filtered = db.execute("SELECT count(*) " + source,args).fetchone()[0]
+            elif kind != "all":
                 source += f" AND ({condition})=?"
                 args.append(kind)
             rows = db.execute(f"""SELECT r.id,{condition} AS kind {source}
@@ -640,7 +636,9 @@ class ReviewProject:
             self.result(a["taskId"],a["resultId"])
             res = learning.submit_feedback(self.sid,a["taskId"],[{"result_id":a["resultId"],"decision":"disagree","reason":str(a.get("reason") or "")}])
             self.feedback_revision += res["changed"]
-            return {"changed":res["changed"],"questions":learning_qa.questions(self.sid)}
+            return {"changed":res["changed"],"learningSubmitted":bool(res["event_id"]),
+                    "learningEnabled":learning.options()["learning_enabled"],"exportWarning":res["export_error"],
+                    "questions":learning_qa.questions(self.sid)}
         if op in ("feedbackFile", "importFeedback"):
             path = self.workspace_path(a["file"]) if op == "feedbackFile" else Path(a["path"])
             with path.open("rb") as stream:
@@ -657,15 +655,36 @@ class ReviewProject:
                     (self.sid,snapshot["version"]))]
             return {**snapshot,"questions":info["questions"],"events":info["events"],"options":learning.options(),"history":history}
         if op == "learningActivity":
-            return {"questions":learning_qa.questions(self.sid),"enabled":learning.options()["learning_enabled"],
-                    "feedbackRevision":self.feedback_revision}
+            task_id = a.get("taskId")
+            activity = {"questions":learning_qa.questions(self.sid,task_id),"enabled":learning.options()["learning_enabled"],
+                        "feedbackRevision":self.feedback_revision}
+            if task_id:
+                with get_connection() as db:
+                    latest = db.execute("""SELECT status,error,id FROM review_learning_events
+                        WHERE session_id=? AND task_id=? AND status!='superseded'
+                        ORDER BY created_at DESC,rowid DESC LIMIT 1""",(self.sid,task_id)).fetchone()
+                    version = db.execute("SELECT version FROM review_memory WHERE session_id=?",(self.sid,)).fetchone()
+                activity.update(latest=dict(latest) if latest else None,version=version[0] if version else 0)
+            return activity
         if op == "memoryRevision":
             with get_connection() as db:
-                row = db.execute("SELECT rules_json FROM review_memory_history WHERE session_id=? AND version=?",
-                                 (self.sid,int(a["version"]))).fetchone()
-            if not row:
-                raise ValueError("未找到此项目的历史规范")
-            return {"rules":json.loads(row[0])}
+                version = int(a["version"])
+                row = db.execute("SELECT rules_json,reason FROM review_memory_history WHERE session_id=? AND version=?",
+                                 (self.sid,version)).fetchone()
+                if not row:
+                    raise ValueError("未找到此项目的历史规范")
+                rules = json.loads(row[0])
+                if row['reason'].startswith("自动整理前"):
+                    next_row = db.execute("""SELECT rules_json FROM review_memory_history WHERE session_id=? AND version=?
+                        UNION ALL SELECT rules_json FROM review_memory WHERE session_id=? AND version=? LIMIT 1""",
+                        (self.sid,version+1,self.sid,version+1)).fetchone()
+                    if next_row:
+                        from term_extractor_app.ai_review.rule_compaction import model_rule
+                        old = {r['id']:model_rule(r) for r in rules}
+                        new = {r['id']:model_rule(r) for r in json.loads(next_row[0])}
+                        return {"rules":rules,"comparison":{"before":[r for i,r in old.items() if r!=new.get(i)],
+                                                            "after":[r for i,r in new.items() if r!=old.get(i)]}}
+            return {"rules":rules}
         if op == "retryLearning":
             learning.retry_learning(self.sid,a["eventId"])
             return {"submitted":True}

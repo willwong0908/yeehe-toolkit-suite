@@ -119,6 +119,16 @@ def legacy_files(app):
     (app / "feishu-transfer-ca.pem").write_bytes(cert)
 
 
+def write_profile_seed(seed, target):
+    with zipfile.ZipFile(target, "w") as archive:
+        for folder in ("bundles", "node_modules"):
+            for src in sorted((seed / folder).rglob("*")):
+                if src.is_file() and src.name != ".package-lock.json":
+                    # A fresh npm install changes mtimes even when the payload is identical.
+                    entry = zipfile.ZipInfo(src.relative_to(seed).as_posix())
+                    archive.writestr(entry, src.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=4)
+
+
 def plugin_seed(app, stage, fixture):
     packages = [plugin_archive(CACHE, folder) for folder in source_plugins()]
     names = [json.loads((folder / "package.json").read_text(encoding="utf-8"))["name"]
@@ -140,11 +150,7 @@ def plugin_seed(app, stage, fixture):
     subprocess.run([npm, "install", "--no-audit", "--no-fund", "--legacy-peer-deps", "--no-bin-links",
                     "--ignore-scripts", "--registry=https://registry.npmjs.org"], cwd=seed, check=True)
     plugin_zip = app / "dsh/profile-seed.zip"
-    with zipfile.ZipFile(plugin_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=4) as out:
-        for folder in ["bundles", "node_modules"]:
-            for src in sorted((seed / folder).rglob("*")):
-                if src.is_file() and src.name != ".package-lock.json":
-                    out.write(src, src.relative_to(seed).as_posix())
+    write_profile_seed(seed, plugin_zip)
     write_json(app / "dsh/package-build.json", {"digest": digest(plugin_zip), "plugins": names,
                "dsh": VERSION, "version": APP_VERSION, "release": not fixture})
     return names

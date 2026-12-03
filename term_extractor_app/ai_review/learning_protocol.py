@@ -14,7 +14,7 @@ ai_judgment 是待评价的模型判断，不是事实；disagree 时尤其不�
 scope=case 的反馈只保留个案，不能用于触发、生成或合并规范。agree 的反馈无具体理由时保留原判断，不扩大为新规范。
 每条新规则包含 text(<=600字)、scope(适用对象)、principle(判断依据)、boundary(从反馈支持的边界；不清楚则明确范围有限)、feedback_indexes。
 保持其他独立检查：只放宽被否定的判断依据，不把允许意译扩大成允许条件、否定、数值或对象错误。
-旧规范仅在本次反馈明确支持同一适用范围、原则和边界时复用，以 associations [{id,feedback_indexes,reason}] 说明；不要改旧规范正文。
+先逐条核对 old_rules 中可复用的生效和候选规范。措辞或例句不同，但语种、适用范围、原则及例外相同，就只返回 associations [{id,feedback_indexes,reason}]；不要再换个说法新增规则。已有规则只覆盖一部分时，只为剩余的独立要求新建规则。
 只在原规范 scope 相同且判断原则相同或用户明确确认时提交 rule_updates；更宽的合并必须提问。手动编辑的规范和案例禁止自动改写。
 few_shot 最多一个，仅含 feedback_index、source_text、target_text；两侧必须是同一真实反馈的连续原始片段，尽量各100字（软限制），不采用模型建议。案例不计入正文配额。
 agree 表示原译文有错，不能把该错误译文保存为“可接受表达”的案例；此类规则可没有案例。
@@ -123,26 +123,29 @@ def validate_proposal(response: dict, old: dict, feedback: list[dict]) -> dict:
 
 def enrich_rules(rules: list[dict], previous: list[dict], response: dict, feedback: list[dict]) -> list[dict]:
     existing={rule['id']:rule for rule in previous}
-    new_by_text={entry['text'].strip():entry for entry in response.get('new_rules',[]) if isinstance(entry,dict)}
-    associations={entry['id']:entry for entry in response.get('associations',[])}
+    from .rule_compaction import identity
+    new_entries={}
+    for entry in response.get('new_rules',[]):
+        new_entries.setdefault(identity(entry),[]).extend(entry['feedback_indexes'])
+    associations={}
+    for entry in response.get('associations',[]):
+        associations.setdefault(entry['id'],[]).extend(entry['feedback_indexes'])
     updates={entry['id']:entry for entry in response.get('rule_updates',[])}
     for rule in rules:
         prior=existing.get(rule['id'])
-        entry=associations.get(rule['id']) if prior else new_by_text.get(rule['text'])
+        evidence=associations.get(rule['id'],[]) if prior else new_entries.get(identity(rule),[])
         if prior and prior.get('manual_example'):
             if prior.get('few_shot'):
                 rule['few_shot']=dict(prior['few_shot'])
             else:
                 rule.pop('few_shot',None)
-        if entry:
+        if evidence:
             sources=list(prior.get('feedback_sources',[])) if prior else []
-            for i in entry.get('feedback_indexes',[]):
+            for i in evidence:
                 value={'result_id':feedback[i].get('result_id',''),'decision':feedback[i].get('decision','disagree'),
                        'reason':str(feedback[i].get('reason') or '')[:1500]}
                 if value not in sources:sources.append(value)
             rule['feedback_sources']=sources[-12:]
-        if not prior:
-            rule.update({key:new_by_text[rule['text']][key] for key in ['scope','principle','boundary']})
         if rule['id'] in updates:
             rule['text']=updates[rule['id']]['text'].strip()
             # AI cannot silently alter previously confirmed scope metadata.

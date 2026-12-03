@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import threading
+import time
 import uuid
 from typing import Any, BinaryIO
 
@@ -10,6 +11,7 @@ from .database import get_connection, dumps_json, loads_json, utc_now
 from .settings_service import get_setting, set_setting
 from .learning_protocol import LEARNING_POLICY, validate_proposal, enrich_rules, missing_reason_questions
 from .learning_qa import save_questions, save_revision
+from . import rule_compaction
 
 _worker_lock = threading.Lock()
 _workers: set[str] = set()
@@ -41,7 +43,7 @@ def build_learning_messages(old: dict, feedback: list[dict]) -> list[dict]:
     return [{'role': 'system', 'content': LEARNING_SYSTEM_PROMPT},
             {'role': 'user', 'content': dumps_json({
                 'operation': 'update' if old['version'] else 'create',
-                'old_rules': old['rules'], 'feedback': evidence})}]
+                'old_rules': [rule_compaction.model_rule(r) for r in old['rules']], 'feedback': evidence})}]
 
 
 def init_learning_tables(conn) -> None:
@@ -55,6 +57,17 @@ def init_learning_tables(conn) -> None:
             updated_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_review_feedback_task ON review_feedback(task_id);
         CREATE INDEX IF NOT EXISTS idx_review_feedback_session ON review_feedback(session_id);
+        CREATE VIEW IF NOT EXISTS review_resolved_results AS
+            SELECT r.id, r.task_id, r.item_id, r.cache_key, r.status,
+                CASE WHEN f.decision='disagree' THEN 0 ELSE r.has_issue END AS has_issue,
+                CASE WHEN f.decision='disagree' THEN '' ELSE r.issue_type END AS issue_type,
+                CASE WHEN f.decision='disagree' THEN '' ELSE r.issue END AS issue,
+                CASE WHEN f.decision='disagree' THEN '' ELSE r.suggestion END AS suggestion,
+                CASE WHEN f.decision='disagree' THEN '{}' ELSE r.directional_checks_json END AS directional_checks_json,
+                CASE WHEN f.decision='disagree' THEN '{}' ELSE r.raw_result_json END AS raw_result_json,
+                r.error_message, r.created_at, r.updated_at,
+                f.decision AS feedback_decision, f.reason AS feedback_reason, f.original_json AS feedback_original_json
+            FROM review_results r LEFT JOIN review_feedback f ON f.result_id=r.id;
         CREATE TABLE IF NOT EXISTS review_learning_events (
             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
             status TEXT NOT NULL, payload_json TEXT NOT NULL, error TEXT NOT NULL DEFAULT '',
@@ -73,6 +86,8 @@ def init_learning_tables(conn) -> None:
         CREATE TABLE IF NOT EXISTS review_memory_history (
             session_id TEXT NOT NULL,version INTEGER NOT NULL,rules_json TEXT NOT NULL,
             reason TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,version));
+        CREATE TABLE IF NOT EXISTS review_compaction_baseline (
+            session_id TEXT PRIMARY KEY,rule_count INTEGER NOT NULL,prompt_chars INTEGER NOT NULL,retry_after INTEGER NOT NULL DEFAULT 0);
     """)
 
 
@@ -150,8 +165,6 @@ def update_memory(session_id: str, expected_version: int, edits: list[dict]) -> 
             raise ValueError('规范内容不能为空')
         if any(len(text) > 600 for text in edited.values()):
             raise ValueError('单条规范不能超过 600 字')
-        if len(set(edited.values())) != len(edited):
-            raise ValueError('规范内容不能重复')
         keep_example = object()
         examples: dict[str, dict | None | object] = {}
         for edit in edits:
@@ -194,6 +207,8 @@ def update_memory(session_id: str, expected_version: int, edits: list[dict]) -> 
                     item.pop('few_shot', None)
             updated.append(item)
         if changed:
+            if len({rule_compaction.identity(r) for r in updated}) != len(updated):
+                raise ValueError('同一适用范围的规范内容不能重复')
             save_revision(conn, session_id, version, rules, '手动编辑前')
             version += 1
             conn.execute('UPDATE review_memory SET version=?, rules_json=?, updated_at=? WHERE session_id=?',
@@ -209,7 +224,7 @@ def memory_prompt(snapshot: dict) -> str:
         if not rule.get('active'):
             continue
         block = '- [' + str(rule.get('id') or 'legacy') + '] ' + rule['text']
-        for key,label in (('scope','适用范围'),('principle','判断依据'),('boundary','边界')):
+        for key,label in (('target_language','目标语种'),('scope','适用范围'),('principle','判断依据'),('boundary','边界')):
             if rule.get(key):
                 block += '\n  ' + label + '：' + str(rule[key])
         example = rule.get('few_shot')
@@ -259,7 +274,7 @@ def apply_memory_update(old: list[dict], response: dict, feedback: list[dict] | 
     # Imported revisions may predate deterministic weights. Preserve their wording
     # and start them at the same weight as a newly accepted rule.
     rules = [{**r, 'weight': round(max(0, r.get('weight', 1.0) + (1 if r['id'] in triggered else -0.1)), 1)} for r in old]
-    known = {r['text'].strip() for r in rules}
+    known = {rule_compaction.identity(r) for r in rules}
     for entry in new:
         # Accept older responses without examples, including queued historical jobs.
         text = entry.get('text') if isinstance(entry, dict) else entry
@@ -267,12 +282,15 @@ def apply_memory_update(old: list[dict], response: dict, feedback: list[dict] | 
         if not isinstance(text, str) or not text.strip() or len(text) > 600:
             raise ValueError('学习规则为空或过长，请重试以生成简洁规范')
         text = text.strip()
-        if text not in known:
+        metadata = {k:entry[k] for k in ('scope','principle','boundary','target_language') if isinstance(entry,dict) and entry.get(k)}
+        rule_key = rule_compaction.identity({'text':text, **metadata})
+        if rule_key not in known:
             rule = {'id': uuid.uuid4().hex, 'text': text, 'weight': 1.0, 'active': False}
+            rule.update(metadata)
             if example:
                 rule['few_shot'] = example
             rules.append(rule)
-            known.add(text)
+            known.add(rule_key)
     updates = response.get('few_shot_updates', [])
     if not isinstance(updates, list):
         raise ValueError('学习案例更新格式无效')
@@ -357,11 +375,6 @@ def submit_feedback(session_id: str, task_id: str, entries: list[dict]) -> dict:
                 if not original.get('has_issue'):
                     raise ValueError('只有 AI 判断有问题的条目可提交误报反馈')
                 accepted = {'id': row['item_id'], 'has_issue': False, 'issue_type': '', 'issue': '', 'suggestion': ''}
-                accepted_raw=loads_json(row['raw_result_json'],{})
-                accepted_raw.pop('_verification',None)
-                accepted_raw.update(accepted)
-                conn.execute("UPDATE review_results SET has_issue=0, issue_type='', issue='', suggestion='', "
-                             "directional_checks_json='{}', raw_result_json=?, updated_at=? WHERE id=?", (dumps_json(accepted_raw),now, result_id))
                 accepted_pairs.append((dict(row), accepted))
             if decision == 'disagree' or (decision == 'agree' and original.get('has_issue') and reason and reason not in {'确实有错','有错','同意'}):
                 learning.append({**{key: original.get(key, '') for key in
@@ -458,9 +471,63 @@ def start_learning(session_id: str) -> None:
     threading.Thread(target=_learning_worker, args=(session_id,), daemon=True).start()
 
 
-def _learning_worker(session_id: str) -> None:
+def _learn_from_feedback(old, feedback, event):
     from .shared_provider import followup_chat
     from .review_service import _add_log, _parse_json_object
+    queries = [' '.join(str(item.get(k) or '') for k in ('reason','issue','source_text','target_text'))
+               for item in feedback]
+    languages = {item.get('target_language') for item in feedback}
+    eligible = [r for r in old['rules'] if not r.get('target_language') or not all(languages) or r['target_language'] in languages]
+    candidates = {**old,'rules':rule_compaction.relevant_rules(eligible,queries)}
+    messages = build_learning_messages(candidates, feedback)
+    _add_log(event['task_id'], 'debug', '自主学习请求 ' + event['id'] + '\n' + dumps_json(messages))
+    reply = followup_chat(task_id='memory_' + event['id'], messages=messages)
+    _add_log(event['task_id'], 'debug', '自主学习响应 ' + event['id'] + '\n' + reply)
+    proposal = validate_proposal(_parse_json_object(reply),candidates,feedback)
+    if proposal.get('questions'):
+        return proposal
+    proposal = rule_compaction.reuse_identical(proposal,eligible,feedback)
+    return rule_compaction.check_new_rules(proposal,eligible,lambda policy,payload: _ask_rules(event,'reuse',policy,payload))
+
+
+def _ask_rules(event, purpose, policy, payload):
+    from .shared_provider import followup_chat
+    from .review_service import _parse_json_object
+    reply = followup_chat(task_id=f"memory_{purpose}_{event['id']}",messages=[
+        {'role':'system','content':policy},{'role':'user','content':dumps_json(payload)}])
+    return _parse_json_object(reply)
+
+
+def _prompt_chars(rules):
+    return len(memory_prompt({'rules':rules}))
+
+
+def _compaction_after_learning(session_id, rules, event, changed_ids):
+    from .review_service import _add_log
+    size = (len(rules), _prompt_chars(rules))
+    with get_connection() as conn:
+        row = conn.execute('SELECT rule_count,prompt_chars,retry_after FROM review_compaction_baseline WHERE session_id=?',(session_id,)).fetchone()
+    baseline = tuple(row[:2]) if row else None
+    retry_after = row['retry_after'] if row else 0
+    now = int(time.time())
+    if retry_after>now:
+        return rules,None
+    if not rule_compaction.due(size,None if retry_after else baseline):
+        # Rearm after a real reduction, even if an older import was much larger.
+        lowered = tuple(map(min,baseline,size)) if baseline else None
+        return rules, (*lowered,0) if lowered and (lowered!=baseline or retry_after) else None
+
+    try:
+        compacted = rule_compaction.compact(rules,_prompt_chars,lambda policy,payload: _ask_rules(event,'compact',policy,payload),changed_ids)
+    except Exception as exc:
+        # Maintenance must not roll back feedback or a successfully learned rule.
+        _add_log(event['task_id'],'warning','自动整理未完成，已保留本次学习和原规范：'+str(exc))
+        return rules,(*size,now+3600)
+    return compacted,(len(compacted),_prompt_chars(compacted),0)
+
+
+def _learning_worker(session_id: str) -> None:
+    from .review_service import _add_log
     try:
         while True:
             with get_connection() as conn:
@@ -480,18 +547,22 @@ def _learning_worker(session_id: str) -> None:
                 elif feedback and all(item.get('learning_scope')=='case' for item in feedback):
                     proposal={'protocol':2,'triggered_ids':[],'new_rules':[],'associations':[],'case_only_indexes':list(range(len(feedback)))}
                 else:
-                    messages = build_learning_messages(old, feedback)
-                    _add_log(event['task_id'], 'debug', '自主学习请求 ' + event['id'] + '\n' + dumps_json(messages))
-                    reply = followup_chat(task_id='memory_' + event['id'], messages=messages)
-                    _add_log(event['task_id'], 'debug', '自主学习响应 ' + event['id'] + '\n' + reply)
-                    proposal=validate_proposal(_parse_json_object(reply),old,feedback)
+                    proposal=_learn_from_feedback(old,feedback,event)
                 if not options()['learning_enabled']:
                     raise ValueError('自主学习已关闭，本次未更新记忆；开启后可重试')
                 pending=bool(proposal.get('questions'))
                 has_updates=bool(proposal.get('triggered_ids') or proposal.get('new_rules') or proposal.get('rule_updates'))
                 rules=enrich_rules(apply_memory_update(old['rules'],proposal,feedback),old['rules'],proposal,feedback) if has_updates and not pending else old['rules']
+                compacted, baseline = rules, None
+                if has_updates and not pending:
+                    old_ids = {r['id'] for r in old['rules']}
+                    changed_ids = set(proposal['triggered_ids']) | {r['id'] for r in rules if r['id'] not in old_ids}
+                    compacted, baseline = _compaction_after_learning(session_id,rules,event,changed_ids)
+                next_version = old['version'] + 1
                 with get_connection() as conn:
                     conn.execute('BEGIN IMMEDIATE')
+                    if not options()['learning_enabled']:
+                        raise ValueError('自主学习已关闭，本次未更新规范')
                     if not conn.execute('SELECT 1 FROM review_sessions WHERE id=?', (session_id,)).fetchone():
                         break
                     latest=conn.execute('SELECT payload_json,status FROM review_learning_events WHERE id=?',(event['id'],)).fetchone()
@@ -505,21 +576,27 @@ def _learning_worker(session_id: str) -> None:
                     else:
                         if has_updates:
                             save_revision(conn,session_id,old['version'],old['rules'],'AI学习前')
+                            if compacted != rules:
+                                save_revision(conn,session_id,next_version,rules,
+                                              f'自动整理前（{len(rules)} → {len(compacted)} 条，{_prompt_chars(rules)} → {_prompt_chars(compacted)} 字符）')
+                                next_version += 1
+                            if baseline is not None:
+                                conn.execute('INSERT OR REPLACE INTO review_compaction_baseline VALUES (?,?,?,?)',(session_id,*baseline))
                             conn.execute('INSERT INTO review_memory VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET '
                                          'version=excluded.version, rules_json=excluded.rules_json, updated_at=excluded.updated_at',
-                                         (session_id, old['version'] + 1, dumps_json(rules), utc_now()))
+                                         (session_id, next_version, dumps_json(compacted), utc_now()))
                         conn.execute("UPDATE review_learning_events SET status='completed', updated_at=? WHERE id=?", (utc_now(), event['id']))
                 from .session_store import add_message, emit_event
                 if pending:
                     add_message(session_id,'assistant','learning_notice','这次反馈的学习范围需要确认，请在下方选择解释；不影响审校继续执行。')
                 elif has_updates:
-                    add_message(session_id,'assistant','learning_confirmation',f"会话规范已更新至 v{old['version']+1}。\n"+'\n'.join(rule['text'] for rule in rules if rule['id'] not in {r['id'] for r in old['rules']}))
+                    add_message(session_id,'assistant','learning_confirmation',f"审校规范已更新至 v{next_version}。\n"+'\n'.join(rule['text'] for rule in compacted if rule['id'] not in {r['id'] for r in old['rules']}))
                 emit_event(session_id,'learning.updated',{'event_id':event['id'],'needs_input':pending})
                 _add_log(event['task_id'], 'info', '学习等待聊天确认' if pending else '自主学习完成')
             except Exception as exc:
                 with get_connection() as conn:
-                    conn.execute("UPDATE review_learning_events SET status='failed', error=?, updated_at=? WHERE id=?",
-                                 (str(exc), utc_now(), event['id']))
+                    conn.execute("UPDATE review_learning_events SET status='failed', error=?, updated_at=? WHERE id=? AND status='running' AND payload_json=?",
+                                 (str(exc), utc_now(), event['id'],event['payload_json']))
                 _add_log(event['task_id'], 'error', '自主学习失败，人工反馈已保留：' + str(exc))
     finally:
         with _worker_lock:

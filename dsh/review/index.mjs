@@ -29,11 +29,11 @@ const ops = {
   next:['使用 start 返回的 runId。本地分批调用所选模型。长任务返回 background 后结束本轮，DSH 会在完成时自动通知。finished 含各语言统计；需要 Excel 时传 exportFiles:true。',{runId:req,exportFiles:{type:'boolean'}}],
   interruptRun:['停止指定审校任务，保留已提交结果。',{runId:req}],
   submit:['回传当前批次的结构化判断；用 context_requests 请求额外证据；后端核对 ID 覆盖并在复核时返回查证材料。',{packetId:req,response:{...object,required:true}}],
-  report:['按页读取审校结论。issue 为不通过，clean 为通过。请求失败单独计数。',{taskId:req,offset:integer,limit:integer,kind:{type:'string',enum:['all','issue','clean']}}],
+  report:['按页读取审校结论。issue 为不通过，clean 为通过，ignored 单独筛出已忽略条目。请求失败单独计数。',{taskId:req,offset:integer,limit:integer,kind:{type:'string',enum:['all','issue','clean','ignored']}}],
   anchor:['读取追问所锚定的具体结果与反馈，仅限当前项目。',{taskId:req,resultId:req}],
   evidence:['查当前结果条目同源邻行、实际用例、术语或冻结规范。',{taskId:req,resultId:req,kind:{type:'string',enum:['search','terms','rules','neighbors']},query:str}],
   export:['导出当前审校报告 Excel 至工作区。',{taskId:req}],
-  memory:['查看本项目的会话规范、案例和待确认反馈。',{}],
+  memory:['查看本项目的审校规范、案例和待确认反馈。',{}],
   lookupTM:['仅在需要核实历史译法时，用有歧义的原文短语搜索本任务选定的记忆库。',{runId:req,query:req,sourceLanguage:req,targetLanguage:req}],
 }
 const manual = new Set([...Object.keys(ops),'ignore','legacyDiscover','legacyList','legacyImport','legacyRuleSources','legacyRules','importLegacyRules','resources','feedbackFile','editMemory','restoreMemory','answerLearning','retryLearning','options'])

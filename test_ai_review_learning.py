@@ -272,6 +272,82 @@ class ReviewLearningTests(unittest.TestCase):
             call.assert_not_called()
         self.assertEqual(learning.memory_snapshot(self.session)['version'],1)
 
+    def test_compaction_distinct_watermarks_reuse_and_restore(self):
+        import json
+        from term_extractor_app.ai_review.learning_qa import restore_previous
+        rules=[{'id':f'r{i}','active':True,'weight':1.,'text':
+                f'结算页第{i+1}个奖励位的英语领奖按钮允许 Claim。' if i<17 else f'项目约定 {i}'} for i in range(47)]
+        rules[-1].update(text='商店内的购买按钮必须使用 Buy。',manual_edited=True)
+        with db.get_connection() as conn:
+            conn.execute('INSERT INTO review_memory VALUES(?,?,?,?)',(self.session,1,db.dumps_json(rules),'now'))
+        def response(task_id,messages):
+            data=json.loads(messages[-1]['content'])
+            if 'goals' in data:
+                self.assertEqual(data['current']['projectRules'],48)
+                self.assertNotIn('r46',{r['id'] for r in data['rules']})
+                return json.dumps({'groups':[{'ids':[f'r{i}' for i in range(17)],
+                    'text':'结算页第1至17个奖励位的英语领奖按钮允许 Claim。'}]})
+            if 'changes' in data:
+                return '{"approved":["r0"]}'
+            return learning_reply(['句末允许使用全角感叹号'])
+        self.feedback(reason='感叹号允许全角')
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat',side_effect=response) as calls:
+            learning._learning_worker(self.session)
+        self.assertEqual(calls.call_count,3)
+        snapshot=learning.memory_snapshot(self.session)
+        self.assertEqual((snapshot['version'],len(snapshot['rules'])),(3,32))
+        self.assertEqual(next(r for r in snapshot['rules'] if r['id']=='r46')['text'],rules[-1]['text'])
+        with db.get_connection() as conn:
+            self.assertIn('48 → 32',conn.execute('SELECT reason FROM review_memory_history WHERE version=2').fetchone()[0])
+        restored=restore_previous(self.session,3)
+        self.assertEqual(len(restored['rules']),48)
+        self.feedback(1,reason='句末感叹号全角也可以')
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat',return_value=learning_reply(['句末允许使用全角感叹号'])) as calls:
+            learning._learning_worker(self.session)
+        self.assertEqual(calls.call_count,1)  # exact scoped reuse; rollback survives the next feedback
+        after=learning.memory_snapshot(self.session)
+        self.assertEqual((after['version'],len(after['rules'])),(5,48))
+        self.assertEqual(len(next(r for r in after['rules'] if r['text']=='句末允许使用全角感叹号')['feedback_sources']),2)
+
+    def test_paraphrase_proposed_as_new_is_checked_against_candidates(self):
+        import json
+        self.feedback()
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat',return_value=learning_reply(['宣传短句允许自然改写'])):
+            learning._learning_worker(self.session)
+        rule=learning.memory_snapshot(self.session)['rules'][0]
+        self.feedback(1,'宣传短句可以自然改写，无需逐词对应')
+        def respond(task_id,messages):
+            data=json.loads(messages[-1]['content'])
+            if 'checks' in data:
+                self.assertEqual(data['checks'][0]['candidates'][0]['id'],rule['id'])
+                return json.dumps({'decisions':[{'index':0,'id':rule['id']}]})
+            self.assertNotIn('feedback_sources',data['old_rules'][0])
+            return learning_reply(['允许宣传短句作自然改写'])
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat',side_effect=respond) as calls:
+            learning._learning_worker(self.session)
+        self.assertEqual(calls.call_count,2)
+        rules=learning.memory_snapshot(self.session)['rules']
+        self.assertEqual(len(rules),1)
+        self.assertEqual((rules[0]['id'],rules[0]['weight'],len(rules[0]['feedback_sources'])),(rule['id'],2,2))
+
+    def test_no_safe_merge_does_not_run_on_every_feedback(self):
+        rules=[{'id':f'r{i}','text':f'约定{i}','active':True} for i in range(48)]
+        with db.get_connection() as conn:
+            conn.execute('INSERT INTO review_memory VALUES(?,?,?,?)',(self.session,1,db.dumps_json(rules),'now'))
+        maintenance=[]
+        def respond(task_id,messages):
+            if task_id.startswith('memory_compact_'):
+                maintenance.append(task_id)
+                return '{"groups":[]}'
+            return learning_reply(['完全独立的新要求'])
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat',side_effect=respond):
+            self.feedback()
+            learning._learning_worker(self.session)
+            self.feedback(1)
+            learning._learning_worker(self.session)
+        self.assertEqual(len(maintenance),1)
+        self.assertEqual(len(learning.memory_snapshot(self.session)['rules']),49)
+
     def test_same_session_workers_are_serial(self):
         self.feedback(0); self.feedback(1)
         calls=[]

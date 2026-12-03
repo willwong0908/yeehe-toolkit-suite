@@ -1,11 +1,13 @@
 """Prepare the assistant's independent DSH profile and launch the desktop."""
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
 import msvcrt
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -70,7 +72,7 @@ def plugin_files(plugin):
 
 def plugin_archive(base, plugin):
     files = plugin_files(plugin)
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(b"reproducible-tgz-v1\0")
     for name, path in sorted(files.items()):
         digest.update(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     dest = base / "packages" / digest.hexdigest() / (plugin.name + ".tgz")
@@ -78,9 +80,13 @@ def plugin_archive(base, plugin):
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dest.parent) as scratch:
             draft = Path(scratch) / "package.tgz"
-            with tarfile.open(draft, "w:gz") as archive:
+            with draft.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as compressed, \
+                    tarfile.open(fileobj=compressed, mode="w|") as archive:
                 for name, path in sorted(files.items()):
-                    archive.add(path, arcname="package/" + name, recursive=False)
+                    entry = tarfile.TarInfo("package/" + name)
+                    entry.size = path.stat().st_size
+                    with path.open("rb") as src:
+                        archive.addfile(entry, src)
             draft.replace(dest)
     return dest
 
@@ -258,21 +264,51 @@ def installed_profile(profile, base):
     dependencies = metadata.setdefault("dependencies", {})
     profile_config = metadata.setdefault("dsh", {}).setdefault("profile", {})
     bundles = profile_config.get("bundles", BASE_BUNDLES)
-    if (installed.get("digest") == build["digest"] and all(
+    if (installed.get("digest") == build["digest"] and installed.get("plugins") == build["plugins"] and all(
             n in bundles and (profile / "node_modules" / n / "package.json").is_file() for n in build["plugins"])):
+        if installed != build:
+            write_json(marker, build)
         return
-    # Each entry is shipped by this installer. User patches, sessions and credentials live elsewhere.
+    # Invalidate before replacing any file. A retry (or rollback) must reconcile a partial update.
+    if installed.get("digest"):
+        write_json(marker, {**installed, "digest": None})
+    profile_root = profile.resolve()
+    checked_parents = set()
     with zipfile.ZipFile(ROOT / "profile-seed.zip") as archive:
         for info in archive.infolist():
-            dest = profile / info.filename
-            if Path(info.filename).is_absolute() or ".." in Path(info.filename).parts:
+            relative = Path(info.filename)
+            if relative.anchor or ".." in relative.parts:
                 raise ValueError("插件包中的路径无效")
-            if not dest.resolve().is_relative_to(profile.resolve()):
+            dest = profile / relative
+            parent = dest.parent
+            if parent not in checked_parents:
+                if not parent.resolve().is_relative_to(profile_root):
+                    raise ValueError("插件包中的路径无效")
+                parent.mkdir(parents=True, exist_ok=True)
+                checked_parents.add(parent)
+            try:
+                entry_stat = dest.lstat()
+            except FileNotFoundError:
+                entry_stat = None
+            if (entry_stat and entry_stat.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and not dest.resolve().is_relative_to(profile_root)):
                 raise ValueError("插件包中的路径无效")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as temp, archive.open(info) as src:
-                shutil.copyfileobj(src, temp)
-            Path(temp.name).replace(dest)
+            content = archive.read(info)
+            if installed and entry_stat and entry_stat.st_size == len(content):
+                try:
+                    with dest.open("rb") as current:
+                        if current.read(len(content) + 1) == content:
+                            continue
+                except FileNotFoundError:
+                    pass
+            temp = tempfile.NamedTemporaryFile(dir=parent, delete=False)
+            draft = Path(temp.name)
+            try:
+                with temp:
+                    temp.write(content)
+                draft.replace(dest)
+            finally:
+                draft.unlink(missing_ok=True)
     previous = set(installed.get("plugins", []))
     for name in previous.difference(build["plugins"]):
         dependencies.pop(name, None)

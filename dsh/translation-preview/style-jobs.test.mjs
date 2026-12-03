@@ -204,3 +204,62 @@ test('the registered background worker yields to foreground work, then applies c
     rmSync(file,{force:true});rmdirSync(dir);rmdirSync(root)
   }
 })
+
+test('registered style worker resumes a due project, rejects a stale rewrite and preserves evidence on disk',async t=>{
+  const hooks=registerHooks({resolve(specifier,context,next){
+    if(specifier==='@deepseek-ai/dsh-tools')return {url:'data:text/javascript,export const defineTool=t=>t',shortCircuit:true}
+    return next(specifier,context)
+  }})
+  let apply
+  try{({apply}=await import('./index.mjs'))}finally{hooks.deregister()}
+  const root=mkdtempSync(join(tmpdir(),'yeehe-style-compact-')),dir=join(root,'yeehe-translation-preview')
+  mkdirSync(dir)
+  const file=join(dir,'preview.sqlite'),db=open(file),previous=process.env.DSH_HOME
+  process.env.DSH_HOME=root
+  const state=createState()
+  state.guide.autoOptimize=true
+  state.guide.learned=Array.from({length:48},(_,i)=>({id:'p'+i,source:'用户对话',quote:'原始依据'+i,
+    text:'英语按钮'+Math.floor(i/2)+(i%2?'用动词开头。':'以动作词起句。')}))
+  const groups=Array.from({length:16},(_,i)=>({ids:['p'+i*2,'p'+(i*2+1)],text:'英语按钮'+i+'以动词开头。'}))
+  const project={module:'translate',cwd:root}
+  let tick,dispose,status,busy=true,race=true,calls=0
+  t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}}})
+  const get=()=>JSON.parse(db.prepare("SELECT data FROM previews WHERE id='project'").get().data)
+  try{
+    db.exec('CREATE TABLE previews(id TEXT PRIMARY KEY,data TEXT NOT NULL)')
+    db.prepare('INSERT INTO previews VALUES(?,?)').run('project',JSON.stringify({state,revision:2}))
+    apply({
+      effect(fn,label){if(label==='翻译风格后台优化')dispose=fn()},on(){},inject(){},tools:{register(){}},
+      provide(name,service){if(name==='yeeheTranslationPreview')status=service.status},
+      yeeheWorkbench:{getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},isTaskRunning:()=>busy,
+        projectModel:async()=>({model:'project-model'}),executionJson:async(route,id,messages)=>{
+          calls++;assert.equal(id,'project');assert.equal(route.model,'project-model')
+          const input=JSON.parse(messages[1].content)
+          if(input.rules)return {groups}
+          if(race){
+            const fresh=get();fresh.state.guide.text='我刚写的风格。';fresh.revision++
+            db.prepare("UPDATE previews SET data=? WHERE id='project'").run(JSON.stringify(fresh))
+            race=false
+          }
+          return {accepted:input.groups.map(g=>g.index)}
+        }},
+    })
+    status('project')
+    await tick();assert.equal(calls,0)
+    busy=false;await tick()
+    assert.equal(calls,2);assert.equal(get().state.guide.learned.length,48)
+    assert.equal(get().state.guide.text,'我刚写的风格。')
+    db.prepare("UPDATE style_jobs SET due=0 WHERE session='project'").run()
+    await tick();assert.equal(calls,4)
+    const visible=status('project')
+    assert.equal(visible.state.guide.learned.length,32)
+    assert.equal(visible.state.guide.text,'我刚写的风格。')
+    assert.equal(get().state.guide.learned[0].members[0].quote,'原始依据0')
+    assert.ok(!visible.effectiveStyle.includes('原始依据'))
+    await tick();assert.equal(calls,4)
+  }finally{
+    dispose?.();db.close()
+    if(previous===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=previous
+    rmSync(file,{force:true});rmdirSync(dir);rmdirSync(root)
+  }
+})

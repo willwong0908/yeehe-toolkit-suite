@@ -1,5 +1,6 @@
 // Static translations and resource entries drive the interaction prototype entirely on the device.
 import {DEFAULT_STYLE_PROMPT,learnBeforeTranslation,cacheTranslations,demoPreviousTranslations,demoConfirmedEntries,allowsLearnedRule} from "./guide-rules.mjs"
+import {withinStyleTarget,withdrawnIds} from "./style-compaction.mjs"
 const strings = [
   ["event.title","活动标题","雾港灯会","Mistport Lantern Festival","","活动页标题"],
   ["event.claim","界面按钮","领取灯会奖励","","","按钮，移动端"],
@@ -126,7 +127,8 @@ export function editGuide(state,patch) {
     const preservedLines=new Set(preserved.map(r=>r.text))
     guide.text=text.split("\n").filter(line=>!preservedLines.has(line)).join("\n").trim()
     guide.learned=preserved
-    guide.dismissedLearningIds=[...new Set([...current.dismissedLearningIds,...current.learned.filter(r=>!preserved.includes(r)).map(r=>r.id)])]
+      guide.dismissedLearningIds=[...new Set([...current.dismissedLearningIds,...current.learned.filter(r=>!preserved.includes(r)).flatMap(withdrawnIds)])]
+      if(guide.compactionBaseline && withinStyleTarget(guide))guide.compactionBaseline=null
   }
   if(JSON.stringify(guide)===JSON.stringify(current))return state
   const changed=effectiveStyle(guide)!==effectiveStyle(current)

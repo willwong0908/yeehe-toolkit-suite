@@ -169,7 +169,7 @@ def delete_session(session_id: str) -> None:
             conn.execute("DELETE FROM review_tasks WHERE id = ?", (task_id,))
         for table in (
             "review_session_cache", "review_feedback", "review_learning_events", "review_memory",
-            "review_learning_questions", "review_memory_history",
+            "review_learning_questions", "review_memory_history", "review_compaction_baseline",
             "review_session_events", "review_session_tasks", "workspace_questions", "workspace_runs",
             "review_messages", "review_attachments",
         ):

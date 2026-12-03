@@ -27,6 +27,7 @@
     "chat-learning.mjs",
     "live-style.mjs",
     "style-jobs.mjs",
+    "style-compaction.mjs",
     "specialist.mjs",
     "workbook-run.mjs"
   ],

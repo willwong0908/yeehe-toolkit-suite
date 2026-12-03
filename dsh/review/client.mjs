@@ -49,7 +49,7 @@ window.__ModuleLoader__.load({
       const change=(text,element)=>[text.slice(0,front).join(""),h(element,{key:element},text.slice(front,text.length-tail).join("")),text.slice(text.length-tail).join("")];
       return h(R.Fragment,null,h("p",{className:"minus"},"− 原译文　",...change(left,"del")),h("p",{className:"plus"},"+ 修改建议　",...change(right,"ins")));
     }
-    function ResultRow({row,taskId,call,sendAgent,refresh}) {
+    function ResultRow({row,taskId,call,sendAgent,onIgnored}) {
       const [ignoring,setIgnoring]=useState(false),[asking,setAsking]=useState(false);
       const [reason,setReason]=useState(""),[question,setQuestion]=useState(""),{act,busy,error}=useAction();
       const location=[row.source_file,row.sheet_name,row.row_number?"第 "+row.row_number+" 行":row.segment_id].filter(Boolean).join(" · ");
@@ -59,12 +59,16 @@ window.__ModuleLoader__.load({
         (row.issue_type?" · "+row.issue_type:""),ignored&&h("small",null," · 已忽略")),
         row.source_text&&h("p",null,"原文 · "+row.source_text),
         h(Difference,{before:row.target_text||"",after:row.suggestion||""}),
-        h("p",null,row.issue||row.original_issue||row.error_message),
+        h("p",null,row.issue||row.error_message),
+        ignored&&row.original_judgment&&h("details",null,h("summary",null,"查看 AI 原判定"),
+          h("p",null,["不通过",row.original_judgment.issue_type,row.original_judgment.issue].filter(Boolean).join(" · ")),
+          row.original_judgment.suggestion&&h(Difference,{before:row.target_text||"",after:row.original_judgment.suggestion})),
         row.feedback?.reason&&h("small",null,"忽略原因 · "+row.feedback.reason),
         h("div",{className:"actions"},row.has_issue&&!ignored&&button(ignoring?"收起忽略":"忽略",()=>{setIgnoring(!ignoring);setAsking(false)}),
           button(asking?"收起追问":"追问",()=>{setAsking(!asking);setIgnoring(false)})),
         ignoring&&h("div",null,field("忽略原因（可选）",area(reason,setReason)),button("确认忽略",()=>act(async()=>{
-          await call("ignore",{taskId,resultId:row.id,reason}); setIgnoring(false); await refresh(); notifyLearning(row.projectSessionId);
+          const receipt=await call("ignore",{taskId,resultId:row.id,reason});
+          setIgnoring(false);await onIgnored(receipt,location);
         }),busy,true)),
         asking&&h("div",null,field("关于这一条的问题",area(question,setQuestion,"例如：为什么这里需要改？")),
           button("发送到当前项目对话",()=>act(async()=>{
@@ -76,7 +80,7 @@ window.__ModuleLoader__.load({
     function Report(props){
       const {reportId:id,rpc,sendAgent}=props;
       const [data,setData]=useState(null),[offset,setOffset]=useState(0),[output,setOutput]=useState("");
-      const [kind,setKind]=useState("all"),epoch=useRef(0),heading=useRef(null);
+      const [kind,setKind]=useState("all"),[notice,setNotice]=useState(""),epoch=useRef(0),heading=useRef(null);
       const {act,busy,error}=useAction();
       const call=(op,args={})=>rpc("review",{op,...args});
       async function reload(){
@@ -95,16 +99,24 @@ window.__ModuleLoader__.load({
         return()=>{epoch.current++;window.removeEventListener("yeehe-review:feedback",updated)}
       },[id,offset,kind,props.sessionId]);
       function go(next){setOffset(next);heading.current?.scrollIntoView({block:"start"})}
+      async function onIgnored(receipt,location){
+        const status=!receipt.changed?"此条反馈已保存":receipt.learningSubmitted?"已保存忽略反馈，已提交自动学习":
+          !receipt.learningEnabled?"已保存忽略反馈，自动学习已关闭":"已保存忽略反馈";
+        setNotice([location,status,receipt.exportWarning].filter(Boolean).join(" · "));
+        notifyLearning(props.sessionId);await reload();
+      }
       const current=data?.id===id&&data.kind===kind&&data.offset===offset;
       return h("div",{className:"yr"},h("style",null,css),h("h2",{ref:heading},"审校报告"),
+        notice&&h("p",{role:"status"},notice),
+        h(LearningActivity,{rpc,sessionId:props.sessionId,taskId:id}),
         data?.error&&h("p",{role:"alert"},data.error),
         data?.counts&&h(R.Fragment,null,h("p",null,Object.entries(labels).map(([k,label])=>label+" "+(data.counts[k]||0)).join("　")),
           data.counts.failed>0&&h("p",{role:"status"},"有 "+data.counts.failed+" 条请求失败，未生成结论。"),
           h("small",null,"已处理 "+data.processed+" / "+data.expected+" 条"),
           h("div",{className:"actions"},button("导出 Excel",()=>act(async()=>setOutput((await call("export",{taskId:id})).outputFile)),busy||!data.total||!["completed","completed_with_errors","failed"].includes(data.status),true),button("刷新",()=>act(reload),busy)),
           output&&h("p",{role:"status"},"已保存至工作区 · "+output),
-          field("筛选结果",h("select",{value:kind,onChange:e=>{setKind(e.target.value);setOffset(0)}},op("all","全部结果"),...Object.entries(labels).map(([value,label])=>op(value,label)))),
-          current?data.rows.length?data.rows.map(row=>h(ResultRow,{key:row.id,row:{...row,projectSessionId:props.sessionId},taskId:id,call,sendAgent,refresh:reload})):h("p",{role:"status"},"没有符合条件的条目"):null,
+          field("筛选结果",h("select",{value:kind,onChange:e=>{setKind(e.target.value);setOffset(0)}},op("all","全部结果"),...Object.entries(labels).map(([value,label])=>op(value,label)),op("ignored","已忽略的条目"))),
+          current?data.rows.length?data.rows.map(row=>h(ResultRow,{key:row.id,row,taskId:id,call,sendAgent,onIgnored})):h("p",{role:"status"},"没有符合条件的条目"):null,
           current&&data.filteredTotal>15&&h("div",{className:"actions"},button("首页",()=>go(0),offset===0),button("上一页",()=>go(Math.max(0,offset-15)),offset===0),h("small",null,"第 "+(offset+1)+"–"+Math.min(data.filteredTotal,offset+15)+" 条"),button("下一页",()=>go(offset+15),offset+15>=data.filteredTotal))),
         error&&h("p",{role:"alert"},error));
     }
@@ -180,19 +192,25 @@ window.__ModuleLoader__.load({
           !question.options.some(x=>x.requires_reason)&&button("自行输入",()=>setCustom(true),busy||!enabled)),
         custom&&h("div",null,field("补充原因",h("textarea",{autoFocus:true,value:text,maxLength:2000,onChange:e=>setText(e.target.value)})),
           button("提交说明",()=>answer({text:text.trim()}),busy||!text.trim()||!enabled,true)),
-        !enabled&&h("small",null,"开启会话规范中的「自动学习」后可回答。"),error&&h("p",{role:"alert"},error));
+        !enabled&&h("small",null,"开启审校规范中的「自动学习」后可回答。"),error&&h("p",{role:"alert"},error));
     }
-    function LearningActivity({rpc,sessionId}){
+    function PendingQuestions({questions,enabled,call,completed}){
+      if(!questions?.length)return null;
+      return h("section",{"aria-label":"待确认的学习问题"},h("h3",null,"待确认的学习问题 · "+questions.length),
+        ...questions.map(q=>h(LearningQuestion,{key:q.id,question:q,enabled,call,completed})));
+    }
+    function LearningActivity({rpc,sessionId,taskId}){
       const [activity,setActivity]=useState(null),[error,setError]=useState("");
       const call=(op,args={})=>rpc("review",{op,...args});
       useEffect(()=>{
-        let active=true,timer,feedbackRevision=0;
+        let active=true,timer,request=0,feedbackRevision=0;
         async function check(){
+          const generation=++request;
           clearTimeout(timer);
           try {
             if(!document.hidden){
-              const result=await call("learningActivity");
-              if(active){
+              const result=await call("learningActivity",taskId?{taskId}:{});
+              if(active&&generation===request){
                 setActivity(result);setError("");
                 if(result.feedbackRevision!==feedbackRevision){
                   feedbackRevision=result.feedbackRevision;
@@ -200,19 +218,22 @@ window.__ModuleLoader__.load({
                 }
               }
             }
-          } catch(e){if(active)setError(e.message)}
-          if(active)timer=setTimeout(check,6000)
+          } catch(e){if(active&&generation===request)setError(e.message)}
+          if(active&&generation===request)timer=setTimeout(check,6000)
         }
         const onEvent=e=>{if(e.detail===sessionId)check()};
         const onVisible=()=>{if(!document.hidden)check()};
         check();window.addEventListener("yeehe-review:learning",onEvent);document.addEventListener("visibilitychange",onVisible);
         return ()=>{active=false;clearTimeout(timer);window.removeEventListener("yeehe-review:learning",onEvent);document.removeEventListener("visibilitychange",onVisible)};
-      },[sessionId]);
-      const first=activity?.questions[0];
-      if(!first&&!error)return null;
-      return h("section",{className:"yr yr-learning",style:{padding:"0 16px",maxHeight:"32vh",overflow:"auto"}},h("style",null,css),
-        error?h("p",{role:"alert"},error):h(LearningQuestion,{key:first.id,question:first,enabled:activity.enabled,call,
-          completed:async()=>{setActivity(await call("learningActivity"));notifyLearning(sessionId)}}));
+      },[sessionId,taskId]);
+      const latest=activity?.latest;
+      if(!activity?.questions.length&&!latest&&!error)return null;
+      const status={queued:"已加入学习队列",running:"正在分析反馈",completed:"最近一次反馈已处理",failed:"学习失败"};
+      return h("section",{className:"yr yr-learning",style:taskId?undefined:{padding:"0 16px",maxHeight:"32vh",overflow:"auto"}},h("style",null,css),
+        error&&h("p",{role:"alert"},error),
+        latest&&h("p",{role:"status"},(status[latest.status]||"反馈等待确认")+" · 当前审校规范 v"+activity.version),
+        latest?.status==="failed"&&h("p",{role:"alert"},latest.error," 可在「审校规范」中重试。"),
+        h(PendingQuestions,{questions:activity?.questions,enabled:activity?.enabled,call,completed:()=>notifyLearning(sessionId)}));
     }
     function History({history,call,busy,restore}){
       const [version,setVersion]=useState(null),[data,setData]=useState(null),ref=useRef(0);
@@ -221,12 +242,20 @@ window.__ModuleLoader__.load({
         const n=++ref.current;
         if(v===version){setVersion(null);return}
         setVersion(v);setData(null);
-        await act(async()=>{const rows=await call("memoryRevision",{version:v});if(n===ref.current)setData(rows.rules)})
+        await act(async()=>{const result=await call("memoryRevision",{version:v});if(n===ref.current)setData(result)})
+      }
+      function changed(title,rules){
+        return h("section",null,h("h4",null,title),...rules.map(rule=>h("article",{key:rule.id},h("p",null,rule.text),
+          ...[["目标语种","target_language"],["适用范围","scope"],["判断依据","principle"],["边界","boundary"]]
+            .filter(([,key])=>rule[key]).map(([label,key])=>h("small",{key,style:{display:"block"}},label+" · "+rule[key])),
+          rule.few_shot&&h("p",null,rule.few_shot.source_text+" → "+rule.few_shot.target_text))));
       }
       return h("details",null,h("summary",null,"版本历史 · "+history.length),
         !history.length&&h("p",null,"暂无历史版本"),
         ...history.map(r=>h("div",{key:r.version},button("v"+r.version+" · "+r.reason,()=>open(r.version),busy||reading),
-          version===r.version&&h("div",null,data?data.length?data.map(rule=>h("p",{key:rule.id},rule.text)):h("small",null,"该版本没有规范"):h("small",null,"正在读取…")))),
+          version===r.version&&h("div",null,!data?h("small",null,"正在读取…"):data.comparison?
+            h(R.Fragment,null,changed("整理前",data.comparison.before),changed("整理后",data.comparison.after)):
+            data.rules.length?data.rules.map(rule=>h("p",{key:rule.id},rule.text)):h("small",null,"该版本没有规范")))),
         !!history.length&&button("恢复上一版",restore,busy),error&&h("p",{role:"alert"},error));
     }
     function Manage({rpc,sessionId,pickLegacyFolder}){
@@ -267,6 +296,8 @@ window.__ModuleLoader__.load({
           h("h3",null,"审校规范 · v"+memory.version),!memory.rules.length&&h("p",null,"暂无规范。可从旧版项目导入，也可在审校报告中忽略误报并说明原因。"),
           h(LegacyImport,{call,refresh:load,sessionId,existing:memory.rules,disabled:busy||!!draft,pickFolder:pickLegacyFolder}),
           working&&h("p",{role:"status"},"正在根据反馈更新规范…"),
+          h(PendingQuestions,{questions:memory.questions,enabled:memory.options.learning_enabled,call,
+            completed:()=>notifyLearning(sessionId)}),
           ...(draft||memory.rules).map(rule=>h("article",{key:rule.id},h("small",null,[rule.active?"使用中":"候选",rule.manual_edited?"手动编辑":""].filter(Boolean).join(" · ")),
             draft?h(R.Fragment,null,field("规范",area(rule.text,x=>edit(rule.id,{text:x}))),
               field("案例原文",input(rule.few_shot?.source_text||"",x=>edit(rule.id,{few_shot:{...rule.few_shot,source_text:x}}))),

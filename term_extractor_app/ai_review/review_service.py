@@ -317,7 +317,7 @@ def get_review_results(task_id: str, limit: int | None = 20) -> list[dict[str, A
             SELECT r.*, i.source_text, i.target_text, i.source_file, i.sheet_name,
                    i.segment_id, i.row_number,
                    COALESCE(f.matched_words, '') AS matched_words
-            FROM review_results r
+            FROM review_resolved_results r
             JOIN file_items i ON i.id = r.item_id
             LEFT JOIN forbidden_results f ON f.task_id = r.task_id AND f.item_id = r.item_id
             WHERE r.task_id = ?
@@ -326,13 +326,7 @@ def get_review_results(task_id: str, limit: int | None = 20) -> list[dict[str, A
             """,
             params,
         ).fetchall()
-    results = [_result_to_dict(row) for row in rows]
-    with get_connection() as conn:
-        feedback = {r['result_id']: dict(r) for r in conn.execute(
-            'SELECT result_id, decision, reason FROM review_feedback WHERE task_id=?', (task_id,)).fetchall()}
-    for result in results:
-        result['feedback'] = feedback.get(result['id'])
-    return results
+    return [_result_to_dict(row) for row in rows]
 
 
 def get_review_issue_results(task_id: str) -> list[dict[str, Any]]:
@@ -437,7 +431,7 @@ def get_review_result_detail(task_id: str, result_id: str) -> dict[str, Any] | N
             SELECT r.*, i.source_text, i.target_text, i.source_file, i.sheet_name,
                    i.segment_id, i.row_number,
                    COALESCE(f.matched_words, '') AS matched_words
-            FROM review_results r
+            FROM review_resolved_results r
             JOIN file_items i ON i.id = r.item_id
             LEFT JOIN forbidden_results f ON f.task_id = r.task_id AND f.item_id = r.item_id
             WHERE r.task_id = ? AND r.id = ?
@@ -446,11 +440,7 @@ def get_review_result_detail(task_id: str, result_id: str) -> dict[str, Any] | N
         ).fetchone()
     if not row:
         return None
-    result = _result_to_dict(row)
-    with get_connection() as conn:
-        feedback = conn.execute('SELECT decision, reason FROM review_feedback WHERE result_id=?', (result_id,)).fetchone()
-    result['feedback'] = dict(feedback) if feedback else None
-    return result
+    return _result_to_dict(row)
 
 
 def _review_result_has_issue(item: dict[str, Any], config: dict[str, Any]) -> bool:
@@ -1904,7 +1894,14 @@ def _result_to_dict(row: Any) -> dict[str, Any]:
     label, detail = verification_display(verification, bool(row['has_issue']))
     if row['status'] == 'failed' or row['has_issue'] is None:
         label, detail = '', ''
+    decision = row["feedback_decision"]
+    # Previously released clients cleared the result row on ignore. Their feedback
+    # snapshot still contains the original model judgment.
+    original = loads_json(row["feedback_original_json"], {}) if decision == "disagree" else {}
     return {
+        "feedback": {"result_id": row["id"], "decision": decision, "reason": row["feedback_reason"]} if decision else None,
+        **({"original_judgment": {k: original.get(k) for k in ("has_issue", "issue_type", "issue", "suggestion")},
+            "original_issue": original.get("issue", "")} if original else {}),
         "id": row["id"],
         "item_id": row["item_id"],
         "status": row["status"],

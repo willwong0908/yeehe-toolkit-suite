@@ -203,10 +203,15 @@ window.__ModuleLoader__.load({
         (guide.learned||[]).some(r=>r.source==='记忆库确认稿')&&h('details',{className:'ytp-disclosure'},h('summary',null,'记忆库学习记录'),
           ...guide.learned.filter(r=>r.source==='记忆库确认稿').map(r=>h('div',{key:r.id,className:'ytp-style-change'},h('strong',null,r.text),
             ...r.evidence.map(e=>h('small',{key:e.id},e.library+' · '+e.source+'　'+e.before+' → '+e.after)),
-            button('撤回这条偏好',()=>run('editGuide',{guide:{text:text.split('\n').filter(line=>line!==r.text).join('\n')}}),{disabled:busy})))),
+            button('撤回这条偏好',()=>run('editGuide',{guide:{text:text.split('\n').filter(line=>line!==r.text).join('\n')},baseText:text}),{disabled:busy})))),
         (guide.learned||[]).some(r=>r.source==='用户对话')&&h('details',{className:'ytp-disclosure'},h('summary',null,'对话学习记录'),
           ...guide.learned.filter(r=>r.source==='用户对话').map(r=>h('div',{key:r.id,className:'ytp-style-change'},h('strong',null,r.text),h('small',null,'依据：'+r.quote),
-            button('撤回这条偏好',()=>run('editGuide',{guide:{text:text.split('\n').filter(line=>line!==r.text).join('\n')}}),{disabled:busy})))),
+            button('撤回这条偏好',()=>run('editGuide',{guide:{text:text.split('\n').filter(line=>line!==r.text).join('\n')},baseText:text}),{disabled:busy})))),
+        guide.learned.some(r=>r.members?.length)&&h('details',{className:'ytp-disclosure'},h('summary',null,'已合并的风格偏好'),
+          ...guide.learned.filter(r=>r.members?.length).map(r=>h('div',{key:r.id,className:'ytp-style-change'},
+            h('strong',null,r.text),...r.members.map(m=>h('div',{key:m.id},h('small',null,m.source+' · '+m.text),
+              m.quote&&p(m.quote),...(m.evidence||[]).map(e=>h('small',{key:e.id},e.library+' · '+e.source+'　'+e.before+' → '+e.after)))),
+            button('恢复这组原始偏好',()=>run('expandStyleGroup',{id:r.id}),{disabled:busy})))),
         h(OptimizationDetails,{result:guide.lastOptimization,learned:guide.learned,libraries:doc.resources.tm}),
         doc.demo&&(!doc.state.historySeeded?actions(button("载入上次译文与确认稿",()=>run("seedHistory"),{disabled:busy})):
           el("small","ytp-muted","已载入上次译文与确认稿")))
@@ -214,11 +219,12 @@ window.__ModuleLoader__.load({
     function GuideEdit({ctx,sessionId,close}) {
       const {doc,error,busy,run}=useDocument(ctx,sessionId,false)
       const [draft,setDraft]=useState(null)
+      const baseText=useRef(null)
       const text=doc?.effectiveStyle ?? doc?.state.guide.text ?? ""
-      useEffect(()=>{if(doc&&draft===null)setDraft(text)},[doc,draft,text])
+      useEffect(()=>{if(doc&&draft===null){baseText.current=text;setDraft(text)}},[doc,draft,text])
       function save(){
         if(draft===text){close();return}
-        run("editGuide",{guide:{text:draft}},next=>{close();navigate(sessionId,"guide",next)})
+        run("editGuide",{guide:{text:draft},baseText:baseText.current},next=>{close();navigate(sessionId,"guide",next)})
       }
       return h("aside",{"data-guide-editor":"",className:"ytp-root ytp-editor"},h("style",null,css+extras+guideCss),
         el("div","ytp-dialog-header",h("h2",null,"编辑风格指南"),button("关闭",close,{className:"ytp-close"})),

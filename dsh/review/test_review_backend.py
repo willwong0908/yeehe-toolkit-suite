@@ -327,6 +327,17 @@ def test_agent_and_legacy_feedback(tmp_path):
             if a.call("memory")["questions"]:break
             time.sleep(.08)
         assert a.call("memory")["questions"]
+        activity=a.call("learningActivity",taskId=en)
+        assert activity["questions"] and activity["latest"]["status"]=="needs_input"
+        other=next(t["task_id"] for t in links if t["task_id"]!=en)
+        assert not a.call("learningActivity",taskId=other)["questions"]
+        ignored=a.call("report",taskId=en,kind="ignored")
+        assert ignored["counts"]=={"clean":2} and ignored["filteredTotal"]==1
+        original=ignored["rows"][0]["original_judgment"]
+        assert original["issue_type"]==row["issue_type"] and original["suggestion"]==row["suggestion"]
+        database=next((tmp_path/"user/YeeheToolkit/DshReview").glob("*/output/ai_review/data/app.sqlite3"))
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT has_issue,issue_type,suggestion FROM review_results WHERE id=?",(row["id"],)).fetchone()==(1,row["issue_type"],row["suggestion"])
         book=load_workbook(feedback)
         sheet=book["审校结果"]
         reason=next(cell.column for cell in sheet[1] if cell.value=="reason")
@@ -377,6 +388,28 @@ def test_agent_and_legacy_feedback(tmp_path):
         assert {Path(item["directory"]) for item in choices}=={official,local}
         assert c.call("memory")["rules"]==[]
     finally:c.close()
+
+
+def test_compaction_history_shows_the_correct_pair_even_after_later_edits(tmp_path):
+    ws=tmp_path/"project"
+    ws.mkdir()
+    worker=Worker(tmp_path,ws,"compact-history")
+    try:
+        assert worker.call("memory")["version"]==0
+        database=next((tmp_path/"user/YeeheToolkit/DshReview").glob("*/output/ai_review/data/app.sqlite3"))
+        original=[{"id":"a","text":"主界面的领奖按钮用 Claim","active":True},
+                  {"id":"b","text":"背包的领奖按钮用 Claim","active":True}]
+        merged=[{**original[0],"text":"主界面和背包的领奖按钮用 Claim"}]
+        with sqlite3.connect(database) as db:
+            sid=db.execute("SELECT value FROM dsh_meta WHERE key='session'").fetchone()[0]
+            db.execute("INSERT INTO review_memory_history VALUES(?,?,?,?,?)",(sid,1,json.dumps(original),"自动整理前（2 → 1 条）","now"))
+            db.execute("INSERT INTO review_memory VALUES(?,?,?,?)",(sid,2,json.dumps(merged),"now"))
+        expected={"before":original,"after":merged}
+        assert worker.call("memoryRevision",version=1)["comparison"]==expected
+        worker.call("editMemory",version=2,edits=[{"id":"a","text":"手改的新要求"}])
+        assert worker.call("memoryRevision",version=1)["comparison"]==expected
+    finally:
+        worker.close()
 
 
 def test_selective_legacy_rules(tmp_path,monkeypatch):

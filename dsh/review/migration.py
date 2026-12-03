@@ -197,7 +197,7 @@ def import_project(value, selected, current):
         for table in ("review_sessions", "review_messages", "review_session_events"):
             db.execute(f"DELETE FROM {table} WHERE {('id' if table=='review_sessions' else 'session_id')}=?", (current,))
         copy("review_sessions", "id=?")
-        for table in ("review_memory","review_memory_history","review_feedback","review_learning_events","review_learning_questions",
+        for table in ("review_memory","review_memory_history","review_compaction_baseline","review_feedback","review_learning_events","review_learning_questions",
                       "review_session_cache","review_messages","review_attachments","workspace_runs","workspace_questions",
                       "review_session_tasks","review_session_events"):
             copy(table, "session_id=?")
