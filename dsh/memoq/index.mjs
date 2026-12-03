@@ -15,6 +15,7 @@ const operations={
   documents:['query','language','role','user','dueDate','unfinished','offset','limit'],
   changeDeadline:['documentIds','role','deadline'],catalog:['kind','query','offset','limit'],
   bindResources:['source','target','tb','tm'],tbSearch:['source','target','query'],tmLookup:['source','target','texts'],
+  apiRequest:['service','method','path','query','body'],
 }
 
 function bridge(){
@@ -65,15 +66,15 @@ function general(ctx,session){
 export function apply(ctx){
   ctx.effect(() => ctx.yeeheWorkbench.registerHelp('操作 memoQ',
     '在通用对话中咨询。实际访问公司项目时，先在「设置 → memoQ 账号」登录。',
-    '介绍 memoQ 时覆盖项目跟进、资源维护和文件交付。当前对话插件可绑定项目，查文档进度、负责人、交期、术语与历史译文，经确认修改指定角色的文档交期。也能指导用户按项目指定的过滤器和列设置导入或重新导入文件，更新 TM 中的原译文对与 TB 中的术语条目，并从 memoQ 导出原格式译稿用于交付；需要双语核对稿时可导出双语表。后面这些操作在 memoQ 中完成，当前插件没有相应的写入、导入或导出指令。仅咨询功能时无需登录或查询账号。', {inGeneralChat:true}),
+    '介绍 memoQ 时覆盖项目跟进、资源维护和文件交付，包括按项目要求导入或重新导入文档、维护 TM/TB、导出原格式或双语核对稿。实际执行根据当前账号权限、可用接口与文件下载方式核实，成功须以结果为准。仅咨询功能时无需登录或查询账号。', {inGeneralChat:true}),
     'memoQ 使用说明')
   const worker=bridge()
   ctx.on('dispose',()=>worker.close())
-  const skill={name:skillName,provider:skillName,source:'bundled',description:'公司 memoQ 项目、进度、交期和资源查询。',
+  const skill={name:skillName,provider:skillName,source:'bundled',description:'公司 memoQ 项目、文档、术语库和记忆库操作。',
     invocation:{modelInvocable:true,userInvocable:true},resourceBase:{kind:'directory',path:fileURLToPath(new URL('./skills/yeehe-memoq/',import.meta.url))}}
   ctx.skills.registerProvider(()=>({name:skillName,list:async()=>[{...skill,rank:BUNDLED_SKILL_RANK,locator:skillFile}],
     get:async()=>({...skill,content:await readFile(skillFile,'utf8')})}))
-  ctx.tools.register(defineTool({name:'yeehe_memoq',description:'用当前公司账号操作 memoQ。可查项目、进度、交期和术语记忆，按角色更改指定文档的交期。参数示例见 yeehe-memoq。',
+  ctx.tools.register(defineTool({name:'yeehe_memoq',description:'用当前公司账号操作 memoQ。除常用操作外，apiRequest 可按 yeehe-memoq 技能调用公司 memoQ 接口。',
     parameters:{op:{type:'string',required:true,enum:Object.keys(operations)},
       args:{type:'object',properties:{},additionalProperties:true,description:Object.entries(operations).map(([op,keys])=>op+'('+keys.join(', ')+')').join('；')}},
     output:{schema:{type:'object',additionalProperties:true},render:(_args,r)=>[{type:'text',text:JSON.stringify(r)}]},
@@ -83,6 +84,17 @@ export function apply(ctx){
       await ctx.yeeheWorkbench.requireKey()
       if(!Object.hasOwn(operations,op)||!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(k=>!operations[op].includes(k)))throw Error('未知 memoQ 操作或参数')
       const call=(op,args,account)=>worker.call({op,args,account,sessionId:session.id})
+      if(op==='apiRequest'){
+        const method=String(args.method||'GET').toUpperCase()
+        const path=String(args.path||'')
+        const readPost=method==='POST' && /\/(?:search|lookupsegments|lookupterms|concordance|comments)$/i.test(path)
+        if(method!=='GET' && !readPost){
+          if(ctx.sandboxPolicy.resolve({session}).mode==='read-only')throw Error('当前对话处于只读模式')
+          if(!await ctx.yeeheWorkbench.confirmAction(exec,'向 memoQ 执行 '+method+' '+path+'？',{requiresWrite:true}))return {cancelled:true}
+        }
+        exec.signal?.throwIfAborted()
+        return call(op,args)
+      }
       if(!['bindProject','bindResources','changeDeadline'].includes(op))return call(op,args)
       if(op==='changeDeadline'&&ctx.sandboxPolicy.resolve({session}).mode==='read-only')throw Error('当前对话处于只读模式')
       if(op==='bindProject'){

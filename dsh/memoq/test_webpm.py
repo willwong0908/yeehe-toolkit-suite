@@ -20,6 +20,40 @@ PROJECT = {"id": P, "name": "模拟项目"}
 DEADLINE = "2026-12-02T18:00"
 
 
+def test_native_resources_api_uses_saved_session_without_retrying_writes():
+    requests = []
+    def handle(req):
+        requests.append(req)
+        assert req.headers["Authorization"] == "MQS-API fixture-token"
+        if req.method == "POST":
+            return httpx.Response(401, json={"message":"expired"})
+        return httpx.Response(200, json={"Id":17, "TargetSegment":"<seg>old</seg>"})
+    service = backend.Service()
+    service.mqs = backend.mq.MemoQClient({"username":"fixture","password":"fixture","base_url":"https://example.invalid"})
+    service.mqs.client.close()
+    service.mqs.client = httpx.Client(transport=httpx.MockTransport(handle))
+    service.mqs.token = "fixture-token"
+    path = "/tms/" + P + "/entries/17"
+    result = service.api_request({"service":"resources","method":"GET","path":path})
+    assert result["data"]["Id"] == 17
+    with pytest.raises(ValueError, match="HTTP 401"):
+        service.api_request({"service":"resources","method":"POST","path":path+"/update",
+                             "body":{"TargetSegment":"<seg>new</seg>"}})
+    assert len(requests) == 2
+    with pytest.raises(ValueError, match="相对路径"):
+        service.api_request({"service":"resources","path":"/../auth/login"})
+    service.mqs.close()
+
+
+def test_native_webpm_request_uses_authenticated_company_session(server):
+    web, state = server
+    service = backend.Service()
+    service.web = web
+    result = service.api_request({"service":"webpm","path":"/projects/"+P+"/translations"})
+    assert A in result["data"]["documents"]
+    assert state["logins"] == 1
+
+
 @pytest.fixture
 def server():
     state = {"writes": [], "gets": 0, "logins": 0, "fail": "", "timeout": False}

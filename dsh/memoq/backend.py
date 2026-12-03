@@ -1,6 +1,7 @@
 """Private line-oriented bridge. The desktop owns credentials and project bindings."""
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -63,6 +64,51 @@ class Service:
                 selected[kind].append({"id": key, "name": library["name"]})
         return selected
 
+    def api_request(self, args):
+        service = args.get("service")
+        method = str(args.get("method") or "GET").upper()
+        path = args.get("path")
+        if service not in ("resources", "webpm", "editor") or method not in ("GET", "POST", "PUT", "DELETE"):
+            raise ValueError("请选择有效的 memoQ 接口和请求方法")
+        if (not isinstance(path, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", path)
+                or any(part in (".", "..") for part in path.split("/"))
+                or path.lower().startswith(("/auth/", "/account/"))):
+            raise ValueError("请使用 memoQ 接口的相对路径，查询参数单独传入")
+        query = args.get("query") or {}
+        if not isinstance(query, dict) or len(query) > 30:
+            raise ValueError("查询参数格式无效")
+        kwargs = {"params": query}
+        if "body" in args:
+            kwargs["json"] = args["body"]
+        if service == "resources":
+            if not self.mqs.token:
+                self.mqs.login()
+            url = self.mqs.base_url + "/memoqserverhttpapi/v1" + path
+            def request():
+                return self.mqs.client.request(method, url, headers={"Authorization": "MQS-API " + self.mqs.token}, **kwargs)
+            response = request()
+            if response.status_code == 401 and method == "GET":
+                self.mqs.login()
+                response = request()
+            if response.status_code >= 400:
+                raise ValueError(f"memoQ Resources API 请求失败（HTTP {response.status_code}）")
+        elif service == "webpm":
+            response = self.web.request(method, path.lstrip("/"), **kwargs)
+        else:
+            if not self.web.logged_in:
+                self.web.login()
+            response = self.web.client.request(method, "editor/api/" + path.lstrip("/"), **kwargs)
+            if response.status_code == 401 and method == "GET":
+                self.web.login()
+                response = self.web.client.request(method, "editor/api/" + path.lstrip("/"), **kwargs)
+            self.web.check(response)
+        if not response.content:
+            return {"status": response.status_code, "data": None}
+        try:
+            return {"status": response.status_code, "data": response.json()}
+        except ValueError:
+            raise ValueError("接口返回了非 JSON 内容，需要使用对应的文件下载方式")
+
     def dispatch(self, req):
         op = req["op"]
         a = req.get("args", {})
@@ -105,6 +151,8 @@ class Service:
             if op == "projects":
                 needle = a.get("query","").casefold()
                 return page([p for p in self.web.projects() if needle in p["name"].casefold()], a)
+            if op == "apiRequest":
+                return self.api_request(a)
             if op == "projectPlan":
                 match = next((p for p in self.web.projects() if p["id"] == guid(a["projectId"])), None)
                 if not match:
