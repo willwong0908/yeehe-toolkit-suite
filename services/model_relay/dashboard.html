@@ -24,6 +24,7 @@
     .summary span,.bar small,.stamp,.note{color:var(--muted);font-size:13px}
     .summary strong{display:block;font-size:28px}.summary div:first-child strong{font-size:34px}
     #monitor-frame{display:block;width:100%;height:calc(100vh - 185px);min-height:420px;background:white;border:1px solid var(--edge);border-radius:12px}
+    .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:12px;margin:16px 0}.fields label{display:grid;gap:4px}select{font:inherit;color:inherit;padding:6px;background:white;border:1px solid var(--edge);border-radius:5px}.picker-list{max-height:42vh;overflow:auto}.picker-list input[type=number]{width:80px}article+article{margin-top:12px}
     .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;margin-top:9px}
     th,td{text-align:right;padding:12px 9px;border-bottom:1px solid #e5e8e1}
     th{font-size:12px;font-weight:550;color:var(--muted)}th:first-child,td:first-child{text-align:left;padding-left:0}
@@ -42,7 +43,7 @@
   <div class="head"><h1 id="view-title">用量与费用</h1><label id="date-label">北京时间 <input type="date" id="day"></label></div>
   <nav aria-label="管理视图">
     <button aria-controls="monitor" id="monitor-tab" aria-pressed="false">服务器监控</button>
-    <button aria-controls="usage" id="usage-tab" aria-pressed="true">用户用量</button>
+    <button aria-controls="usage" id="usage-tab" aria-pressed="true">用量与费用</button>
     <button aria-controls="models" id="models-tab" aria-pressed="false">模型开放</button>
   </nav>
   <section id="monitor" hidden><iframe title="服务器监控" id="monitor-frame"></iframe></section>
@@ -51,13 +52,20 @@
       <div><span>预估花费</span><strong id="cost">—</strong></div>
       <div><span>总 token</span><strong id="tokens">—</strong></div>
     </div>
-    <article><div class="bar"><h2>每人用量</h2><small id="limit"></small></div>
-      <div class="scroll"><table><thead><tr><th scope="col">姓名</th><th scope="col">总 token</th><th scope="col">预估花费</th><th scope="col">飞书提醒</th></tr></thead><tbody id="users"></tbody></table></div>
+    <article><div class="bar"><h2 id="detail-title">各模型用量</h2><select aria-label="统计维度" id="dimension"><option value="model">按模型</option><option value="user">按人员</option></select><small id="limit"></small></div>
+      <div class="scroll" id="model-table"><table><thead><tr><th>模型</th><th>请求数</th><th>Token</th><th>预估花费</th><th>平均响应</th><th>平均排队</th><th>计时样本</th></tr></thead><tbody id="model-stats"></tbody></table><small>响应时间按成功请求从发出到完整返回计时，历史未计时的请求仅计入用量。</small></div>
+      <div class="scroll" id="user-table" hidden><table><thead><tr><th scope="col">姓名</th><th scope="col">总 token</th><th scope="col">预估花费</th><th scope="col">飞书提醒</th></tr></thead><tbody id="users"></tbody></table></div>
       <p id="pending" class="note" hidden></p>
     </article>
   </section>
   <section id="models" hidden>
-    <article><div class="bar"><h2>模型开放</h2><small>分别设置翻译和审校的可选模型</small></div>
+    <article><div class="bar"><h2>模型来源</h2><button id="add-key" class="reload">配置来源 / 添加 Key</button></div>
+    <div id="editor" hidden><div class="fields"><label>来源<select id="source"></select></label><label>兼容接口基站<input type="url" id="base"></label><label>API Key<input type="password" autocomplete="off" id="source-key"></label></div>
+    <button id="pull" class="reload">拉取模型</button><p class="note" id="source-info" role="status"></p>
+    <div id="picker" hidden><input type="search" id="find-model" placeholder="搜索模型" aria-label="搜索模型">
+    <div class="scroll picker-list"><table><thead><tr><th>模型</th><th>输入 / 输出单价</th><th>AI 翻译</th><th>AI 审校</th></tr></thead><tbody id="picker-body"></tbody></table></div></div>
+    <div class="feedback"><button id="publish" class="reload" disabled>保存并开放</button><button id="cancel-edit" class="reload">取消</button></div></div></article>
+    <article><div class="bar"><h2>已配置模型</h2><small>分别设置翻译和审校的可选模型</small></div>
       <div class="scroll"><table><thead><tr><th scope="col">上游模型</th><th scope="col">费率</th><th scope="col">AI 翻译</th><th scope="col">AI 审校</th></tr></thead><tbody id="catalog"></tbody></table></div>
     </article>
   </section>
@@ -70,7 +78,7 @@ const dateField = el('day');
 const dateFormatter = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
 const currentDay = () => dateFormatter.format(new Date());
 const clock = new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
-const money = new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY',minimumFractionDigits:2,maximumFractionDigits:2});
+const money = new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY',minimumFractionDigits:2,maximumFractionDigits:4});
 function format(number,formatter) {
   if(number == null || number === '' || !Number.isFinite(Number(number))) return '—';
   return formatter.format(Number(number));
@@ -88,17 +96,94 @@ async function api(url,options={}) {
   const response = await fetch(path,{...options,mode:'same-origin',credentials:'same-origin',cache:'no-store',redirect:'error'});
   if(!response.ok) {
     if(response.status===401 || response.status===403) { authFailed=true;throw Error('当前账号未取得管理权限。'); }
-    throw Error('服务返回 HTTP '+response.status+'。');
+    const detail=await response.json().catch(()=>({}));throw Error(typeof detail.detail==='string'?detail.detail:'服务返回 HTTP '+response.status+'。');
   }
   return response.status===204 ? null : response.json();
 }
 function messageRow(table,message) {
   const cell=table.insertRow().insertCell();
-  cell.colSpan=4;cell.textContent=message;
+  cell.colSpan=table.closest("table")?.tHead?.rows[0]?.cells.length||4;cell.textContent=message;
 }
 function textCell(row,value) { const cell=row.insertCell();cell.textContent=value;return cell; }
+let sources=[], discovery=null, discoveryVersion=0;
+function usageView(){
+  const byModel=el('dimension').value==='model';
+  el('user-table').hidden=byModel; el('model-table').hidden=!byModel;
+  el('detail-title').textContent=byModel?'各模型用量':'每人用量';
+}
+el('dimension').onchange=usageView;
+function elapsed(ms){return ms==null?'—':(ms/1000).toLocaleString('zh-CN',{maximumFractionDigits:2})+' 秒'}
+function modelStats(data){
+  const body=el('model-stats');body.replaceChildren();
+  for(const m of data.models||[]){
+    const tr=body.insertRow();
+    for(const value of [m.model,m.requests,format(m.tokens,counts),format(m.estimated_cost,money),elapsed(m.latency_ms),elapsed(m.queue_ms),m.timed])textCell(tr,value);
+  }
+  if(!body.rows.length)messageRow(body,'当天还没有调用。');
+  usageView();
+}
+function invalidate(){discoveryVersion++;discovery=null;el('picker').hidden=true;el('publish').disabled=true;el('pull').disabled=false;el('picker-body').replaceChildren()}
+function sourceChanged(){
+  const source=sources.find(s=>s.id===el('source').value);
+  el('base').value=source?.base||'https://api-slb.rayinai.com/v1';el('source-key').value='';
+  el('source-key').placeholder=source?'留空沿用该基站的 Key':'输入 API Key';
+  invalidate();el('source-info').textContent='';
+}
+el('source').onchange=sourceChanged;
+el('base').oninput=()=>{invalidate();el('source-key').value='';el('source-key').placeholder='请输入该基站的 Key'};
+el('source-key').oninput=invalidate;
+function closeEditor(){invalidate();el('editor').hidden=true;el('source-key').value=''}
+el('add-key').onclick=()=>{
+  const select=el('source');select.replaceChildren(new Option('添加新 Key',''));
+  for(const s of sources)select.add(new Option((s.label||s.id)+' · '+s.base,s.id));
+  el('editor').hidden=false;sourceChanged();select.focus()
+};
+el('cancel-edit').onclick=closeEditor;
+const jsonPost=data=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+function renderPicker(){
+  const body=el('picker-body');body.replaceChildren();
+  const needle=el('find-model').value.trim().toLowerCase();
+  for(const m of discovery.models.filter(m=>m.id.toLowerCase().includes(needle))){
+    const tr=body.insertRow();textCell(tr,m.id);
+    const priceCell=tr.insertCell();
+    if(m.other){priceCell.textContent='已归属 '+m.other}
+    else if(m.priced){priceCell.textContent='已配置'}
+    else{
+      for(const [key,label] of [['input','输入'],['output','输出']]){
+        const n=document.createElement('input');n.type='number';n.min='0';n.step='any';n.placeholder=label;n.setAttribute('aria-label',m.id+' '+label+'单价');n.value=m[key]??'';
+        n.oninput=()=>{m[key]=n.value};priceCell.append(n);
+      }
+    }
+    for(const [key,label] of [['translation','翻译'],['review','审校']]){
+      const b=document.createElement('input');b.type='checkbox';b.disabled=!!m.other;b.checked=m[key];b.setAttribute('aria-label',m.id+' '+label);b.onchange=()=>{m[key]=b.checked};tr.insertCell().append(b)
+    }
+  }
+}
+el('find-model').oninput=()=>{if(discovery)renderPicker()};
+el('pull').onclick=async()=>{
+  invalidate();const version=discoveryVersion;
+  el('pull').disabled=true;el('source-info').textContent='正在拉取…';
+  try{
+    const result=await api('/admin/discover',jsonPost({source:el('source').value||null,base:el('base').value,key:el('source-key').value}));
+    if(version!==discoveryVersion)return;
+    discovery=result;el('find-model').value='';el('picker').hidden=false;renderPicker();
+    el('source-info').textContent='共 '+result.models.length+' 个模型。新模型的单价单位为人民币 / 百万 token。';el('publish').disabled=false;
+  }catch(e){if(version===discoveryVersion)el('source-info').textContent=e.message}
+  finally{if(version===discoveryVersion)el('pull').disabled=false}
+};
+el('publish').onclick=async()=>{
+  if(!discovery)return;
+  const selected=discovery.models.filter(m=>!m.other&&(m.translation||m.review));
+  if(!selected.length){el('source-info').textContent='请至少选一个要开放的模型。';return}
+  if(selected.some(m=>!m.priced&&!(Number(m.input)>0&&Number(m.output)>0))){el('source-info').textContent='请补齐所选模型的输入和输出单价。';return}
+  const choices=selected.map(m=>({id:m.id,translation:m.translation,review:m.review,...(m.priced?{}:{input:Number(m.input),output:Number(m.output)})}));
+  el('publish').disabled=true;
+  try{await api('/admin/publish',jsonPost({ticket:discovery.ticket,models:choices}));closeEditor();await refresh()}
+  catch(e){el('source-info').textContent=e.message;el('publish').disabled=false}
+};
 function showUsage(data) {
   if(data.day!==dateField.value || data.currency!=='CNY' || !Array.isArray(data.users)) throw Error('用量回执格式异常。');
+  modelStats(data);
   el('cost').textContent=format(data.estimated_cost,money);
   el('tokens').textContent=format(data.tokens,counts);
   el('limit').textContent='每人每天超过 '+format(data.limit,money)+' 时提醒';
@@ -146,6 +231,7 @@ function makeSwitch(row,model,key,label) {
 }
 function showModels(data) {
   if(!Array.isArray(data.data))throw Error('模型列表回执格式异常。');
+  sources=data.sources||[];
   const tbody=el('catalog');tbody.replaceChildren();
   for(const model of data.data) {
     const row=tbody.insertRow();
@@ -181,7 +267,7 @@ function selectView(name) {
 }
 function clearDay() {
   for(const id of ['tokens','cost'])el(id).textContent='—';
-  el('users').replaceChildren();el('pending').hidden=true;
+  el('model-stats').replaceChildren();el('users').replaceChildren();el('pending').hidden=true;
 }
 dateField.onchange=()=>{if(!dateField.value || !dateField.validity.valid)dateField.value=currentDay();clearDay();status('正在读取…');refresh();};
 el('monitor-tab').onclick=()=>selectView('monitor');

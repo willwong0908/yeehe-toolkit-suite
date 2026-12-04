@@ -794,11 +794,20 @@ window.__ModuleLoader__.load({
       const [managed,setManaged]=useState(null),[reload,setReload]=useState(0);
       useEffect(()=>{
         if(pane!=="model"||!["translate","review"].includes(project?.module))return;
-        let active=true;
-        api.action("managedModels",{sessionId,module:project.module}).then(ids=>{
-          if(active)setManaged({sessionId,ids});
-        }).catch(e=>{if(active)setManaged({sessionId,ids:[],error:e.message})});
-        return ()=>{active=false};
+        let active=true, pending=false;
+        async function refresh(){
+          if(!active||pending||document.hidden)return;
+          pending=true;
+          try{
+            const ids=await api.action("managedModels",{sessionId,module:project.module});
+            if(active)setManaged({sessionId,ids});
+          }catch(e){if(active)setManaged({sessionId,ids:[],error:e.message})}
+          finally{pending=false}
+        }
+        void refresh();
+        const timer=setInterval(refresh,5000);
+        document.addEventListener("visibilitychange",refresh);
+        return ()=>{active=false;clearInterval(timer);document.removeEventListener("visibilitychange",refresh)};
       },[pane,sessionId,project?.module,api,reload]);
       const remote=managed?.sessionId===sessionId?managed:null;
       const groups=remote?.ids.length?[{id:"yeehe-managed",name:"公司提供",models:remote.ids.map(id=>({id,name:managedNames[id]||id}))},...nativeGroups]:nativeGroups;

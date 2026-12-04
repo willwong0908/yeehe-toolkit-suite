@@ -62,6 +62,10 @@ class Ledger:
               model TEXT PRIMARY KEY,translation INTEGER NOT NULL,review INTEGER NOT NULL);
             """)
             c.execute("BEGIN IMMEDIATE")
+            call_columns={row["name"] for row in c.execute("PRAGMA table_info(calls)")}
+            for name in ("latency_ms","queue_ms"):
+                if name not in call_columns:
+                    c.execute(f"ALTER TABLE calls ADD COLUMN {name} INTEGER")
             columns = {row["name"] for row in c.execute("PRAGMA table_info(alerts)")}
             for name in ("message_id", "recipient_id"):
                 if name not in columns:
@@ -94,11 +98,11 @@ class Ledger:
                       (rid, day, uid, name, model, purpose))
         return rid
 
-    def settle(self, rid, tokens, amount, state="done"):
+    def settle(self, rid, tokens, amount, state="done", *, latency_ms=None, queue_ms=None):
         with self.db() as c:
             c.execute("BEGIN IMMEDIATE")
-            if not c.execute("UPDATE calls SET state=?,tokens=?,amount=? WHERE id=? AND state='pending'",
-                             (state,tokens,amount,rid)).rowcount:
+            if not c.execute("UPDATE calls SET state=?,tokens=?,amount=?,latency_ms=?,queue_ms=? WHERE id=? AND state='pending'",
+                             (state,tokens,amount,latency_ms,queue_ms,rid)).rowcount:
                 return
             row = c.execute("SELECT day,uid,name FROM calls WHERE id=?", (rid,)).fetchone()
             total = c.execute("SELECT SUM(amount) FROM calls WHERE day=? AND uid=?",(row[0],row[1])).fetchone()[0]
@@ -115,8 +119,12 @@ class Ledger:
               FROM calls c LEFT JOIN alerts a ON c.uid=a.uid AND c.day=a.day
               WHERE c.day=? GROUP BY c.uid ORDER BY SUM(c.amount) DESC
             """,(day,)).fetchall()
+            models = [dict(r) for r in c.execute("""
+                SELECT model,COUNT(*) AS requests,SUM(tokens) AS tokens,SUM(amount)/1000000.0 AS estimated_cost,
+                       COUNT(latency_ms) AS timed,AVG(latency_ms) AS latency_ms,AVG(queue_ms) AS queue_ms
+                FROM calls WHERE day=? GROUP BY model ORDER BY SUM(amount) DESC,model""",(day,))]
         users = [dict(r) for r in rows]
-        return dict(day=day,currency="CNY",limit=100,users=users,tokens=sum(r["tokens"] for r in users),
+        return dict(day=day,currency="CNY",limit=100,users=users,models=models,tokens=sum(r["tokens"] for r in users),
                     estimated_cost=round(sum(r["estimated_cost"] for r in users),6))
 
     def switches(self):

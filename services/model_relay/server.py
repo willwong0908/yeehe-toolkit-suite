@@ -18,11 +18,12 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from .ledger import Ledger, price, today
+from .catalog import Catalog
 
 PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI",
              "gpt-6.1-terra":"GPT","gpt-6.2-sol":"GPT","claude-sonnet-5-5":"CLAUDE"}
 PURPOSES = {"translation","review"}
-UPSTREAM = "https://api-slb.rayinai.com/v1/chat/completions"
+
 
 
 def digest(key, text):
@@ -104,6 +105,7 @@ def create_app():
     if not feishu["FEISHU_OWNER_OPEN_ID"].startswith("ou_"):
         raise ValueError("需要配置负责人的飞书 open_id")
     db = Ledger(os.environ["RELAY_DB"])
+    registry = Catalog(db, PROVIDERS, cfg["rates"])
     locks = {u["id"]:asyncio.Lock() for u in cfg["users"].values()}
 
     async def alerts(client):
@@ -135,6 +137,8 @@ def create_app():
 
     async def administrator(req):
         # Validate against the monitor itself so its password rotation takes effect immediately.
+        if req.method in {"PUT","POST"} and req.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":
+            raise HTTPException(415,"管理写操作需要 JSON")
         auth=req.headers.get("authorization","")
         if auth.lower().startswith("basic "):
             try:
@@ -158,10 +162,21 @@ def create_app():
                 return cfg["users"][fp]
         raise HTTPException(401,"网关会话无效")
 
-    def models():
-        flags=db.switches()
-        return [dict(id=m,priced=m in cfg["rates"],configured=bool(os.getenv("RAYIN_"+p+"_KEY")),
-                     **flags.get(m,{"translation":False,"review":False})) for m,p in PROVIDERS.items()]
+    @app.post("/admin/discover")
+    async def discover(req:Request):
+        await administrator(req)
+        body=await req.json()
+        if not isinstance(body,dict):
+            raise HTTPException(400,"来源配置无效")
+        return await registry.discover(body,app.state.http)
+
+    @app.post("/admin/publish")
+    async def publish_models(req:Request):
+        await administrator(req)
+        body=await req.json()
+        if not isinstance(body,dict):
+            raise HTTPException(400,"模型配置无效")
+        return registry.publish(body)
 
     @app.post("/v1/session")
     async def session(req:Request):
@@ -176,7 +191,7 @@ def create_app():
         user(req)
         if purpose not in PURPOSES:
             raise HTTPException(400,"用途无效")
-        return {"object":"list","data":[{"id":m["id"],"object":"model"} for m in models()
+        return {"object":"list","data":[{"id":m["id"],"object":"model"} for m in registry.models()
                     if m[purpose] and m["priced"] and m["configured"]]}
 
     @app.get("/admin")
@@ -188,17 +203,21 @@ def create_app():
     @app.get("/admin/models")
     async def catalog(req:Request):
         await administrator(req)
-        return {"data":models()}
+        return {"data":registry.models(),"sources":registry.sources()}
 
-    @app.put("/admin/models/{model}")
+    @app.put("/admin/models/{model:path}")
     async def update(model:str,req:Request):
         await administrator(req)
         opts=await req.json()
-        if model not in PROVIDERS or not isinstance(opts,dict) or set(opts)!=PURPOSES or any(type(b)!=bool for b in opts.values()):
+        route=registry.get(model)
+        if not route or not isinstance(opts,dict) or set(opts)!=PURPOSES or any(type(b)!=bool for b in opts.values()):
             raise HTTPException(400,"模型或用途无效")
-        if any(opts.values()) and (model not in cfg["rates"] or not os.getenv("RAYIN_"+PROVIDERS[model]+"_KEY")):
+        if any(opts.values()) and (not route["rate"] or not route["key"]):
             raise HTTPException(409,"请先配置模型价格和服务端凭据")
-        db.switch(model,opts["translation"],opts["review"])
+        with db.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT OR REPLACE INTO switches VALUES(?,?,?)",(model,opts["translation"],opts["review"]))
+            c.execute("UPDATE sources SET revision=revision+1 WHERE id=?",(route["source"],))
         return {"id":model,**opts}
 
     @app.get("/admin/usage")
@@ -213,7 +232,7 @@ def create_app():
         if not isinstance(body,dict):
             raise HTTPException(400,"请求格式无效")
         model,purpose=body.get("model"),body.get("purpose")
-        if not isinstance(model,str) or not isinstance(purpose,str) or model not in PROVIDERS or purpose not in PURPOSES or body.get("stream"):
+        if not isinstance(model,str) or not isinstance(purpose,str) or purpose not in PURPOSES or body.get("stream"):
             raise HTTPException(400,"模型、用途或流式配置无效")
         messages=body.get("messages")
         if not isinstance(messages,list) or not messages:
@@ -226,8 +245,11 @@ def create_app():
         if key is not None and not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}",key):
             raise HTTPException(400,"请求编号无效")
         rid=digest(master,"request:"+account["id"]+"\x00"+key) if key else None
+        queued=time.monotonic()
         async with locks[account["id"]]:
-            if not any(m["id"]==model and m[purpose] and m["priced"] and m["configured"] for m in models()):
+            queue_ms=round((time.monotonic()-queued)*1000)
+            route=registry.get(model)
+            if not route or not route[purpose] or not route["rate"] or not route["key"]:
                 raise HTTPException(403,"该模型已停用或未配置费率")
             try:
                 rid=db.begin(account["id"],account["name"],model,purpose,today(),rid)
@@ -238,8 +260,10 @@ def create_app():
             except RuntimeError as exc:
                 raise HTTPException(503,str(exc))
             try:
-                resp=await app.state.http.post(UPSTREAM,json=data,headers={
-                    "Authorization":"Bearer "+os.environ["RAYIN_"+PROVIDERS[model]+"_KEY"]})
+                started=time.monotonic()
+                resp=await app.state.http.post(route["base"]+"/chat/completions",json=data,headers={
+                    "Authorization":"Bearer "+route["key"]},follow_redirects=False)
+                latency_ms=round((time.monotonic()-started)*1000)
             except httpx.HTTPError:
                 raise HTTPException(502,"上游请求状态待核对 "+rid)
             if not resp.is_success:
@@ -249,10 +273,10 @@ def create_app():
                 raise HTTPException(502,f"模型服务返回 {resp.status_code}（{rid}）")
             try:
                 result=resp.json()
-                n,cost=price(result["usage"],cfg["rates"][model])
+                n,cost=price(result["usage"],route["rate"])
             except (ValueError,KeyError,TypeError):
                 raise HTTPException(502,"上游未返回可计量用量，须核对 "+rid)
-            db.settle(rid,n,cost)
+            db.settle(rid,n,cost,latency_ms=latency_ms,queue_ms=queue_ms)
             return result
 
     return app
