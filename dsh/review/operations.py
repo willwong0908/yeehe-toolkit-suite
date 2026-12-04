@@ -50,6 +50,7 @@ class ReviewProject:
         self.engine.install()
         with get_connection() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS dsh_chat_inputs(file_id TEXT PRIMARY KEY, stamp TEXT, attachment_id TEXT);
                 CREATE TABLE IF NOT EXISTS dsh_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS dsh_started(run_id TEXT PRIMARY KEY,mode TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS dsh_run_routes(run_id TEXT PRIMARY KEY,signature TEXT NOT NULL);
@@ -528,7 +529,21 @@ class ReviewProject:
         if op == "inspectStaged":
             if a.get("detectFeedback") and a["name"].lower().endswith(".xlsx") and is_feedback_workbook(a["path"]):
                 return {"kind":"feedbackWorkbook","filename":a["name"]}
-            return self.inspect([a["path"]], a["name"], physical=a.get("physical", False))
+            chat_id = a.get("chatFileId")
+            if not chat_id:
+                return self.inspect([a["path"]], a["name"], physical=a.get("physical", False))
+            stat = Path(a["path"]).stat()
+            stamp = json.dumps([a["path"], a["name"], stat.st_size, stat.st_mtime_ns])
+            with get_connection() as db:
+                row = db.execute("SELECT attachment_id FROM dsh_chat_inputs WHERE file_id=? AND stamp=?", (chat_id,stamp)).fetchone()
+            if row:
+                item = store.get_attachment(row[0])
+                if item and item["session_id"] == self.sid and Path(item["stored_path"]).is_file():
+                    return {"files":[{"attachmentId":row[0], **item["manifest"]}]}
+            result = self.inspect([a["path"]], a["name"], physical=True)
+            with get_connection() as db:
+                db.execute("INSERT OR REPLACE INTO dsh_chat_inputs VALUES (?,?,?)",(chat_id,stamp,result["files"][0]["attachmentId"]))
+            return result
         if op == "pendingFiles":
             # Listing a reopened project must not fetch manifests or workbook bytes.
             with get_connection() as db:

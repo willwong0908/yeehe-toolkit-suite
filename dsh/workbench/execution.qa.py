@@ -59,6 +59,41 @@ def translation_batch_fixture(data):
 def exchange(data):
     model = data["model"]
     messages = data.get("messages",[])
+    # Replay the coordinator deterministically; attachment ingestion, tool calls,
+    # project scoping, worker, approvals and exports run through the desktop.
+    probes = {
+        "QA_ATTACHMENT_REVIEW": """
+const {files}=await tools.yeehe_review_attached({});
+const id=files[0].fileId;
+const page=await tools.yeehe_review_readRows({attachmentId:id,limit:2});
+const again=await tools.yeehe_review_attached({fileId:id});
+if(again.files[0].attachmentId!==page.attachmentId)throw Error("Unstable attachment ID");
+const plan=await tools.yeehe_review_prepare({attachments:[id],mappings:[{attachment_id:id,scope:page.sheet||page.sheets[0],source_column_index:1,target_column_index:4,language:"英语",header_row:1,data_start_row:2}],sourceLanguage:"中文",targetLanguages:["英语"]});
+const result=await tools.yeehe_review_start({runId:plan.runId,exportFiles:true});
+console.log(JSON.stringify({state:result.state,reports:result.reports?.map(r=>({processed:r.processed,output:r.file||r.outputPath}))}));
+""",
+        "QA_ATTACHMENT_PREPROCESS": """
+const {files}=await tools.yeehe_preprocess_inspect_source({});
+if(files.length!==1||!files[0].fileId)throw Error("Attachment missing");
+const file=files[0].fileId;
+const page=await tools.yeehe_preprocess_read_rows({file,limit:2});
+const preview=await tools.yeehe_preprocess_preview({file,sheet:page.sheet,column:"B",headerRow:1,dataStartRow:2});
+const job=await tools.yeehe_preprocess_classic_start({mode:"nontrans",files:[{path:file,layouts:{[page.sheet]:{columns:["B"],headerRow:1,dataStartRow:2}}}]});
+console.log(JSON.stringify({task:preview.taskId,total:preview.total,job:job.job,status:job.status}));
+""",
+        "QA_ATTACHMENT_TRIGGER": 'await tools.yeehe_preprocess_read_rows({file:"missing-qa-input.xlsx",limit:1});',
+    }
+    if any(t.get("function",{}).get("name")=="run_code" for t in data.get("tools",[])):
+        user = next((str(m["content"]) for m in reversed(messages) if m["role"]=="user" and any(key in str(m["content"]) for key in probes)),"")
+        for marker,code in probes.items():
+            if marker in user:
+                if messages[-1]["role"]=="tool":
+                    if marker=="QA_ATTACHMENT_TRIGGER":
+                        seen=any("待诊断：" in str(m["content"]) and "yeehe_preprocess_read_rows" in str(m["content"]) for m in messages if m["role"] in ("system","developer"))
+                        return "QA incident observed" if seen else "QA incident absent",None
+                    output=str(messages[-1]["content"])
+                    return (marker+" "+output[-800:]),None
+                return None,code
     batch = translation_batch_fixture(data)
     if batch:
         return json.dumps({"items":[{"id":r["id"], "translation":f"QA {model} {r['id']}"} for r in batch]}),None
@@ -81,6 +116,14 @@ def exchange(data):
         return "模型未收到本轮完整语种",None
     if model=="preprocessor":
         prompt=messages[-1]["content"]
+        if "Items:\n" in prompt and prompt.startswith(("Extract non-translatable","Group these non-translatable")):
+            items=json.loads(prompt.rsplit("Items:\n",1)[1])
+            pattern=r"\{\{[A-Za-z_][A-Za-z_0-9]*\}\}"
+            if prompt.startswith("Extract"):
+                return json.dumps({"items":[{"id":r["id"],"elements":[{"element":e,"element_type":"brace"}
+                    for e in re.findall(pattern,r["text"])]} for r in items]}),None
+            return json.dumps({"rules":[{"covered_ids":[r["id"] for r in items],"name":"template_variables",
+                "pattern":pattern,"empty_pattern":pattern,"element_type":"brace","examples":[r["element"] for r in items[:3]]}]}),None
         try: rows=json.loads(prompt)["rows"]
         except (ValueError, TypeError, KeyError):
             ids=list(dict.fromkeys(re.findall(r'"id"\s*:\s*"([^"]+)"',prompt)))

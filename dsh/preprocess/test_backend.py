@@ -314,3 +314,21 @@ def test_xliff_stream_matches_review_segments(case, version, body):
     result = complete_review(call, call("advance", **args, offset=0, terms=[{"row": 2, "term": "技能"}]))
     with backend.closing(load_workbook(workspace / result["outputFile"], read_only=True)) as out:
         assert list(out["来源"].values)[1][-1] == review[1]["segment_id"]
+
+def test_chat_inputs_use_host_ids_and_preserve_workspace_boundaries(case, tmp_path):
+    workspace, _, call = case
+    blobs = tmp_path / "native-inputs"
+    blobs.mkdir()
+    first, second = blobs / "one", blobs / "two"
+    first.write_text("Text\nAlpha\n", encoding="utf8")
+    second.write_text("Text\nBeta\n", encoding="utf8")
+    refs = [{"id":key,"path":str(blob),"name":"same.csv"} for key,blob in [("one",first),("two",second)]]
+    items = call("inspect_source", _attachments=refs, includeHeaders=False)["files"]
+    assert [v["fileId"] for v in items] == ["one","two"]
+    assert call("read_rows", file="two", _attachments=refs)["rows"][1]["values"] == ["Beta"]
+    pre = call("preview",file="one",column="A",headerRow=1,dataStartRow=2,_attachments=refs)
+    call("confirm",taskId=pre["taskId"],scope="Names")
+    assert call("batch",taskId=pre["taskId"])["rows"][0]["text"] == "Alpha"
+    with pytest.raises(ValueError):
+        call("read_rows",file=str(second))
+    assert not (workspace/"same.csv").exists()

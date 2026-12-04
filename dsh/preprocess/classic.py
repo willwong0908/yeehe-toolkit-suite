@@ -37,21 +37,70 @@ def input_files(path):
                 yield entry
 
 
-def inspect(workspace, value, include_headers=True, selected_paths=None):
-    path = (workspace / value).resolve(strict=True)
-    if not path.is_relative_to(workspace):
-        raise ValueError("请选择项目内的文件或文件夹")
-    paths = input_files(path)
+def attachment_map(request):
+    return {f["id"]: f for f in request.get("_attachments") or []}
+
+
+def attachment_path(item, root):
+    name = Path(item["name"]).name
+    source = Path(item["path"]).resolve(strict=True)
+    suffix = Path(name).suffix.casefold()
+    if suffix not in ALLOWED or not source.is_file():
+        raise ValueError("附件格式不支持，请选择 Excel、CSV 或 XLIFF 文件")
+    if source.suffix.casefold() == suffix:
+        return source
+    # DSH can store a blob under an extensionless name. Readers select their
+    # adapter from the suffix; keep this view in the session's private cache.
+    stamp = source.stat()
+    key = hashlib.sha256(json.dumps([item["id"], str(source), stamp.st_size, stamp.st_mtime_ns]).encode()).hexdigest()
+    folder = root / "inputs" / key
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / ("input" + suffix)
+    if not target.is_file():
+        part = folder / (uuid4().hex + ".tmp")
+        try:
+            try:
+                os.link(source, part)
+            except OSError:
+                shutil.copyfile(source, part)
+            os.replace(part, target)
+        finally:
+            part.unlink(missing_ok=True)
+    return target
+
+
+def inspect(workspace, value, include_headers=True, selected_paths=None, attachments=None, root=None):
+    attachments = attachments or {}
+    entries = []
+    if value in attachments:
+        keys = [value]
+    elif value is None and attachments:
+        keys = list(attachments) if selected_paths is None else [k for k in selected_paths if k in attachments]
+    else:
+        keys = []
+    for key in keys:
+        item = attachments[key]
+        if Path(item["name"]).suffix.casefold() in ALLOWED:
+            entries.append((key, attachment_path(item, root), item["name"]))
+    scan_project = value not in attachments if value is not None else (
+        not attachments or selected_paths is not None and any(k not in attachments for k in selected_paths)
+    )
+    if scan_project:
+        path = (workspace / (value or ".")).resolve(strict=True)
+        if not path.is_relative_to(workspace):
+            raise ValueError("请选择项目内的文件或文件夹")
+        for entry in input_files(path):
+            relative = entry.relative_to(workspace).as_posix()
+            if selected_paths is not None and relative not in selected_paths:
+                continue
+            if not entry.resolve().is_relative_to(workspace):
+                raise ValueError("文件移出了当前项目")
+            entries.append((relative, entry, entry.name))
     files = []
-    for entry in paths:
+    for relative, entry, name in entries:
         suffix = entry.suffix.casefold()
-        if not entry.is_file() or entry.name.startswith("~$") or suffix not in ALLOWED:
+        if not entry.is_file() or name.startswith("~$") or suffix not in ALLOWED:
             continue
-        relative = entry.relative_to(workspace).as_posix()
-        if selected_paths is not None and relative not in selected_paths:
-            continue
-        if not entry.resolve().is_relative_to(workspace):
-            raise ValueError("文件移出了当前项目")
         sheets = {}
         if include_headers and suffix == ".csv":
             with entry.open("rb") as binary:
@@ -68,7 +117,7 @@ def inspect(workspace, value, include_headers=True, selected_paths=None):
             from term_extractor_app.core import read_excel_header_metadata
             meta=read_excel_header_metadata(entry)
             sheets={s:[c["header"] for c in cols] for s,cols in meta["columns_by_sheet"].items()}
-        files.append({"path":relative,"headers":list(dict.fromkeys(h for cols in sheets.values() for h in cols)),
+        files.append({"path":relative,"name":name,**({"fileId":relative} if relative in attachments else {}),"headers":list(dict.fromkeys(h for cols in sheets.values() for h in cols)),
                       "sheets":sheets,"type":"xliff" if suffix in (".xlf",".xliff") else "csv" if suffix==".csv" else "excel"})
     if not files:
         raise ValueError("未找到 Excel、CSV 或 XLIFF 文件")
@@ -76,22 +125,23 @@ def inspect(workspace, value, include_headers=True, selected_paths=None):
     return {"files": files, "fileType": next(iter(types)) if len(types)==1 else "mixed"}
 
 
-def mapped_input(workspace, request):
+def mapped_input(workspace, request, root=None):
     from term_extractor_app.models import TaskInput
     chosen=request.get("files")
     if chosen is not None and (not isinstance(chosen,list) or not chosen):
         raise ValueError("请选择至少一个文件")
     overrides={item["path"]:item for item in chosen or []}
+    attachments = attachment_map(request)
     legacy_headers = not overrides or any("layouts" not in v for v in overrides.values()
-                                          if Path(v["path"]).suffix.lower() not in (".xlf", ".xliff"))
-    discovered = inspect(workspace, request.get("path", "."), include_headers=legacy_headers,
+                                          if Path(attachments.get(v["path"], {}).get("name",v["path"])).suffix.lower() not in (".xlf", ".xliff"))
+    discovered = inspect(workspace, request.get("path"), include_headers=legacy_headers, attachments=attachments, root=root,
                          selected_paths=overrides if chosen is not None else None)
     if set(overrides)-{f["path"] for f in discovered["files"]}:
         raise ValueError("所选文件不属于刚读取的项目路径")
     paths,mappings,layouts=[],{},{}
     for f in discovered["files"]:
         if chosen is not None and f["path"] not in overrides:continue
-        full=str(workspace / f["path"])
+        full=str(attachment_path(attachments[f["path"]],root) if f["path"] in attachments else workspace / f["path"])
         paths.append(full)
         if f["type"]=="xliff":continue
         config=overrides.get(f["path"],{})
@@ -341,7 +391,7 @@ def dispatch(request,workspace,root):
     if op=="resourceCatalog":
         from term_extractor_app.ai_review.memoq_references import main as memoq_references
         return memoq_references({"op":"catalog","kind":"tb"})
-    if op=="inspect_source":return inspect(workspace, request.get("path", "."), request.get("includeHeaders", True))
+    if op=="inspect_source":return inspect(workspace, request.get("path"), request.get("includeHeaders", True), attachments=attachment_map(request), root=root)
     if op=="tag_library":
         from term_extractor_app.nontrans import load_builtin_nontrans_rules
         return {"rules":[rule.to_dict() for rule in load_builtin_nontrans_rules(project_library(root))]}
@@ -363,7 +413,7 @@ def dispatch(request,workspace,root):
     identity=request.get("_identity")
     if not identity or not identity.get("key"):raise ValueError("请先绑定个人 DeepSeek Key")
     route=hashlib.sha256(json.dumps([identity.get(k) for k in ("provider","model","protocol","baseURL")]).encode()).hexdigest()
-    candidate=mapped_input(workspace,request).to_dict() if op=="classic_start" else None
+    candidate=mapped_input(workspace,request,root).to_dict() if op=="classic_start" else None
     read_status(root)
     with closing(db_open(root)) as db,db:
         db.execute("BEGIN IMMEDIATE")

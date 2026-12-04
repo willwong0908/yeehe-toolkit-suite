@@ -19,11 +19,11 @@ const mapping = {type:'object',additionalProperties:false,properties:{attachment
   source_pointer:str,target_pointer:str}}
 const ops = {
   status:['查看当前审校项目的任务和语言、进度、待确认学习问题。',{}],
-  readRows:['按物理行读取当前附件，可指定工作表及翻页。',{attachmentId:req,sheet:str,offset:integer,limit:integer}],
+  readRows:['按物理行读取当前对话附件或已识别的审校附件，可指定工作表及翻页。attachmentId 接受 attached 列表中的 id 或识别后返回的 attachmentId。',{attachmentId:req,sheet:str,offset:integer,limit:integer}],
   inspect:['读取当前工作区文件和附件 ID，表格从第一行开始。',{files:{...strings,required:true}}],
   attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或取得待审文件的 attachmentId 和实际内容。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
   importFeedback:['导入本项目导出并由用户填写 agree/disagree 与理由的审校结果 Excel。用 attached 返回的 fileId；后端核验项目及条目，并按现有自动学习设置处理。',{fileId:req}],
-  prepare:['冻结并预览多语言审校映射和用户本轮要求。表格列索引从 0 开始；非表格可用指针。',{attachments:strings,text:str,
+  prepare:['冻结并预览多语言审校映射和用户本轮要求。attachments 与 mappings 的 attachment_id 可使用本会话附件列表 id 或识别后的 attachmentId。表格列索引从 0 开始；非表格可用指针。',{attachments:strings,text:str,
     mappings:{type:'array',items:mapping},sourceLanguage:str,targetLanguages:strings,requirements:str,template:str,termBase:str,translationMemory:str,remoteBases:strings}],
   start:['启动已核对映射的审校。提供 exportFiles 即执行到完成或交给后台，true 导出 Excel，false 仅返回统计。省略可稍后用 next 推进。用户新消息明确要求继续上次中断任务时，用原 runId 并传 resume:true，从已完成条目后接续。',{runId:req,resume:{type:'boolean'},exportFiles:{type:'boolean'}}],
   next:['使用 start 返回的 runId。本地分批调用所选模型。长任务返回 background 后结束本轮，DSH 会在完成时自动通知。finished 含各语言统计；需要 Excel 时传 exportFiles:true。',{runId:req,exportFiles:{type:'boolean'}}],
@@ -135,7 +135,7 @@ export function apply(ctx) {
     return [
       '当前审校语向（来自聊天框）：'+JSON.stringify({sourceLanguage:r.sourceLanguage||'auto',targetLanguage:r.targetLanguage||'auto'}),
       '以明确选择的语种限定列和任务范围。auto 才需要识别。即使文件包含其他语言，也只审所选语向，不询问是否改做其他语种。自行读各表，按需用 readRows 查看其他位置。向 prepare 传每张待审表的映射，列索引从 0 开始，header_row 为实际表头行或 0，data_start_row 为正文首行（从 1 开始）。',
-      '审校对话中的附件先用 yeehe_review_attached 列出、按 fileId 识别。直接发送已填写的反馈结果表或要求从中学习时，对 kind=feedbackWorkbook 调用 yeehe_review_importFeedback，按返回结果报告；仅要求查看时不提交。普通审校文件继续正常审校。',
+      '审校对话中的附件先用 yeehe_review_attached 列出，再传 fileId 识别；普通文件的 files[0].attachmentId 用于 readRows 和 prepare。readRows 也接受列表中的 id，返回的 attachmentId 可用于 prepare。无需复制附件到工作区。直接发送已填写的反馈结果表或要求从中学习时，对 kind=feedbackWorkbook 调用 yeehe_review_importFeedback，按返回结果报告；仅要求查看时不提交。',
       '后台回执和任务停止通知都不是用户要求。停止或中断后禁止自动重新准备或启动。仅当用户在新消息明示继续时，用 status 查询原 runId，再以 resume:true 继续。'
     ].join('\n')
   }})
@@ -285,14 +285,39 @@ export function apply(ctx) {
         const session=exec.agent?.session
         if (!session?.id) throw new Error('请在审校项目对话中操作。')
         if (!readOnly.has(op) && op!=='interruptRun' && !(op==='attached'&&!args.fileId) && ctx.sandboxPolicy.resolve({session}).mode==='read-only') throw new Error('当前会话处于只读模式。')
+        const resolveAttachment=async id=>{
+          const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(session.id)||[]
+          const file=files.find(f=>f.id===id)
+          if(!file?.path)return id
+          if(ctx.sandboxPolicy.resolve({session}).mode==='read-only')throw Error('识别聊天附件需要写入审校项目，请切换到允许工作区修改的模式。')
+          const inspected=await call(session.id,'inspectStaged',{path:file.path,name:file.name,chatFileId:file.id,detectFeedback:true,physical:true})
+          if(inspected.kind==='feedbackWorkbook')throw Error('这是审校反馈结果表，请使用 yeehe_review_attached 识别后按需要导入反馈。')
+          const attachmentId=inspected.files?.[0]?.attachmentId
+          if(!attachmentId)throw Error('附件识别未返回审校附件 ID，请用 yeehe_review_attached 查看识别结果。')
+          return attachmentId
+        }
         if(op==='attached'){
           await ctx.yeeheWorkbench.requireKey()
           const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(session.id)||[]
-          if(!args.fileId)return {files:files.map(({id,name})=>({id,name}))}
+          if(!args.fileId)return {files:files.map(({id,name})=>({id,fileId:id,name}))}
           const file=files.find(f=>f.id===args.fileId)
           if(!file?.path)throw Error('当前会话找不到此附件，请重新添加。')
-          const inspected=await call(session.id,'inspectStaged',{path:file.path,name:file.name,detectFeedback:!args.asReviewInput,physical:true})
+          const inspected=await call(session.id,'inspectStaged',{path:file.path,name:file.name,chatFileId:file.id,detectFeedback:!args.asReviewInput,physical:true})
           return {...inspected,fileId:file.id}
+        }
+        if(op==='readRows'){
+          const attachmentId=await resolveAttachment(args.attachmentId)
+          if(attachmentId!==args.attachmentId){
+            const rows=await call(session.id,op,{...args,attachmentId},exec.signal)
+            return {...rows,attachmentId}
+          }
+        }
+        if(op==='prepare'){
+          const ids=new Set([...(args.attachments||[]),...(args.mappings||[]).map(mapping=>mapping.attachment_id)])
+          const resolved=new Map()
+          for(const id of ids)resolved.set(id,await resolveAttachment(id))
+          args={...args,...(args.attachments?{attachments:args.attachments.map(id=>resolved.get(id))}:{}),
+            ...(args.mappings?{mappings:args.mappings.map(mapping=>({...mapping,attachment_id:resolved.get(mapping.attachment_id)}))}:{})}
         }
         if(op==='start'){
           const {exportFiles,...startArgs}=args

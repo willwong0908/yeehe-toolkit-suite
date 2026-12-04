@@ -62,6 +62,17 @@ def source_file(workspace, value):
     return path
 
 
+def request_source(request, workspace, directory):
+    value = required_text(request, "file")
+    if request.get("_attachments"):
+        from classic import attachment_map, attachment_path
+        item = attachment_map(request).get(value)
+        if item:
+            return attachment_path(item, directory), item["name"], True
+    path = source_file(workspace, value)
+    return path, path.relative_to(workspace).as_posix(), False
+
+
 PREVIEW_LIMIT = 256
 ID_HEADER = re.compile(r"^(?:(?:text|row|entry|string|segment|行|文本|条目)?[\s_-]*(?:id|key|编号|序号|标识)|no\.?|序号|行号)$", re.I)
 SOURCE_METADATA = re.compile(r"(?:source|target|原文|源文|译文)[\s_-]*(?:id|key|language|locale|length|count|语种|语言|字数|长度|编号|标识)(?:$|[\s_(-])", re.I)
@@ -159,7 +170,7 @@ def file_stamp(path):
 
 
 def preview(request, workspace, directory):
-    path = source_file(workspace, required_text(request, "file"))
+    path, filename, attached = request_source(request, workspace, directory)
     stamp = file_stamp(path)
     with source_rows(path, request.get("sheet")) as (sheets, sheet, rows):
         header_row = request.get("headerRow", 0 if sheet == "XLIFF" and path.suffix.lower() in (".xlf", ".xliff") else 1)
@@ -188,7 +199,7 @@ def preview(request, workspace, directory):
     if file_stamp(path) != stamp:
         raise ValueError("读取期间文件发生了变化，请重新预览")
     task_id = uuid4().hex
-    meta = {"taskId": task_id, "file": path.relative_to(workspace).as_posix(), "sheets": sheets, "sheet": sheet,
+    meta = {"taskId": task_id, "file": filename, "sheets": sheets, "sheet": sheet,
             "columns": columns, "column": get_column_letter(column) if column else "", "columnExamples": examples,
             "scope": "", "total": total, "offset": 0, "status": "preview",
             "samples": samples, "previewLimited": limited, "previewRows": scanned,
@@ -198,6 +209,9 @@ def preview(request, workspace, directory):
     try:
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("CREATE TABLE task (id INTEGER PRIMARY KEY, meta TEXT NOT NULL)")
+            db.execute("CREATE TABLE attachment_source(path TEXT NOT NULL)")
+            if attached:
+                db.execute("INSERT INTO attachment_source VALUES (?)", (str(path),))
             store_meta(db, meta)
         database.replace(database.with_suffix(".sqlite"))
         return meta
@@ -211,7 +225,9 @@ def task_summary(meta):
 
 
 def snapshot(workspace, db, meta):
-    path = source_file(workspace, meta["file"])
+    has_source = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachment_source'").fetchone()
+    saved = db.execute("SELECT path FROM attachment_source").fetchone() if has_source else None
+    path = Path(saved[0]) if saved else source_file(workspace, meta["file"])
     def check_stamp():
         if file_stamp(path) != meta["fileStamp"]:
             raise ValueError("预览后文件已变化，请重新预览再确认范围")
@@ -585,7 +601,7 @@ def dispatch(request):
             return classic.dispatch(request, workspace, directory)
         return learn_from_task(request, directory, classic)
     if op == "read_rows":
-        path = source_file(workspace, required_text(request, "file"))
+        path, _, _ = request_source(request, workspace, directory)
         with source_rows(path, request.get("sheet")) as (sheets, sheet, rows):
             return {"sheets": sheets, "sheet": sheet, **page(rows, request.get("offset", 0), request.get("limit", 20))}
     if op == "preview":

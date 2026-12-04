@@ -54,9 +54,12 @@ function windowsFeedback(_url,{body,signal}) {
   })
 }
 
-export async function reportRepair(repair,{fetchImpl=fetch,signal,
+export async function reportRepair(repair,options) {
+  return sendFeedback(repairFeedbackPayload(repair),options)
+}
+
+export async function sendFeedback({fingerprint,payload},{fetchImpl=fetch,signal,
   connectFallback=process.platform==='win32'&&fetchImpl===fetch?windowsFeedback:fetchImpl}={}) {
-  const {fingerprint,payload}=repairFeedbackPayload(repair)
   const timeout=AbortSignal.timeout(90000)
   const requestSignal=signal?AbortSignal.any([signal,timeout]):timeout
   let response

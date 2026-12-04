@@ -16,6 +16,7 @@
     "help.mjs",
     "sidebar-installs.mjs",
     "plugin-repair.mjs",
+    "plugin-incidents.mjs",
     "interaction.mjs",
     "repair-feedback.mjs",
     "feedback_post.py",

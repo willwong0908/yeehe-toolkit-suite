@@ -8,6 +8,7 @@ import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.m
 import {createActivity} from './activity.mjs'
 import {sidebarInstalls} from './sidebar-installs.mjs'
 import {installHelp} from './help.mjs'
+import {installIncidents} from './plugin-incidents.mjs'
 import {installPluginRepair} from './plugin-repair.mjs'
 import {confirmAction} from './interaction.mjs'
 import {createHash} from 'node:crypto'
@@ -25,6 +26,7 @@ export function apply(ctx) {
     receiveSlots = receive
     scope.effect(() => () => { if (receiveSlots === receive) receiveSlots = undefined })
   })
+  installIncidents(ctx)
   const registerHelp = installHelp(ctx)
   ctx.inject(['sandboxPolicy','approval'],installPluginRepair)
   const activity=createActivity()

@@ -143,7 +143,7 @@ export function apply(ctx) {
   function filePath(ref){return ref.localPath||ctx.get('attachments').fileHostPath(ref)}
   const userTurns=new Map(), currentFiles=new Map()
   ctx.on('llm/stream',async function*(options,next){
-    if(!options.purpose&&(isPreview(options.sessionId)||isReview(options.sessionId))) {
+    if(!options.purpose&&(isPreview(options.sessionId)||isReview(options.sessionId)||ctx.yeeheWorkbench.getProject(options.sessionId)?.module==="preprocess")) {
       const users=options.messages.filter(m=>m.role==='user'&&m.source?.kind==='user')
       let withFiles,files
       for(let index=users.length-1;index>=0;index--){
@@ -425,6 +425,11 @@ export function apply(ctx) {
   }
   ctx.provide('yeeheTranslationPreview',{isPreview,status,feedback:(id,text)=>act(id,'feedback',{text}),
     removeReviewAttachments:id=>serial(id,()=>clearProject(id)),
+    forgetPreprocessAttachments:id=>currentFiles.delete(id),
+    preprocessAttachments(id){
+      if(ctx.yeeheWorkbench.getProject(id)?.module!=="preprocess")throw Error("请选择预处理项目。")
+      return (currentFiles.get(id)?.files||[]).map(ref=>({id:ref.attachmentId,name:ref.name,path:filePath(ref)}))
+    },
     reviewAttachments(id){
       if(!isReview(id))throw Error('请选择审校项目。')
       const turn=currentFiles.get(id)
