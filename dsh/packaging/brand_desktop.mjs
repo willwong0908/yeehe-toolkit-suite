@@ -87,6 +87,76 @@ adaptClient('workspace', [[
   'const current=()=>Object.values(ctx.sessions.list.getSnapshot().byId).find(row=>(row.retainedBy.mainView??0)>0);const addReason=',
   'const current=()=>ctx.layout.panelInfo.getSnapshot().activePanelId===null?Object.values(ctx.sessions.list.getSnapshot().byId).find(row=>(row.retainedBy.mainView??0)>0):void 0;const addReason='
 ]])
+// Use the enclosing loader entry, since the renderer's default registrant is
+// the name of the effect that registers the slot.
+adaptClient('renderer', [[
+  'function register(rawOptions,component){const options=rawOptions;',
+  `function register(rawOptions,component){
+    let options=rawOptions;
+    if(options.name==="sidebar.panellist"){
+      for(let fiber=this.ctx.fiber;fiber&&fiber.uid!==0;fiber=fiber.parent?.fiber){
+        const owner=fiber.entry?.options.name;
+        if(owner){options={...options,registrant:owner};break;}
+        if(fiber.parent?.fiber===fiber)break;
+      }
+    }`
+]])
+adaptClient('sidebar', [
+  ['function PanelRow({id,label,wide,', 'function PanelRow({id,label,owner,contextMenu,wide,'],
+  ['"aria-current":active?`page`:void 0,onClick:()=>{const entry=officialEntry(id);',
+   `"aria-current":active?"page":void 0,...contextMenu?.getTriggerProps(
+      typeof owner==="string"&&owner===owner.toLowerCase()&&!owner.startsWith("@yeehe/")&&!owner.startsWith("@deepseek-ai/")
+        ?{kind:"yeehe.sidebar-plugin",value:{owner,id}}:void 0),
+    onClick:()=>{const entry=officialEntry(id);`],
+  ['usePanelInfo,t,renderSlot,renderFactorySlot}){const panels=', 'usePanelInfo,t,renderSlot,renderFactorySlot,useContextMenu}){const contextMenu=useContextMenu?.();const panels='],
+  ['.map(({id,label})=>(0,react_jsx_runtime.jsx)(PanelRow,{id,label,wide,',
+   '.map(({id,label,owner})=>(0,react_jsx_runtime.jsx)(PanelRow,{id,label,owner,contextMenu,wide,'],
+  ['.map(({options})=>{const id=options.id;return{id,order:',
+   '.map(({options,registrant})=>{const id=options.id;return{id,owner:registrant,order:'],
+  ['panel.id===candidate.id&&panel.order===candidate.order',
+   'panel.id===candidate.id&&panel.owner===candidate.owner&&panel.order===candidate.order']
+])
+adaptClient('plugin-manager', [
+  ['const inject=[`slots`,`locale`,`remote`,`remote.pluginManager`',
+   'const inject=[`contextMenus`,`slots`,`locale`,`remote`,`remote.pluginManager`'],
+  [',state.confirm===null?null:(0,react_jsx_runtime.jsx)(ConfirmDialog,{name:packageText(state.packages.find(pkg=>pkg.name===state.confirm?.packageName)??{name:state.confirm.packageName},resolveText).title,t,onConfirm:props.confirm,onCancel:props.cancelConfirm})',
+   ''],
+  ['function PluginRefreshToast(', `function PluginUninstallOverlay({usePluginManager,resolveText,t,confirm,cancelConfirm}){
+    const state=usePluginManager(snapshot=>snapshot);
+    if(state.confirm===null)return null;
+    const {packageName}=state.confirm;
+    const pkg=state.packages.find(row=>row.name===packageName)??{name:packageName};
+    return (0,react_jsx_runtime.jsx)(ConfirmDialog,{name:packageText(pkg,resolveText).title,t,onConfirm:confirm,onCancel:cancelConfirm});
+  }function PluginRefreshToast(`],
+  ['function PluginRefreshToast({usePluginManager,dismissNotice,t}){const notice=usePluginManager(state=>state.notice);if(notice?.kind!==`refresh-failed`)return null;',
+   `function PluginRefreshToast({usePluginManager,usePanelInfo,dismissNotice,t}){
+    const notice=usePluginManager(state=>state.notice);
+    const onManager=usePanelInfo(info=>info.activePanelId===PANEL_ID);
+    if(notice?.kind!=="refresh-failed"&&(onManager||!notice||!(notice.kind==="restart"||notice.kind==="failed"&&notice.action==="uninstall")))return null;`],
+  ['hooks:{pluginManager:face.hooks.pluginManager},dismissNotice:face.dismissNotice',
+   'hooks:{pluginManager:face.hooks.pluginManager,panelInfo:ctx.layout.panelInfo},dismissNotice:face.dismissNotice'],
+  ['yield ctx.slots.inject(`main`,function*(){const handle=createNavigationStore()',
+   `yield ctx.slots.inject("shell.overlay",()=>ctx.slots.register({
+      name:"shell.overlay",id:"plugin-manager.uninstall",locale:NS,inject:()=>face
+    },PluginUninstallOverlay));
+    const removable=(owner,id)=>{
+      if(owner.startsWith("@yeehe/")||owner.startsWith("@deepseek-ai/"))return false;
+      const state=controller.getSnapshot();
+      const pkg=state.packages.find(row=>row.name===owner);
+      const panels=ctx.slots.entriesOfSlot("sidebar.panellist").filter(entry=>entry.options.id===id);
+      return panels.length===1&&panels[0].registrant===owner&&pkg?.installed&&!pkg.official&&
+        pkg.removable&&pkg.readOnlyReason===void 0&&!bundleBusy(state,owner)&&state.confirm===null;
+    };
+    yield ctx.contextMenus.register({id:"yeehe.sidebar-plugin.uninstall",target:"yeehe.sidebar-plugin",order:100,
+      async resolve({owner,id}){
+        if(controller.getSnapshot().status!=="ready")await controller.load();
+        if(!removable(owner,id))return [];
+        return [{id:"uninstall",label:ctx.locale.bind(NS)("uninstall"),danger:true,
+          run:()=>{if(removable(owner,id))face.uninstall(owner);}}];
+      }
+    });
+    yield ctx.slots.inject(\x60main\x60,function*(){const handle=createNavigationStore()`]
+])
 adaptClient('open-in-app', [[
   'const target=()=>{if(ctx.layout.panelInfo.getSnapshot().activePanelId!==null)return void 0;const session=Object.values(ctx.sessions.list.getSnapshot().byId).find(row=>(row.retainedBy.mainView??0)>0);',
   'const target=()=>{const panel=ctx.layout.panelInfo.getSnapshot().activePanelId;const rows=ctx.sessions.list.getSnapshot().byId;const project=globalThis.__yeeheProjectSidebar;const session=panel===null?Object.values(rows).find(row=>(row.retainedBy.mainView??0)>0):project&&project.panelId===panel?rows[project.sessionId]:void 0;'
