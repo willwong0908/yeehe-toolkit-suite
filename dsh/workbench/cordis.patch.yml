@@ -7,5 +7,3 @@
   disabled: true
 - id: ui-schedule
   disabled: true
-- id: ui-plugin-manager
-  disabled: true
