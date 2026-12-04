@@ -2,7 +2,6 @@
 import argparse
 import re
 import asyncio
-import base64
 import getpass
 import hashlib
 import hmac
@@ -116,7 +115,10 @@ def create_app():
 
     @asynccontextmanager
     async def life(app):
-        async with httpx.AsyncClient(timeout=150,follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=150,follow_redirects=False) as client, httpx.AsyncClient(
+            base_url="http://127.0.0.1:28481", trust_env=False, timeout=3, follow_redirects=False
+        ) as monitor:
+            app.state.monitor = monitor
             app.state.http=client
             worker=asyncio.create_task(alerts(client))
             try:
@@ -131,18 +133,21 @@ def create_app():
     async def health():
         return {"service":"yeehe-model-relay","version":1}
 
-    def administrator(req):
+    async def administrator(req):
+        # Validate against the monitor itself so its password rotation takes effect immediately.
         auth=req.headers.get("authorization","")
         if auth.lower().startswith("basic "):
             try:
-                name, key = base64.b64decode(auth[6:],validate=True).decode().split(":",1)
-            except (ValueError,UnicodeError):
-                name,key="",""
-            if name=="admin" and secrets.compare_digest(key.encode(),admin_key.encode()):
+                response = await app.state.monitor.get("/index.html", headers={"Authorization":auth})
+            except httpx.RequestError:
+                raise HTTPException(503, "监控登录服务暂时不可用")
+            if response.status_code == 200:
                 return
+            if response.status_code not in (401, 403):
+                raise HTTPException(503, "监控登录服务暂时不可用")
         elif auth.startswith("Bearer ") and secrets.compare_digest(auth[7:].encode(),admin_key.encode()):
             return
-        raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe model gateway"'})
+        raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe Monitor"'})
 
     def user(req):
         parts=credential(req).split(".")
@@ -177,17 +182,17 @@ def create_app():
     @app.get("/admin")
     @app.get("/admin/")
     async def dashboard(req:Request):
-        administrator(req)
+        await administrator(req)
         return FileResponse(Path(__file__).with_name("dashboard.html"), headers={"Cache-Control":"no-store"})
 
     @app.get("/admin/models")
     async def catalog(req:Request):
-        administrator(req)
+        await administrator(req)
         return {"data":models()}
 
     @app.put("/admin/models/{model}")
     async def update(model:str,req:Request):
-        administrator(req)
+        await administrator(req)
         opts=await req.json()
         if model not in PROVIDERS or not isinstance(opts,dict) or set(opts)!=PURPOSES or any(type(b)!=bool for b in opts.values()):
             raise HTTPException(400,"模型或用途无效")
@@ -198,7 +203,7 @@ def create_app():
 
     @app.get("/admin/usage")
     async def usage(req:Request,day:date=None):
-        administrator(req)
+        await administrator(req)
         return db.summary(day.isoformat() if day else today())
 
     @app.post("/v1/chat/completions")

@@ -39,6 +39,18 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as out, httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
                     app.state.http=out
+                    def monitor_reply(request):
+                        self.assertEqual(request.url.path, "/index.html")
+                        if request.headers["Authorization"] == "Basic c3RhZmY6Zml4dHVyZQ==":
+                            return httpx.Response(200)
+                        return httpx.Response(401)
+                    async with httpx.AsyncClient(transport=httpx.MockTransport(monitor_reply),base_url="http://monitor") as monitor:
+                        app.state.monitor=monitor
+                        for path in ("/admin","/admin/usage","/admin/models"):
+                            self.assertEqual((await client.get(path,auth=("staff","fixture"))).status_code,200)
+                            rejected=await client.get(path,auth=("staff","incorrect"))
+                            self.assertEqual(rejected.status_code,401)
+                            self.assertEqual(rejected.headers["www-authenticate"],'Basic realm="Yeehe Monitor"')
                     admin={"Authorization":"Bearer "+"a"*32}
                     bad=await client.post("/v1/session",headers={"Authorization":"Bearer other"})
                     self.assertEqual(bad.status_code,401)

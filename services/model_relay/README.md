@@ -1,6 +1,6 @@
 # 托管翻译与审校网关
 
-复用广州业务网关 `https://biz.iyeely.com:28480`，在同一反向代理内单独加载本目录的 `nginx.location.conf`。上线后管理台入口为 `/model-relay/admin`，健康检查为 `/model-relay/health`。健康检查须返回服务名 `yeehe-model-relay` 和版本号 1。管理台由本服务验证管理凭据，翻译与审校接口验证网关令牌。
+复用广州业务网关 `https://biz.iyeely.com:28480`，在同一反向代理内单独加载本目录的 `nginx.location.conf`。上线后统一管理台入口为 `/`，旧书签 `/model-relay/admin` 跳转到首页，健康检查为 `/model-relay/health`。健康检查须返回服务名 `yeehe-model-relay` 和版本号 1。管理台使用服务器监控的同一份 HTTP Basic 登录，网关将凭据仅交给本机监控服务校验；翻译与审校接口验证网关令牌。
 
 同目录的 `rayin.rates.example.json` 是 2026-12-04 核对的渠道估价，可复制到仓库外作为初始配置。Gemini、Codex Pro 满血组和 Claude Kiro 企业组分别对应三条线路，单价已经含分组倍率。基础充值档 ¥10 到账 10 个账户余额单位，示例按该档折算人民币，不计大额充值赠额。切换上游分组时请重新核价。
 
@@ -31,7 +31,7 @@ python -m services.model_relay.server pending
 python -m services.model_relay.server settle --id <请求记录> --tokens <数量> --cny <金额>
 ```
 
-累计预估花费超过 ¥100 时，提醒持久化入队；恰好 ¥100 时暂停下一批并免发提醒，同一用户和日期只建一条。飞书确认收到消息前持续重试同一个 UUID。管理接口使用 HTTP Basic 用户 admin 加管理凭据或 Bearer 管理凭据，须放在 HTTPS 后。模型处理记录只存账号、日期、用途、模型、token、预估金额及状态。
+累计预估花费超过 ¥100 时，提醒持久化入队；恰好 ¥100 时暂停下一批并免发提醒，同一用户和日期只建一条。飞书确认收到消息前持续重试同一个 UUID。浏览器使用监控账号登录，自动化管理接口可使用独立的 Bearer 管理凭据，须放在 HTTPS 后。模型处理记录只存账号、日期、用途、模型、token、预估金额及状态。
 
 ```shell
 python -m unittest services.model_relay.test_relay
