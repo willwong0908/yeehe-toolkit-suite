@@ -1006,6 +1006,24 @@ window.__ModuleLoader__.load({
     }
     function apply(ctx) {
       const api=makeApi(ctx);
+      ctx.effect(()=>{
+        let timer, stopped=false, sequence=0;
+        const publish=()=>{
+          clearTimeout(timer);
+          const current=++sequence;
+          const send=async()=>{
+            if(stopped||sequence!==current)return;
+            try {
+              const keys=(slot,key)=>ctx.slots.entriesOfSlot(slot).map(e=>e.options[key]).filter(v=>typeof v==="string");
+              await api.action("sidebarSlots",{sidebar:keys("sidebar.panellist","id"),main:keys("main","key")});
+            } catch {if(!stopped&&sequence===current)timer=setTimeout(send,3000);}
+          };
+          timer=setTimeout(send,100);
+        };
+        const off=["sidebar.panellist","main"].map(slot=>ctx.slots.subscribe(slot,publish));
+        publish(); window.addEventListener("focus",publish);
+        return ()=>{stopped=true;clearTimeout(timer);for(const fn of off)fn();window.removeEventListener("focus",publish);};
+      },"侧栏插件加载核对");
       ctx.effect(()=>installUpdateSettings(ctx),"译禾小助手更新设置");
       ctx.effect(()=>installGeneralNavigation(ctx,api),"通用工作区会话归属");
       api.refreshOverview();

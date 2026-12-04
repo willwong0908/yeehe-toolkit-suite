@@ -90,3 +90,19 @@ def test_legacy_upgrade_repair_and_rollback(tmp_path, monkeypatch):
     launch.installed_profile(profile, tmp_path)
     assert changed[-2:] == ["package.json", "b.js"]
     assert sorted(p.name for p in (profile / pkg).iterdir()) == ["a.js", "b.js", "package.json"]
+
+def test_native_install_preserves_preset_and_build_preferences(tmp_path):
+    import tarfile
+    plugin = tmp_path / "workbench"
+    plugin.mkdir()
+    (plugin / "package.json").write_text('{"files":[]}')
+    preset = tmp_path / "preset-context.patch.yml"
+    preset.write_bytes(b"- id: preset-cordis")
+    with tarfile.open(launch.plugin_archive(tmp_path, plugin, preset)) as tar:
+        assert tar.extractfile("package/preset-context.patch.yml").read() == preset.read_bytes()
+    launch.prepare_pnpm_settings(tmp_path)
+    settings = tmp_path / "pnpm-workspace.yaml"
+    assert "protobufjs@7.6.6: false" in settings.read_text()
+    settings.write_text("allowBuilds: {}")
+    launch.prepare_pnpm_settings(tmp_path)
+    assert settings.read_text() == "allowBuilds: {}"

@@ -9,11 +9,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sys
 import tempfile
 from urllib.request import urlopen
 import zipfile
 
-from launch import ROOT, VERSION, plugin_archive, source_plugins, write_json
+from launch import ROOT, VERSION, plugin_archive, render_preset_limits, source_plugins, write_json
 from desktop_brand import APP_VERSION, BIRD_PNG, BIRD_ICO, branded_shell, shell_key
 
 REPO = ROOT.parent
@@ -129,8 +130,25 @@ def write_profile_seed(seed, target):
                     archive.writestr(entry, src.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=4)
 
 
-def plugin_seed(app, stage, fixture):
-    packages = [plugin_archive(CACHE, folder) for folder in source_plugins()]
+def plugin_seed(app, stage, fixture, shell):
+    # pnpm reconstructs node_modules from these tarballs on a native plugin install.
+    # Ship the derived DSH configuration in the bundle as well as the live profile.
+    sys.path.insert(0, str(REPO / "scripts"))
+    from build_assistant_patch import asar_members
+    members = asar_members(shell)
+    prefix = "dsh/node_modules/@deepseek-ai/dsh-web-app/presets/"
+    originals = []
+    with shell.open("rb") as stream:
+        for name in sorted(members):
+            if name.startswith(prefix) and name.endswith(".patch.yml") and "/" not in name[len(prefix):]:
+                offset, size = members[name]
+                stream.seek(offset)
+                originals.append(stream.read(size).decode("utf-8"))
+    if not originals:
+        raise ValueError("DSH 安装资源中缺少预设配置")
+    preset = stage / "preset-context.patch.yml"
+    preset.write_text(render_preset_limits(originals), encoding="utf-8")
+    packages = [plugin_archive(CACHE, folder, preset) for folder in source_plugins()]
     names = [json.loads((folder / "package.json").read_text(encoding="utf-8"))["name"]
              for folder in source_plugins()]
     if not names or names[0] != "@yeehe/dsh-workbench":
@@ -138,8 +156,10 @@ def plugin_seed(app, stage, fixture):
     seed = stage / "seed"
     (seed / "bundles").mkdir(parents=True)
     dependencies = {}
+    archives = {}
     for name, package in zip(names, packages, strict=True):
-        filename = name.split("/")[-1] + ".tgz"
+        filename = name.split("/")[-1] + "-" + package.parent.name[:16] + ".tgz"
+        archives[name] = filename
         shutil.copyfile(package, seed / "bundles" / filename)
         dependencies[name] = "file:bundles/" + filename
     write_json(seed / "package.json", {"name": "yeehe-assistant-bundles", "private": True, "dependencies": dependencies})
@@ -151,7 +171,7 @@ def plugin_seed(app, stage, fixture):
                     "--ignore-scripts", "--registry=https://registry.npmjs.org"], cwd=seed, check=True)
     plugin_zip = app / "dsh/profile-seed.zip"
     write_profile_seed(seed, plugin_zip)
-    write_json(app / "dsh/package-build.json", {"digest": digest(plugin_zip), "plugins": names,
+    write_json(app / "dsh/package-build.json", {"digest": digest(plugin_zip), "plugins": names, "archives": archives,
                "dsh": VERSION, "version": APP_VERSION, "release": not fixture})
     return names
 
@@ -178,7 +198,7 @@ def build(output, fixture=False):
         shutil.copyfile(sevenzip.parent / "License.txt", app / "LICENSE-7-Zip.txt")
         legacy_files(app)
         engine_dependencies(app)
-        names = plugin_seed(app, stage, fixture)
+        names = plugin_seed(app, stage, fixture, shell)
         launcher = stage / "YeeheAssistant.exe"
         common = [str(nsis), "/V2", "/INPUTCHARSET", "UTF8", "/DPRODUCT_VERSION=" + APP_VERSION,
                   "/DAPP_ICON=" + str(BIRD_ICO),

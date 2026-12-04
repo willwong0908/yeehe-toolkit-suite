@@ -6,6 +6,7 @@ import {legacyRoute} from './legacy-route.mjs'
 import {credentialRef} from '@deepseek-ai/dsh-credentials'
 import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.mjs'
 import {createActivity} from './activity.mjs'
+import {sidebarInstalls} from './sidebar-installs.mjs'
 import {installHelp} from './help.mjs'
 import {installPluginRepair} from './plugin-repair.mjs'
 import {confirmAction} from './interaction.mjs'
@@ -18,6 +19,12 @@ export {getProject, requireProject}
 export const name = 'yeehe-workbench'
 export const inject = ['llm','settings','credentials','agents','tools','systemPrompt','sessionProjections','sessionQuery','approval','sandboxPolicy']
 export function apply(ctx) {
+  let receiveSlots
+  ctx.inject(['profileContext','pluginManager'], scope => {
+    const receive = sidebarInstalls(scope)
+    receiveSlots = receive
+    scope.effect(() => () => { if (receiveSlots === receive) receiveSlots = undefined })
+  })
   const registerHelp = installHelp(ctx)
   ctx.inject(['sandboxPolicy','approval'],installPluginRepair)
   const activity=createActivity()
@@ -127,6 +134,7 @@ export function apply(ctx) {
         const reply = result => Response.json({type:'server-response',rpcId:msg.rpcId,result})
         try {
           const {op,...args} = msg.payload
+          if(op==='sidebarSlots') { if (!receiveSlots) throw Error('插件服务尚未就绪'); await receiveSlots(args); return reply({ok:true,value:true}) }
           if(op==='activity')return reply({ok:true,value:await activity.read(args.revision,request.signal)})
           if (op === 'translationPreview') return reply({ok:true,value:previewProject()})
           if (op === 'translationPreviewProjects') return reply({ok:true,value:previewProjects()})

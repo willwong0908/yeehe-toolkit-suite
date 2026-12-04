@@ -14,6 +14,7 @@
     "index.mjs",
     "activity.mjs",
     "help.mjs",
+    "sidebar-installs.mjs",
     "plugin-repair.mjs",
     "interaction.mjs",
     "repair-feedback.mjs",

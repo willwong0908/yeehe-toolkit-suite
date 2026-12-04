@@ -70,8 +70,12 @@ def plugin_files(plugin):
     return files
 
 
-def plugin_archive(base, plugin):
+def plugin_archive(base, plugin, preset=None):
     files = plugin_files(plugin)
+    if plugin.name == "workbench":
+        if preset is None or not preset.is_file():
+            raise ValueError("工作台插件包缺少 DSH 预设配置")
+        files["preset-context.patch.yml"] = preset
     digest = hashlib.sha256(b"reproducible-tgz-v1\0")
     for name, path in sorted(files.items()):
         digest.update(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
@@ -145,17 +149,9 @@ for (const name of names) install(name);
 """
 
 
-def prepare_preset_limits(profile, program):
-    # Desktop mounts compaction inside each preset. Derive the override from
-    # the shipped preset, retaining its other tools, permissions and JS tags.
-    folder = program.parent / "resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-web-app/presets"
-    reader = """const fs=require('fs'),p=require('path'),d=process.argv[1];
-    console.log(JSON.stringify(fs.readdirSync(d).filter(f=>f.endsWith('.patch.yml')).sort()
-        .map(f=>fs.readFileSync(p.join(d,f),'utf8'))));"""
-    raw = subprocess.check_output([str(program), "-e", reader, str(folder)],
-                                  env=dict(os.environ, ELECTRON_RUN_AS_NODE="1"))
+def render_preset_limits(originals):
     rows = []
-    for original in json.loads(raw):
+    for original in originals:
         _, insert, declaration = original.replace("\r\n", "\n").partition("- insert:\n")
         if not insert:
             raise ValueError("DSH 预设缺少入口声明，请检查桌面运行时版本。")
@@ -181,8 +177,20 @@ def prepare_preset_limits(profile, program):
       headroomTokens: 65536
       maxTokens: 65536"""
         rows.append(row.replace(marker, marker + "\n" + textwrap.indent(config, indent)))
+    return "\n".join(rows) + "\n"
+
+
+def prepare_preset_limits(profile, program):
+    # Desktop mounts compaction inside each preset. Derive the override from
+    # the shipped preset, retaining its other tools, permissions and JS tags.
+    folder = program.parent / "resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-web-app/presets"
+    reader = """const fs=require('fs'),p=require('path'),d=process.argv[1];
+    console.log(JSON.stringify(fs.readdirSync(d).filter(f=>f.endsWith('.patch.yml')).sort()
+        .map(f=>fs.readFileSync(p.join(d,f),'utf8'))));"""
+    raw = subprocess.check_output([str(program), "-e", reader, str(folder)],
+                                  env=dict(os.environ, ELECTRON_RUN_AS_NODE="1"))
     dest = profile / "node_modules/@yeehe/dsh-workbench/preset-context.patch.yml"
-    data = "\n".join(rows) + "\n"
+    data = render_preset_limits(json.loads(raw))
     if not dest.exists() or dest.read_text(encoding="utf-8") != data:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as draft:
             draft.write(data)
@@ -253,7 +261,24 @@ def setup_lock(base):
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def prepare_pnpm_settings(profile):
+    # The shipped 7.6.6 postinstall only prints a version-scheme warning. A
+    # fresh profile need not run it when DSH installs its first local plugin.
+    # Existing profiles keep all decisions made in the native package manager.
+    profile.mkdir(parents=True, exist_ok=True)
+    settings = profile / "pnpm-workspace.yaml"
+    if settings.exists():
+        return
+    try:
+        with settings.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write("packages:\n  - .\nnodeLinker: hoisted\nautoInstallPeers: false\n"
+                         "allowBuilds:\n  protobufjs@7.6.6: false\n")
+    except FileExistsError:
+        pass
+
+
 def installed_profile(profile, base):
+    prepare_pnpm_settings(profile)
     manifest_path = profile / "package.json"
     build = json.loads((ROOT / "package-build.json").read_text(encoding="utf-8"))
     marker = base / "installed-profile.json"
@@ -313,7 +338,8 @@ def installed_profile(profile, base):
     for name in previous.difference(build["plugins"]):
         dependencies.pop(name, None)
     for name in build["plugins"]:
-        dependencies[name] = "file:./bundles/" + name.split("/")[-1] + ".tgz"
+        filename = build.get("archives", {}).get(name, name.split("/")[-1] + ".tgz")
+        dependencies[name] = "file:./bundles/" + filename
     profile_config["bundles"] = list(dict.fromkeys([*BASE_BUNDLES, *build["plugins"],
         *(name for name in bundles if name not in previous)]))
     write_json(manifest_path, metadata)
@@ -392,7 +418,7 @@ def launch(prepare_only=False, reset_repairs=False):
             deps = metadata.setdefault("dependencies", {})
             for plugin in source_plugins():
                 name = json.loads((plugin / "package.json").read_text(encoding="utf-8"))["name"]
-                deps[name] = "file:" + plugin_archive(base, plugin).as_posix()
+                deps[name] = "file:" + plugin_archive(base, plugin, profile / "node_modules/@yeehe/dsh-workbench/preset-context.patch.yml").as_posix()
             config = metadata.setdefault("dsh", {}).setdefault("profile", {})
             config["bundles"] = list(dict.fromkeys([*BASE_BUNDLES, *packages, *config.get("bundles", [])]))
             write_json(manifest, metadata)
