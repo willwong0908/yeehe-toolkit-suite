@@ -36,5 +36,5 @@ export async function requestExecutionJson(llm,selection,sessionId,messages,purp
     const result=JSON.parse(clean)
     if(!result||typeof result!=='object'||Array.isArray(result)) throw Error()
     return result
-  }catch{throw Error('执行模型返回了无效 JSON。请重试该批次。')}
+  }catch{throw Object.defineProperty(Error('执行模型返回了无效 JSON。'),'modelReply',{value:text})}
 }

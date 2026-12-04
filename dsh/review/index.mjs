@@ -50,7 +50,7 @@ async function identity(ctx,project,start,traditional) {
   const chat=await ctx.yeeheWorkbench.projectModel(project.sessionId,'review')
   const selected=project.resources.executionModel||chat
   if(traditional&&selected.provider!=='deepseek-official')throw Error('请在项目对话中使用所选审校模型启动任务。')
-  const route=await ctx.llm.resolveCallConfig(selected)
+  const route=selected.provider==='yeehe-managed'?selected:await ctx.llm.resolveCallConfig(selected)
   return {...official,model:route.model,learningModel:traditional?route.model:learningModel,
     route,dedicated:!!project.resources.executionModel}
 }
@@ -175,7 +175,9 @@ export function apply(ctx) {
     const {sessionId}=project
     const messages=packet.messages.map(({role,content})=>({role,content}))
     if(packet.hasTM)messages.unshift({role:'system',content:'仅当历史用词确实影响判断时，可先返回 {"tm_queries":["原文短语"]}，最多三条。否则直接按原规则给出完整 items。'})
-    const generate=()=>ctx.yeeheWorkbench.executionJson(packet.route,sessionId,messages,'yeehe-review',signal)
+    const index=messages.length-1
+    const batch=packet.batchBounds && {index,field:'items',bounds:packet.batchBounds,allowTM:packet.hasTM}
+    const generate=()=>ctx.yeeheWorkbench.executionJson(packet.route,sessionId,messages,'yeehe-review',signal,batch)
     let result=await generate()
     if(packet.hasTM&&Array.isArray(result.tm_queries)&&!result.items){
       const evidence=[]
@@ -184,18 +186,20 @@ export function apply(ctx) {
         evidence.push({query,...await pool.call(project,'lookupTM',{runId:packet.runId,sourceLanguage:packet.sourceLanguage,targetLanguage:packet.targetLanguage,query})})
       }
       messages.push({role:'user',content:'记忆库查证结果如下。结合实际证据提交最终 items。\n'+JSON.stringify(evidence)})
+      if(batch)batch.allowTM=false
       result=await generate()
     }
     if(!Array.isArray(result.items))throw Error('审校模型返回的批次缺少 items，请重试。')
     signal.throwIfAborted()
-    await pool.call(project,'submitExecution',{packetId:packet.packetId,response:result})
-    return {state:'submitted',taskId:packet.taskId,kind:packet.kind,model:packet.route.model,count:result.items.length}
+    const {recovery,...response}=result
+    await pool.call(project,'submitExecution',{packetId:packet.packetId,response})
+    return {...(recovery && {recovery}),state:'submitted',taskId:packet.taskId,kind:packet.kind,model:packet.route.model,count:result.items.length}
   }
   async function judgePacket(project,packet,signal) {
     if(!packet.route)return packet
     const {sessionId}=project
     const selected=ctx.yeeheWorkbench.getProject(sessionId).resources.executionModel
-    const current=await ctx.llm.resolveCallConfig(selected||await ctx.yeeheWorkbench.projectModel(sessionId,'review'))
+    const current=selected?.provider==='yeehe-managed'?selected:await ctx.llm.resolveCallConfig(selected||await ctx.yeeheWorkbench.projectModel(sessionId,'review'))
     if(!!selected!==!!packet.dedicated||!sameReviewModel(current,packet.route)){
       await interrupt(project,packet.runId)
       throw Error('审校模型已更改，旧任务已停止，请使用当前模型重新发起审校。')
@@ -204,6 +208,10 @@ export function apply(ctx) {
     try{return await executePacket(project,packet,signal)}
     catch(error){
       if(signal.aborted)throw error
+      if(['managed_model_401','managed_model_403','managed_model_429'].includes(error.code)){
+        await interrupt(project,packet.runId)
+        throw error
+      }
       await pool.call(project,'failExecution',{packetId:packet.packetId})
       return {state:'execution_failed',taskId:packet.taskId,model:packet.route.model,error:'指定审校模型未成功返回本批结果。请在任务报告中查看失败条目。'}
     }

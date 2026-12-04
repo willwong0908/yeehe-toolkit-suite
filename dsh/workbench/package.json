@@ -24,6 +24,8 @@
     "cordis.patch.yml",
     "scoped-models.mjs",
     "execution-model.mjs",
+    "batch-recovery.mjs",
+    "managed-models.mjs",
     "legacy-route.mjs"
   ],
   "engines": {

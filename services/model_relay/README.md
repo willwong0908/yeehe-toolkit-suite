@@ -1,0 +1,42 @@
+# 托管翻译与审校网关
+
+复用广州业务网关 `https://biz.iyeely.com:28480`，在同一反向代理内单独加载本目录的 `nginx.location.conf`。上线后管理台入口为 `/model-relay/admin`，健康检查为 `/model-relay/health`。健康检查须返回服务名 `yeehe-model-relay` 和版本号 1。管理台由本服务验证管理凭据，翻译与审校接口验证网关令牌。
+
+同目录的 `rayin.rates.example.json` 是 2026-12-04 核对的渠道估价，可复制到仓库外作为初始配置。Gemini、Codex Pro 满血组和 Claude Kiro 企业组分别对应三条线路，单价已经含分组倍率。基础充值档 ¥10 到账 10 个账户余额单位，示例按该档折算人民币，不计大额充值赠额。切换上游分组时请重新核价。
+
+Sonnet 费率取自 Kiro 企业组实际使用记录，缓存写入沿用该组观测到的单价。Hydrogen 的价目未列缓存写入价，若出现独立写入计数则暂按普通输入估算。Claude 线路仅提供 Sonnet。模板不含用户映射，所有模型开关须由管理员显式启用。
+
+服务仅接收翻译与审校批次。使用 HTTPS 反向代理、一个 uvicorn worker 和持久磁盘上的 SQLite 数据库。反代关闭对 Authorization 和正文的日志记录，为上传大小设限。在仓库根目录运行以下命令。
+
+```shell
+python -m pip install fastapi uvicorn httpx
+python -m services.model_relay.server fingerprint
+python -m uvicorn services.model_relay.server:create_app --factory --host 127.0.0.1 --port 8210 --workers 1
+```
+
+部署密钥管理器提供 `RELAY_HMAC_SECRET`、`RELAY_ADMIN_TOKEN`（各自独立随机生成至少 32 字符）、`RAYIN_GEMINI_KEY`、`RAYIN_GPT_KEY`、`RAYIN_CLAUDE_KEY` 和已获准向负责人私聊的 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_OWNER_OPEN_ID`。服务绑定的用户目录、费率、数据库均放在源码仓库外；`RELAY_CONFIG` 与 `RELAY_DB` 分别指定配置文件与数据库的绝对路径。请验证负责人私聊可达。
+
+`fingerprint` 从隐藏输入读取用户 DeepSeek Key 并输出 HMAC。配置示意如下，rates 中的四个价格都要换成该账号实际渠道每百万 token 的人民币价格。未定价的模型默认关闭。若账户以其他单位展示价格，先按实际结算兑换率换算。
+
+```json
+{"currency":"CNY","unit":"million_tokens","users":{"<HMAC>":{"id":"staff-01","name":"显示名"}},"rates":{}}
+```
+
+每个 rates 条目使用完整模型 ID 作为键，包含 `input`、`output`、`cache_read` 和 `cache_write` 四个非负数字。input/output 须大于零。使用阶梯价时增加 long_context 对象，填写 above 和该档全部四个价格；输入 token 数大于 above 时，整个请求按该档计价。任一档均可附加 cache_write_1h，cache_write 表示普通或五分钟写入价。确认写入且回执未区分有效期的 token 按较高写入价估算，其他未上报缓存的输入按普通输入价估算。此口径适用于 prompt_tokens 已包含缓存数量的 OpenAI 兼容用量。未核准费率请保留关闭。更改名单或费率后重启服务，历史预估保留。模型开放开关通过 /admin/models 实时生效。客户端可对每个逻辑批次使用 Idempotency-Key 标头，重试沿用同一个值。相同账号重复请求返回 409，防止重复计量；服务不保存译文供重放。客户端只允许构建时受信任的 HTTPS 网关，勿从项目文件中接受会接收用户密钥的地址。
+
+北京时间每日 ¥100 额度，逐个用户串行放行批次。单次完成可能越过额度，之后阻止下一批。计量按批次开始日归属。未收到完整用量或进程在请求中断开时，该用户当日下一批暂停等待核对。管理员可在服务器运行以下命令，核对 Rayin 记录后填写实际用量与费用（确认未收费才能填零）：
+
+```shell
+python -m services.model_relay.server pending
+python -m services.model_relay.server settle --id <请求记录> --tokens <数量> --cny <金额>
+```
+
+累计预估花费超过 ¥100 时，提醒持久化入队；恰好 ¥100 时暂停下一批并免发提醒，同一用户和日期只建一条。飞书确认收到消息前持续重试同一个 UUID。管理接口使用 HTTP Basic 用户 admin 加管理凭据或 Bearer 管理凭据，须放在 HTTPS 后。模型处理记录只存账号、日期、用途、模型、token、预估金额及状态。
+
+```shell
+python -m unittest services.model_relay.test_relay
+```
+
+
+
+超额告警通过专用机器人私聊负责人。为该应用开通机器人能力、发送消息权限和应用内加急权限 `im:message.urgent:app`，发布并将负责人纳入应用可用范围。收件人的 open_id 须属于同一应用。收到私聊消息回执后，网关保存消息 ID 并对该消息调用 `urgent_app`。加急失败或收件人无效时保留待加急状态，仅重试该消息的应用内加急。历史记录中升级前已发出的普通私聊保持原状态。

@@ -801,9 +801,10 @@ async def _run_review_packages(
     for index, package in enumerate(packages, start=1):
         payload = _build_request_payload(package, config)
         package_term_pairs = list(payload.get("term_pairs") or [])
+        batch_json = json.dumps(payload, ensure_ascii=False)
         user_prompt = _build_user_prompt(
             config,
-            json.dumps(payload, ensure_ascii=False),
+            batch_json,
             any(_item_info(item) for item in package),
             bool(package_term_pairs),
         )
@@ -812,6 +813,7 @@ async def _run_review_packages(
             "reasoning_effort": str(config.get("reasoning_effort") or "low"),
             "package_index": index,
             "package": package,
+            "batch_json": batch_json,
         }
         if "deepseek" in f"{provider_name} {provider_settings.base_url}".lower():
             metadata["stream_phase_callback"] = lambda phase, package_index=index: on_stream_phase(

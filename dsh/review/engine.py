@@ -229,6 +229,7 @@ class AgentPackets:
                     self.ensure_same_identity(packet)
                     identity = self.agent_identity[packet["taskId"]]
                     return {"state":"packet","route":identity.get("route"),"dedicated":bool(identity.get("dedicated")),
+                            **({"batchBounds":packet["batchBounds"]} if packet.get("batchBounds") and identity.get("route") else {}),
                             **{k:packet[k] for k in ("packetId","taskId","messages","kind")}}
         return {"state":"waiting"}
 
@@ -268,6 +269,17 @@ class AgentAdapter:
         started = time.monotonic()
         packet = {"packetId":key, "taskId":self.task, "messages":copy.deepcopy(request.messages),
                   "kind":request.task_type, "response":None}
+        # Offsets cross the Python / JavaScript boundary; JS strings use UTF-16 units.
+        text = request.messages[-1]["content"]
+        encoded = request.metadata.get("batch_json") or request.prompt
+        try:
+            batch = json.loads(encoded)
+        except (ValueError, TypeError):
+            batch = None
+        if isinstance(batch, dict) and isinstance(batch.get("items"), list) and text.count(encoded) == 1:
+            prefix = text[:text.index(encoded)]
+            start = len(prefix.encode("utf-16-le")) // 2
+            packet["batchBounds"] = [start, start + len(encoded.encode("utf-16-le")) // 2]
         with self.pool.lock:
             self.pool.pending[key] = packet
         try:

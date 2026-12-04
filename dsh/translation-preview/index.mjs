@@ -162,7 +162,7 @@ export function apply(ctx) {
           if(previousExecution&&![...activeWorkbooks].some(task=>task.turn===previousExecution))previousExecution.controller.abort()
           const turn={id:last.id,controller:new AbortController(),selection:null,pending:new Map(),workbooks:new Map()}
           executionTurns.set(options.sessionId,turn)
-          turn.selection=route?await ctx.llm.resolveCallConfig(route):null
+          turn.selection=route?.provider==='yeehe-managed'?route:route?await ctx.llm.resolveCallConfig(route):null
         }
         userTurns.set(options.sessionId,last.content.filter(b=>b.type==='text').map(b=>b.text).join('\n'))
         if(turnResources.get(options.sessionId)?.id!==last.id)
@@ -620,7 +620,7 @@ export function apply(ctx) {
         return {evidence:{source:r.source,tb:[],tm:[]},errors:[],direction:[args.sourceLanguage,args.targetLanguage],tmIds:[]}
       },
       generate:(s,messages)=>ctx.yeeheWorkbench.executionJson(s,id,messages,'yeehe-translation',
-        exec.signal?AbortSignal.any([exec.signal,turn.controller.signal]):turn.controller.signal),
+        exec.signal?AbortSignal.any([exec.signal,turn.controller.signal]):turn.controller.signal,{index:1,field:'rows'}),
       save:(batch,value)=>store(db=>db.prepare('INSERT INTO generated_batches VALUES(?,?,?)').run(id,batch,JSON.stringify(value)))})
   })
   register('yeehe_translation_export','把各工作表的译文一次写入附件副本。batch 输入带坐标时直接传 generationIds。直接导出须附各工作表的 layouts。直接填写 rows 时提供 sheet、excelRow、sourceCol、targetCol、source、translation 或生成编号，以及已查库的 batchId 和 row。已有译文跳过。',{

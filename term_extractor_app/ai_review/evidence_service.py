@@ -252,7 +252,7 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
     followup=LLMRequest(task_id=request.task_id+'_evidence',task_type=request.task_type,
         prompt=_json(user),messages=[{'role':'system','content':request.messages[0]['content']+'\n\n'+VERIFICATION_INSTRUCTION},
                                   {'role':'user','content':_json(user)}],
-        metadata={key:value for key,value in request.metadata.items() if key not in {'stream_phase_callback','package'}})
+        metadata={key:value for key,value in request.metadata.items() if key not in {'stream_phase_callback','package','batch_json'}})
     log(f'按需查证 {len(selected)} 条，每次复核限时 {timeout_seconds:g} 秒，最多重试一次。')
     remaining_ids = {item['id'] for item in selected}
     failure = '复核超时。'

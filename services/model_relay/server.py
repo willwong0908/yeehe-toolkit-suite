@@ -1,0 +1,274 @@
+"""Yeehe managed-model gateway. Run one uvicorn worker behind TLS."""
+import argparse
+import re
+import asyncio
+import base64
+import getpass
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from contextlib import asynccontextmanager
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+from .ledger import Ledger, price, today
+
+PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI",
+             "gpt-6.1-terra":"GPT","gpt-6.2-sol":"GPT","claude-sonnet-5-5":"CLAUDE"}
+PURPOSES = {"translation","review"}
+UPSTREAM = "https://api-slb.rayinai.com/v1/chat/completions"
+
+
+def digest(key, text):
+    return hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest()
+
+
+def credential(req):
+    scheme, _, key = req.headers.get("authorization","").partition(" ")
+    if scheme.lower() != "bearer" or not key:
+        raise HTTPException(401,"需要登录")
+    return key
+
+
+def settings():
+    cfg = json.loads(Path(os.environ["RELAY_CONFIG"]).read_text(encoding="utf-8-sig"))
+    for r in cfg["rates"].values():
+        tiers = [r]
+        if "long_context" in r:
+            tier = r["long_context"]
+            if type(tier.get("above")) is not int or tier["above"] < 1:
+                raise ValueError("长上下文档位阈值无效")
+            tiers.append(tier)
+        for tier in tiers:
+            fields = ["input", "output", "cache_read", "cache_write"]
+            if "cache_write_1h" in tier:
+                fields.append("cache_write_1h")
+            for field in fields:
+                value = Decimal(str(tier[field]))
+                if not value.is_finite() or value < 0 or (field in ("input","output") and value == 0):
+                    raise ValueError("模型价格配置无效")
+    if cfg.get("currency") != "CNY" or cfg.get("unit") != "million_tokens":
+        raise ValueError("模型价格须配置为人民币 / 百万 token")
+    for user in cfg["users"].values():
+        if not user.get("id") or not user.get("name"):
+            raise ValueError("用户映射缺少 id 或姓名")
+    return cfg
+
+
+async def send_alert(client, db, feishu, a):
+    try:
+        t = await client.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+              json={"app_id":feishu["FEISHU_APP_ID"],"app_secret":feishu["FEISHU_APP_SECRET"]})
+        t.raise_for_status()
+        token = t.json()["tenant_access_token"]
+        headers = {"Authorization": "Bearer " + token}
+        base = "https://open.feishu.cn/open-apis/im/v1/messages"
+        message_id = a["message_id"]
+        owner = feishu["FEISHU_OWNER_OPEN_ID"]
+        if not message_id:
+            msg = f"{a['day']} {a['name']} 的 AI 翻译与审校预估花费已达 ¥{a['amount']/1e6:.2f}。当日额度 ¥100，后续批次已暂停。"
+            r = await client.post(base, params={"receive_id_type":"open_id"},headers=headers,
+                json={"receive_id":owner,"msg_type":"text","content":json.dumps({"text":msg},ensure_ascii=False),"uuid":a["id"]})
+            r.raise_for_status()
+            receipt = r.json()
+            if receipt.get("code") != 0 or not receipt.get("data",{}).get("message_id"):
+                return
+            message_id = receipt["data"]["message_id"]
+            db.message_sent(a["id"], message_id, owner)
+        elif a["recipient_id"] != owner:
+            # The original DM and its urgency must share the configured recipient.
+            return
+        urgent = await client.patch(base+"/"+message_id+"/urgent_app", headers=headers,
+            params={"user_id_type":"open_id"}, json={"user_id_list":[owner]})
+        urgent.raise_for_status()
+        receipt = urgent.json()
+        if receipt.get("code") == 0 and isinstance(receipt.get("data"),dict) and not receipt["data"].get("invalid_user_id_list"):
+            db.urgent_sent(a["id"])
+    except (httpx.HTTPError,KeyError,ValueError,TypeError):
+        return  # The next worker pass reads the last acknowledged stage.
+
+
+def create_app():
+    cfg = settings()
+    master = os.environ["RELAY_HMAC_SECRET"]
+    admin_key = os.environ["RELAY_ADMIN_TOKEN"]
+    if len(master)<32 or len(admin_key)<32:
+        raise ValueError("网关签名密钥和管理凭据各至少 32 字符")
+    feishu = {k:os.environ[k] for k in ("FEISHU_APP_ID","FEISHU_APP_SECRET","FEISHU_OWNER_OPEN_ID")}
+    if not feishu["FEISHU_OWNER_OPEN_ID"].startswith("ou_"):
+        raise ValueError("需要配置负责人的飞书 open_id")
+    db = Ledger(os.environ["RELAY_DB"])
+    locks = {u["id"]:asyncio.Lock() for u in cfg["users"].values()}
+
+    async def alerts(client):
+        while True:
+            a = db.next_alert()
+            if a:
+                await send_alert(client, db, feishu, a)
+            await asyncio.sleep(1 if a else 5)
+
+    @asynccontextmanager
+    async def life(app):
+        async with httpx.AsyncClient(timeout=150,follow_redirects=False) as client:
+            app.state.http=client
+            worker=asyncio.create_task(alerts(client))
+            try:
+                yield
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker,return_exceptions=True)
+
+    app=FastAPI(lifespan=life,docs_url=None,redoc_url=None,openapi_url=None)
+
+    @app.get("/health")
+    async def health():
+        return {"service":"yeehe-model-relay","version":1}
+
+    def administrator(req):
+        auth=req.headers.get("authorization","")
+        if auth.lower().startswith("basic "):
+            try:
+                name, key = base64.b64decode(auth[6:],validate=True).decode().split(":",1)
+            except (ValueError,UnicodeError):
+                name,key="",""
+            if name=="admin" and secrets.compare_digest(key.encode(),admin_key.encode()):
+                return
+        elif auth.startswith("Bearer ") and secrets.compare_digest(auth[7:].encode(),admin_key.encode()):
+            return
+        raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe model gateway"'})
+
+    def user(req):
+        parts=credential(req).split(".")
+        if len(parts)==3:
+            fp,exp,signature=parts
+            if (len(exp)<13 and exp.isascii() and exp.isdigit() and int(exp)>time.time()
+                and fp in cfg["users"] and hmac.compare_digest(signature.encode(),digest(master,"session:"+fp+"."+exp).encode())):
+                return cfg["users"][fp]
+        raise HTTPException(401,"网关会话无效")
+
+    def models():
+        flags=db.switches()
+        return [dict(id=m,priced=m in cfg["rates"],configured=bool(os.getenv("RAYIN_"+p+"_KEY")),
+                     **flags.get(m,{"translation":False,"review":False})) for m,p in PROVIDERS.items()]
+
+    @app.post("/v1/session")
+    async def session(req:Request):
+        fp=digest(master,"identity:"+credential(req))
+        if fp not in cfg["users"]:
+            raise HTTPException(401,"此账号未登记使用托管模型")
+        value=fp+"."+str(int(time.time())+900)
+        return {"access_token":value+"."+digest(master,"session:"+value),"expires_in":900}
+
+    @app.get("/v1/models")
+    async def available(req:Request,purpose:str):
+        user(req)
+        if purpose not in PURPOSES:
+            raise HTTPException(400,"用途无效")
+        return {"object":"list","data":[{"id":m["id"],"object":"model"} for m in models()
+                    if m[purpose] and m["priced"] and m["configured"]]}
+
+    @app.get("/admin")
+    @app.get("/admin/")
+    async def dashboard(req:Request):
+        administrator(req)
+        return FileResponse(Path(__file__).with_name("dashboard.html"), headers={"Cache-Control":"no-store"})
+
+    @app.get("/admin/models")
+    async def catalog(req:Request):
+        administrator(req)
+        return {"data":models()}
+
+    @app.put("/admin/models/{model}")
+    async def update(model:str,req:Request):
+        administrator(req)
+        opts=await req.json()
+        if model not in PROVIDERS or not isinstance(opts,dict) or set(opts)!=PURPOSES or any(type(b)!=bool for b in opts.values()):
+            raise HTTPException(400,"模型或用途无效")
+        if any(opts.values()) and (model not in cfg["rates"] or not os.getenv("RAYIN_"+PROVIDERS[model]+"_KEY")):
+            raise HTTPException(409,"请先配置模型价格和服务端凭据")
+        db.switch(model,opts["translation"],opts["review"])
+        return {"id":model,**opts}
+
+    @app.get("/admin/usage")
+    async def usage(req:Request,day:date=None):
+        administrator(req)
+        return db.summary(day.isoformat() if day else today())
+
+    @app.post("/v1/chat/completions")
+    async def complete(req:Request):
+        account=user(req)
+        body=await req.json()
+        if not isinstance(body,dict):
+            raise HTTPException(400,"请求格式无效")
+        model,purpose=body.get("model"),body.get("purpose")
+        if not isinstance(model,str) or not isinstance(purpose,str) or model not in PROVIDERS or purpose not in PURPOSES or body.get("stream"):
+            raise HTTPException(400,"模型、用途或流式配置无效")
+        messages=body.get("messages")
+        if not isinstance(messages,list) or not messages:
+            raise HTTPException(400,"缺少消息")
+        data={k:v for k,v in body.items() if k in
+              {"model","messages","max_tokens","response_format","temperature","reasoning_effort"}}
+        if not all(isinstance(m,dict) and m.get("role") in ("system","user","assistant") and isinstance(m.get("content"),str) for m in messages):
+            raise HTTPException(400,"托管模型只接受文本消息")
+        key=req.headers.get("idempotency-key")
+        if key is not None and not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}",key):
+            raise HTTPException(400,"请求编号无效")
+        rid=digest(master,"request:"+account["id"]+"\x00"+key) if key else None
+        async with locks[account["id"]]:
+            if not any(m["id"]==model and m[purpose] and m["priced"] and m["configured"] for m in models()):
+                raise HTTPException(403,"该模型已停用或未配置费率")
+            try:
+                rid=db.begin(account["id"],account["name"],model,purpose,today(),rid)
+            except FileExistsError as exc:
+                raise HTTPException(409,str(exc))
+            except OverflowError as exc:
+                raise HTTPException(429,str(exc))
+            except RuntimeError as exc:
+                raise HTTPException(503,str(exc))
+            try:
+                resp=await app.state.http.post(UPSTREAM,json=data,headers={
+                    "Authorization":"Bearer "+os.environ["RAYIN_"+PROVIDERS[model]+"_KEY"]})
+            except httpx.HTTPError:
+                raise HTTPException(502,"上游请求状态待核对 "+rid)
+            if not resp.is_success:
+                # A timeout or server failure can follow a billed completion.
+                if resp.status_code in (400,401,403,404,422,429):
+                    db.settle(rid,0,0,"rejected")
+                raise HTTPException(502,f"模型服务返回 {resp.status_code}（{rid}）")
+            try:
+                result=resp.json()
+                n,cost=price(result["usage"],cfg["rates"][model])
+            except (ValueError,KeyError,TypeError):
+                raise HTTPException(502,"上游未返回可计量用量，须核对 "+rid)
+            db.settle(rid,n,cost)
+            return result
+
+    return app
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("action",choices=["fingerprint","pending","settle"])
+    parser.add_argument("--id")
+    parser.add_argument("--tokens",type=int)
+    parser.add_argument("--cny",type=Decimal)
+    args=parser.parse_args()
+    if args.action=="fingerprint":
+        print(digest(os.environ["RELAY_HMAC_SECRET"],"identity:"+getpass.getpass("DeepSeek key: ")))
+    else:
+        db=Ledger(os.environ["RELAY_DB"])
+        if args.action=="pending":
+            with db.db() as c:
+                for row in c.execute("SELECT id,day,uid,model FROM calls WHERE state='pending'"):
+                    print(*row)
+        elif args.id and args.tokens is not None and args.tokens>=0 and args.cny is not None and args.cny.is_finite() and args.cny>=0:
+            db.settle(args.id,args.tokens,int(args.cny*1000000))
+        else:
+            parser.error("supply --id, --tokens, --cny")

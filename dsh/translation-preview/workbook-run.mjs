@@ -79,6 +79,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
       size += chars
     }
   }
+  const recoveries = []
   const ids = new Array(batches.length)
   const coordinates = batches.flatMap(batch=>batch.rows.map(({sheet,excelRow,targetCol})=>({sheet,excelRow,targetCol})))
   checkpoint?.plan(batches,coordinates)
@@ -104,6 +105,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
         const batch = await timed('modelMs', () => generate({sourceLanguage,targetLanguage,
           rows:rows.map((r,j) => evidence ? {...r,batchId:evidence.batchId,row:j+1} : r),requirements:options.requirements}))
         if(!batch.generationId)throw Error('翻译批次没有可交付的译文编号。')
+        if (batch.recovery) recoveries.push({batch:i+1,...batch.recovery})
         ids[i] = batch.generationId
         checkpoint?.save(i,batch.generationId)
         finished += rows.length
@@ -117,5 +119,6 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
   if(!receipt.written)throw Error('本次写入 0 个待译单元格，不能作为已完成的翻译交付。')
   if(receipt.written+(receipt.preserved?.length||0)!==count)throw Error('导出覆盖不全，不能交付整表。')
   return {state:'completed',file:receipt.file,written:receipt.written,preserved:receipt.preserved?.length || 0,
+    ...(recoveries.length && {recoveries:recoveries.sort((a,b)=>a.batch-b.batch)}),
     warnings:[...warnings],batches:batches.length,timings:{...timings,elapsedMs:Math.round(performance.now()-start)}}
 }

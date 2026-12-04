@@ -1,5 +1,7 @@
 import {getProject, requireProject, projectAction, beginRemoval, endRemoval, saveExecutionModel} from './projects.mjs'
+import {recoverBatch} from './batch-recovery.mjs'
 import {requestExecutionJson,validateExecutionSelection} from './execution-model.mjs'
+import {createManagedModels,managedProvider} from './managed-models.mjs'
 import {legacyRoute} from './legacy-route.mjs'
 import {credentialRef} from '@deepseek-ai/dsh-credentials'
 import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.mjs'
@@ -53,6 +55,15 @@ export function apply(ctx) {
   async function requireKey() {
     if (!(await auth()).configured) throw Error('请先在译禾小助手绑定个人 DeepSeek API Key。')
   }
+  const managed=createManagedModels({readKey:async()=>{
+    const {ref}=await auth()
+    return (await ctx.credentials.resolve(ref))?.value
+  }})
+  function modelPurpose(module){
+    if(module==='translate')return 'translation'
+    if(module==='review')return 'review'
+    throw Error('当前分区不支持托管模型。')
+  }
   const cleaners=new Map(), removing=new Set()
   const registerCleaner=(module,cleaner)=>{
     if(cleaners.has(module))throw Error('重复注册项目清理器：'+module)
@@ -83,7 +94,23 @@ export function apply(ctx) {
   }
   ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
     confirmAction:(exec,question,options)=>confirmAction(ctx,exec,question,options),
-    executionJson:(...args)=>requestExecutionJson(ctx.llm,...args), legacyRoute:selection=>legacyRoute(ctx,selection),
+    executionJson:(route,id,messages,purpose,signal,batch)=>{
+      const generate=async input=>{
+        if(route.provider!==managedProvider)return requestExecutionJson(ctx.llm,route,id,input,purpose,signal)
+        const module=purpose==='yeehe-translation'?'translate':purpose==='yeehe-review'?'review':undefined
+        const project=requireProject(id,module)
+        if(project.resources.executionModel?.provider!==managedProvider || project.resources.executionModel.model!==route.model)
+          throw Error('项目的执行模型已更改，请重新发起任务。')
+        return managed.generate(route.model,modelPurpose(module),input,signal)
+      }
+      if(!batch)return generate(messages)
+      const module=purpose==='yeehe-review'?'review':'translate'
+      const format=async input=>{
+        const chat=await projectModel(ctx,id,module)
+        return requestExecutionJson(ctx.llm,chat,id,input,'yeehe-format-recovery',signal)
+      }
+      return recoverBatch({messages,batch,generate,format,signal})
+    }, legacyRoute:selection=>legacyRoute(ctx,selection),
     isTaskRunning:()=>activity.running, onTaskActivity:activity.subscribe,
     duringTask:activity.during, recordTask(sessionId,module,task) {
     const result=projectAction('record',{...task,sessionId,module})
@@ -113,8 +140,13 @@ export function apply(ctx) {
               ...(account.configured?{}:{projectSessionIds:projects.map(p=>p.sessionId)})}})
           }
           await requireKey()
+          if(op==='managedModels')return reply({ok:true,value:await managed.list(modelPurpose(requireProject(args.sessionId,args.module).module))})
           if(op==='setExecutionModel'){
-            const route=await validateExecutionSelection(ctx.llm,args.selection)
+            const projectModule=requireProject(args.sessionId,args.module).module
+            const managedSelection=args.selection?.provider===managedProvider
+            if(managedSelection && !(await managed.list(modelPurpose(projectModule))).includes(args.selection.model))
+              throw Error('此模型已停用，请重新选择。')
+            const route=managedSelection?{provider:managedProvider,model:args.selection.model}:await validateExecutionSelection(ctx.llm,args.selection)
             const previous=requireProject(args.sessionId,args.module).resources.executionModel
             const project=saveExecutionModel(args.sessionId,args.module,route)
             if(JSON.stringify(previous??null)!==JSON.stringify(route))

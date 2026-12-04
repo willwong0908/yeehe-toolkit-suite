@@ -44,7 +44,7 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
     if(running)return running
   }
   function result(receipt){
-    return {generationId,model:receipt.selection.model,rows:receipt.rows.map((r,i)=>({generationRow:i+1,translation:r.translation}))}
+    return {generationId,model:receipt.selection.model,...(receipt.recovery && {recovery:receipt.recovery}),rows:receipt.rows.map((r,i)=>({generationRow:i+1,translation:r.translation}))}
   }
   const generateOnce=async()=>{
     const response=await generate(selection,messages)
@@ -65,7 +65,7 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
       const {sheet,excelRow,sourceCol,targetCol}=original
       return {sheet,excelRow,sourceCol,targetCol,source:original.source,reference,translation:out.translation}
     })
-    const receipt={fileKey,rows:translated,selection,targetLanguage}
+    const receipt={fileKey,rows:translated,selection,targetLanguage,...(response.recovery && {recovery:response.recovery})}
     save(generationId,receipt)
     return result(receipt)
   }

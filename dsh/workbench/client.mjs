@@ -785,11 +785,23 @@ window.__ModuleLoader__.load({
       .ye-model-search input{font-size:12px}
       .ye-model-empty{padding:8px;color:var(--dsw-alias-label-tertiary);font-size:12px}
     `;
+    const managedNames={"gemini-3.8-flash":"Gemini 3.8 Flash","gemini-4-hydrogen":"Gemini 4 Hydrogen","gpt-6.1-terra":"GPT 6.1 Terra","gpt-6.2-sol":"GPT 6.2 Sol","claude-sonnet-5-5":"Claude Sonnet 5.5"};
     function ExecutionModelOption({api,sessionId,directory,locked,dismiss,reportFailure}){
       const overview=React.useSyncExternalStore(api.subscribeOverview,api.overview);
-      const {groups,status,error}=React.useSyncExternalStore(directory.store.subscribe,directory.store.getSnapshot);
+      const {groups:nativeGroups,status,error}=React.useSyncExternalStore(directory.store.subscribe,directory.store.getSnapshot);
       const project=overview?.projects?.find(p=>p.sessionId===sessionId);
       const [pane,setPane]=useState(null),[query,setQuery]=useState(""),[saving,setSaving]=useState(false);
+      const [managed,setManaged]=useState(null),[reload,setReload]=useState(0);
+      useEffect(()=>{
+        if(pane!=="model"||!["translate","review"].includes(project?.module))return;
+        let active=true;
+        api.action("managedModels",{sessionId,module:project.module}).then(ids=>{
+          if(active)setManaged({sessionId,ids});
+        }).catch(e=>{if(active)setManaged({sessionId,ids:[],error:e.message})});
+        return ()=>{active=false};
+      },[pane,sessionId,project?.module,api,reload]);
+      const remote=managed?.sessionId===sessionId?managed:null;
+      const groups=remote?.ids.length?[{id:"yeehe-managed",name:"公司提供",models:remote.ids.map(id=>({id,name:managedNames[id]||id}))},...nativeGroups]:nativeGroups;
       const opener=useRef(null),list=useRef(null),alive=useRef(true),savingRef=useRef(false);
       useEffect(()=>{alive.current=true;return()=>{alive.current=false}},[]);
       useEffect(()=>{if(!overview)void api.refreshOverview()},[api,overview]);
@@ -806,7 +818,7 @@ window.__ModuleLoader__.load({
       const model=groups.find(g=>g.id===selection?.provider)?.models.find(m=>m.id===selection.model);
       const reasoning=model?.reasoning,effective=selection?.reasoningEffort??reasoning?.defaultEffort;
       const effortText=reasoning?.efforts.find(level=>level.id===effective)?.name||effective||"模型默认";
-      const modelText=model?.name||(selection?selection.model+(status==="ready"?"（不可用）":""):"跟随对话模型");
+      const modelText=model?.name||(selection?(selection.provider==="yeehe-managed"?managedNames[selection.model]||selection.model:selection.model)+((selection.provider==="yeehe-managed"?remote&&!remote.error:status==="ready")?"（不可用）":""):"跟随对话模型");
       function drill(event,kind){
         opener.current=event.currentTarget;setQuery("");setPane(kind);
       }
@@ -860,6 +872,7 @@ window.__ModuleLoader__.load({
             follow&&choice("follow","跟随对话模型",!selection,null),
             ...resultGroups.map(g=>h(icons.MenuGroup,{key:g.id,label:g.name||g.id},
               g.models.map(m=>choice(m.id,m.name||m.id,g.id===selection?.provider&&m.id===selection?.model,{provider:g.id,model:m.id})))),
+            remote?.error&&h("button",{type:"button",className:"ye-model-choice",title:remote.error,onClick:()=>setReload(n=>n+1)},"重新读取公司模型"),
             status==="error"&&h("button",{type:"button",className:"ye-model-choice",title:error,onClick:()=>directory.load().catch(e=>reportFailure(e.message))},"重新读取模型"),
             !follow&&!resultGroups.length&&h("div",{className:"ye-model-empty",role:"status"},"未找到匹配的模型")):
             reasoning&&h(React.Fragment,null,choice("default","模型默认",selection.reasoningEffort===undefined,{provider:selection.provider,model:selection.model}),

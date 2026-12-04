@@ -1,0 +1,145 @@
+"""Persistent local-day usage ledger. All stored money is in millionths of CNY."""
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+
+LIMIT = 100_000_000
+BEIJING = timezone(timedelta(hours=8))
+
+
+def today():
+    return datetime.now(BEIJING).date().isoformat()
+
+
+def price(usage, rates):
+    def count(value):
+        if type(value) is not int or value < 0:
+            raise ValueError("invalid token count")
+        return value
+    prompt = count(usage["prompt_tokens"])
+    output = count(usage["completion_tokens"])
+    details = usage.get("prompt_tokens_details") or {}
+    breakdown = details.get("cache_creation") or usage.get("cache_creation") or {}
+    short = count(breakdown.get("ephemeral_5m_input_tokens", 0))
+    hour = count(breakdown.get("ephemeral_1h_input_tokens", 0))
+    read = count(details.get("cached_tokens", 0))
+    write = count(details.get("cache_creation_tokens", short + hour))
+    if short + hour > write or read + write > prompt:
+        raise ValueError("inconsistent cache counters")
+    tier = rates.get("long_context")
+    if tier and prompt > tier["above"]:
+        rates = tier
+    normal = Decimal(str(rates["input"]))
+    short_price = Decimal(str(rates["cache_write"]))
+    hour_price = Decimal(str(rates.get("cache_write_1h", short_price)))
+    # Unreported cache usage is ordinary input. Only confirmed writes with
+    # an unspecified lifetime use the higher configured creation rate.
+    writes = short * short_price + hour * hour_price + (write-short-hour) * max(short_price,hour_price)
+    amount = ((prompt-read-write)*normal + read*Decimal(str(rates["cache_read"]))
+              + writes + output*Decimal(str(rates["output"])))
+    return prompt + output, int(amount.to_integral_value(rounding=ROUND_HALF_UP))
+
+
+class Ledger:
+    def __init__(self, path):
+        self.path = path
+        with self.db() as c:
+            c.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS calls(
+              id TEXT PRIMARY KEY,day TEXT NOT NULL,uid TEXT NOT NULL,name TEXT NOT NULL,
+              model TEXT NOT NULL,purpose TEXT NOT NULL,state TEXT NOT NULL,
+              tokens INTEGER NOT NULL DEFAULT 0,amount INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS by_user ON calls(day,uid,state);
+            CREATE TABLE IF NOT EXISTS alerts(
+              day TEXT NOT NULL,uid TEXT NOT NULL,name TEXT NOT NULL,amount INTEGER NOT NULL,
+              id TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',retry_at INTEGER DEFAULT 0,
+              PRIMARY KEY(day,uid));
+            CREATE TABLE IF NOT EXISTS switches(
+              model TEXT PRIMARY KEY,translation INTEGER NOT NULL,review INTEGER NOT NULL);
+            """)
+            c.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in c.execute("PRAGMA table_info(alerts)")}
+            for name in ("message_id", "recipient_id"):
+                if name not in columns:
+                    c.execute(f"ALTER TABLE alerts ADD COLUMN {name} TEXT")
+
+    @contextmanager
+    def db(self):
+        c = sqlite3.connect(self.path, timeout=10)
+        c.row_factory = sqlite3.Row
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
+
+    def begin(self, uid, name, model, purpose, day, rid=None):
+        rid = rid or uuid.uuid4().hex
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("SELECT id FROM calls WHERE id=?", (rid,)).fetchone():
+                raise FileExistsError("这笔请求已登记，请检查上一笔结果")
+            pending, total = c.execute(
+                "SELECT COUNT(CASE WHEN state='pending' THEN 1 END),COALESCE(SUM(amount),0) FROM calls WHERE day=? AND uid=?", (day, uid)
+            ).fetchone()
+            if total >= LIMIT:
+                raise OverflowError("当日额度已用完")
+            if pending:
+                raise RuntimeError("上一笔用量待核对")
+            c.execute("INSERT INTO calls(id,day,uid,name,model,purpose,state) VALUES(?,?,?,?,?,?,'pending')",
+                      (rid, day, uid, name, model, purpose))
+        return rid
+
+    def settle(self, rid, tokens, amount, state="done"):
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not c.execute("UPDATE calls SET state=?,tokens=?,amount=? WHERE id=? AND state='pending'",
+                             (state,tokens,amount,rid)).rowcount:
+                return
+            row = c.execute("SELECT day,uid,name FROM calls WHERE id=?", (rid,)).fetchone()
+            total = c.execute("SELECT SUM(amount) FROM calls WHERE day=? AND uid=?",(row[0],row[1])).fetchone()[0]
+            if total > LIMIT:
+                c.execute("INSERT OR IGNORE INTO alerts(day,uid,name,amount,id) VALUES(?,?,?,?,?)",
+                          (*row,total,str(uuid.uuid4())))
+
+    def summary(self, day):
+        with self.db() as c:
+            rows = c.execute("""
+              SELECT c.uid AS id,MAX(c.name) AS name,SUM(tokens) AS tokens,
+                SUM(c.amount)/1000000.0 AS estimated_cost,COUNT(*) AS requests,
+                SUM(c.state='pending') AS pending,MAX(a.state) AS alert_status
+              FROM calls c LEFT JOIN alerts a ON c.uid=a.uid AND c.day=a.day
+              WHERE c.day=? GROUP BY c.uid ORDER BY SUM(c.amount) DESC
+            """,(day,)).fetchall()
+        users = [dict(r) for r in rows]
+        return dict(day=day,currency="CNY",limit=100,users=users,tokens=sum(r["tokens"] for r in users),
+                    estimated_cost=round(sum(r["estimated_cost"] for r in users),6))
+
+    def switches(self):
+        with self.db() as c:
+            return {r[0]:{"translation":bool(r[1]),"review":bool(r[2])} for r in c.execute("SELECT * FROM switches")}
+
+    def switch(self, model, translation, review):
+        with self.db() as c:
+            c.execute("INSERT OR REPLACE INTO switches VALUES(?,?,?)",(model,translation,review))
+
+    def next_alert(self):
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row=c.execute("SELECT * FROM alerts WHERE state IN ('pending','urgent_pending') AND retry_at<=? ORDER BY day LIMIT 1",(int(time.time()),)).fetchone()
+            if row:
+                c.execute("UPDATE alerts SET retry_at=? WHERE id=?",(int(time.time())+90,row["id"]))
+                return dict(row)
+
+    def message_sent(self, alert, message, recipient):
+        with self.db() as c:
+            c.execute("UPDATE alerts SET state='urgent_pending',message_id=?,recipient_id=? WHERE id=? AND state='pending'",
+                      (message,recipient,alert))
+
+    def urgent_sent(self, alert):
+        with self.db() as c:
+            c.execute("UPDATE alerts SET state='urgent_sent' WHERE id=? AND state='urgent_pending'", (alert,))

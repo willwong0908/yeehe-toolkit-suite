@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {recoverBatch} from './batch-recovery.mjs'
+
+const rows = [{id:1,source:'保存'},{id:2,source:'继续'},{id:3,source:'返回'}]
+const replies = ['Save','Continue','Back'].map((translation,i)=>({id:i+1,translation}))
+const messages = [{role:'system',content:'translate to English'},{role:'user',content:JSON.stringify({rows})}]
+const batch = {index:1,field:'rows'}
+const unexpected = () => assert.fail('unexpected model call')
+
+test('complete out-of-order response needs one execution call', async()=>{
+  const result = await recoverBatch({batch,messages,format:unexpected,generate:async()=>({items:[...replies].reverse()})})
+  assert.deepEqual(result,{items:replies})
+})
+
+for(const prose of [true,false]) test('recover two anchored results and re-request only the missing ID, prose='+prose,async()=>{
+  let calls=0
+  const raw='保存 → Save\n继续 → Continue'
+  const generate=async packet=>{
+    if(++calls===1){
+      if(prose)throw Object.assign(Error('format'),{modelReply:raw})
+      return {answer:raw}
+    }
+    assert.deepEqual(JSON.parse(packet[1].content).rows,[rows[2]])
+    return {items:[replies[2]]}
+  }
+  const format=async packet=>{
+    assert.ok(JSON.parse(packet[1].content).reply.includes('Save'))
+    return {items:[{...replies[0],reply_quote:'保存 → Save'},{...replies[1],reply_quote:'继续 → Continue'},
+      {...replies[2],reply_quote:'保存 → Save'}]}
+  }
+  const result=await recoverBatch({batch,messages,generate,format})
+  assert.deepEqual(result,{items:replies,recovery:{retained:2,retried:1,formatCalls:1}})
+  assert.equal(calls,2)
+})
+
+test('duplicate and unknown IDs cannot overwrite accepted results',async()=>{
+  let calls=0
+  const result=await recoverBatch({batch,messages,format:unexpected,generate:async packet=>{
+    if(!calls++)return {items:[...replies,replies[1],{id:10,translation:'wrong'}]}
+    assert.deepEqual(JSON.parse(packet[1].content).rows,[rows[1]])
+    return {items:[{id:1,translation:'wrong'},replies[1]]}
+  }})
+  assert.deepEqual(result.items,replies)
+})
+
+test('scoped review retry preserves instructions, requests evidence only for the missing item',async()=>{
+  const prefix='样例🎮\n', suffix='\n审核全部返回的 ID'
+  const items=[{id:'en1',source:'一'},{id:'en2',source:'二'}]
+  const input={items,questions:{en1:[1],en2:[2]},initial_results:items}
+  const text=JSON.stringify(input)
+  const messages=[{role:'user',content:prefix+text+suffix},{role:'user',content:'历史翻译'}]
+  const batch={index:0,field:'items',bounds:[prefix.length,prefix.length+text.length]}
+  const verdict=id=>({id,has_issue:false,issue_type:'',issue:'',suggestion:''})
+  let calls=0
+  const result=await recoverBatch({batch,messages,format:unexpected,generate:async packet=>{
+    if(!calls++)return {items:[verdict('en1')],context_requests:[{item_id:'en1'}]}
+    assert.deepEqual(packet[1],messages[1])
+    assert.equal(packet[0].content,prefix+JSON.stringify({items:[items[1]],questions:{en2:[2]},initial_results:[items[1]]})+suffix)
+    return {items:[verdict('en2')]}
+  }})
+  assert.deepEqual(result.items,items.map(r=>verdict(r.id)))
+  assert.deepEqual(result.context_requests,[{item_id:'en1'}])
+})
+
+test('review TM handoff and transport failures do not generate replacement requests',async()=>{
+  const tm={tm_queries:['rank']}
+  assert.equal(await recoverBatch({batch:{...batch,allowTM:true},messages,format:unexpected,generate:async()=>tm}),tm)
+  let calls=0
+  await assert.rejects(recoverBatch({batch,messages,format:unexpected,generate:async()=>{calls++;throw Error('429')}}),/429/)
+  assert.equal(calls,1)
+  await assert.rejects(recoverBatch({batch,messages,format:unexpected,generate:unexpected,signal:AbortSignal.abort()}),{name:'AbortError'})
+})
+
+test('unresolved output never commits a partial packet',async()=>{
+  let calls=0
+  await assert.rejects(recoverBatch({batch,messages,format:unexpected,generate:async()=>{calls++;return {items:[replies[0]]}}}),/2 条无法可靠对应/)
+  assert.equal(calls,2)
+})
+
+test('translation stores the reconstructed rows at their original Excel coordinates',async()=>{
+  const {translateBatch,resolveGeneratedRow}=await import('../translation-preview/specialist.mjs')
+  const {createManagedModels}=await import('./managed-models.mjs')
+  const {requestExecutionJson}=await import('./execution-model.mjs')
+  let specialistCalls=0, formatCalls=0, receipt
+  const dataRows=rows.map(({source},i)=>({source,sheet:'UI',excelRow:5+i,sourceCol:1,targetCol:3}))
+  const managed=createManagedModels({readKey:async()=>'local-test',request:async(url,options)=>{
+    let data
+    if(url.endsWith('/health'))data={service:'yeehe-model-relay',version:1}
+    else if(url.endsWith('/v1/session'))data={access_token:'test-session',expires_in:600}
+    else {
+      assert.ok(url.endsWith('/v1/chat/completions'))
+      const input=JSON.parse(options.body)
+      assert.equal(input.model,'gpt-6.2-sol')
+      const missing=JSON.parse(input.messages[1].content).rows.map(r=>r.id)
+      assert.deepEqual(missing,++specialistCalls===1?[1,2,3]:[3])
+      data={choices:[{finish_reason:'stop',message:{content:specialistCalls===1?'保存 → Save；继续 → Continue':JSON.stringify({items:[replies[2]]})}}]}
+    }
+    return {ok:true,json:async()=>data}
+  }})
+  const llm={async *stream(options){
+    formatCalls++
+    assert.equal(options.purpose,'yeehe-format-recovery')
+    assert.equal(options.model,'chat-test')
+    yield {type:'text-delta',text:JSON.stringify({items:[{...replies[1],reply_quote:'继续 → Continue'},{...replies[0],reply_quote:'保存 → Save'}]})}
+    yield {type:'finish',reason:{kind:'stop'}}
+  }}
+  const output=await translateBatch({fileKey:'workbook',selection:{provider:'yeehe-managed',model:'gpt-6.2-sol'},
+    args:{sourceLanguage:'中文',targetLanguage:'英语',rows:dataRows},
+    evidenceFor:()=>({evidence:{tb:[],tm:[]}}),save:(id,value)=>{receipt=value},
+    generate:(selection,messages)=>recoverBatch({batch,messages,
+      generate:packet=>managed.generate(selection.model,'translation',packet),
+      format:packet=>requestExecutionJson(llm,{model:'chat-test'},'pt',packet,'yeehe-format-recovery')})})
+  assert.deepEqual(output.recovery,{retained:2,retried:1,formatCalls:1})
+  assert.equal(formatCalls,1)
+  for(const [i,row] of dataRows.entries()){
+    const cell=resolveGeneratedRow({...row,generationId:output.generationId,generationRow:i+1},{},receipt,'workbook')
+    assert.equal(cell.translation,replies[i].translation)
+    assert.equal(cell.excelRow,5+i)
+    assert.equal(cell.targetCol,3)
+  }
+})

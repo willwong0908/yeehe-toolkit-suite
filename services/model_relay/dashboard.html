@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>模型管理台 · 译禾小助手</title>
+  <style>
+    *{box-sizing:border-box}
+    :root{color-scheme:light;--ink:#242720;--muted:#62675e;--edge:#d9ddd5;--bg:#f6f7f4;--green:#42684b}
+    body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+    header{background:#222720;color:white;padding:16px max(16px,calc((100vw - 1080px)/2));display:flex;align-items:center;gap:16px}
+    header strong{font-size:18px}header span{border-left:1px solid #646a60;padding-left:16px;color:#e0e3dc}
+    main{max-width:1128px;margin:auto;padding:28px 24px 48px}
+    h1,h2,p{margin:0}h1{font-size:28px}h2{font-size:18px}
+    .head,.bar,nav,.summary{display:flex;align-items:center;gap:14px}
+    .head,.bar{justify-content:space-between;flex-wrap:wrap}
+    nav{border-bottom:1px solid var(--edge);margin:18px 0;gap:24px}
+    button,input{font:inherit;color:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible{outline:3px solid #6b90bd;outline-offset:2px}
+    nav button{background:none;border:0;border-bottom:3px solid transparent;padding:9px 0;color:var(--muted)}
+    nav button[aria-pressed=true]{border-color:var(--ink);font-weight:650;color:var(--ink)}
+    input,.reload{background:white;border:1px solid var(--edge);padding:5px 9px;border-radius:5px}
+    .summary,article{background:white;border:1px solid var(--edge);border-radius:12px;padding:22px 25px}
+    .summary{gap:52px;align-items:baseline;margin-bottom:14px}
+    .summary span,.bar small,.stamp,.note{color:var(--muted);font-size:13px}
+    .summary strong{display:block;font-size:28px}.summary div:first-child strong{font-size:34px}
+    .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;margin-top:9px}
+    th,td{text-align:right;padding:12px 9px;border-bottom:1px solid #e5e8e1}
+    th{font-size:12px;font-weight:550;color:var(--muted)}th:first-child,td:first-child{text-align:left;padding-left:0}
+    tr:last-child td{border:0}.warn{color:#985126}.error{color:#a1342e}
+    .note{margin-top:10px}.feedback{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
+    [role=switch]{border:0;background:#8c9188;border-radius:20px;width:36px;height:22px;padding:3px;vertical-align:middle}
+    [role=switch]:before{content:"";display:block;background:white;border-radius:50%;width:16px;height:16px}
+    [role=switch][aria-checked=true]{background:var(--green)}[role=switch][aria-checked=true]:before{margin-left:auto}
+    button:disabled{opacity:.55;cursor:default}[hidden]{display:none!important}
+    @media(max-width:600px){main{padding:18px 12px}header{padding:12px 16px}.summary,article{padding:15px 12px}.summary{gap:26px}.summary strong,.summary div:first-child strong{font-size:23px}.bar{gap:4px}th,td{font-size:12px;padding:10px 5px}h1{font-size:24px}}
+  </style>
+</head>
+<body>
+<header><strong>译禾小助手</strong><span>模型管理台</span></header>
+<main>
+  <div class="head"><h1>用量与费用</h1><label id="date-label">北京时间 <input type="date" id="day"></label></div>
+  <nav aria-label="管理视图">
+    <button aria-controls="usage" id="usage-tab" aria-pressed="true">用户用量</button>
+    <button aria-controls="models" id="models-tab" aria-pressed="false">模型开放</button>
+  </nav>
+  <section id="usage">
+    <div class="summary">
+      <div><span>预估花费</span><strong id="cost">—</strong></div>
+      <div><span>总 token</span><strong id="tokens">—</strong></div>
+    </div>
+    <article><div class="bar"><h2>每人用量</h2><small id="limit"></small></div>
+      <div class="scroll"><table><thead><tr><th scope="col">姓名</th><th scope="col">总 token</th><th scope="col">预估花费</th><th scope="col">飞书提醒</th></tr></thead><tbody id="users"></tbody></table></div>
+      <p id="pending" class="note" hidden></p>
+    </article>
+  </section>
+  <section id="models" hidden>
+    <article><div class="bar"><h2>模型开放</h2><small>分别设置翻译和审校的可选模型</small></div>
+      <div class="scroll"><table><thead><tr><th scope="col">上游模型</th><th scope="col">费率</th><th scope="col">AI 翻译</th><th scope="col">AI 审校</th></tr></thead><tbody id="catalog"></tbody></table></div>
+    </article>
+  </section>
+  <div class="feedback"><span class="stamp" role="status" id="status">正在读取…</span><button class="reload" id="reload">刷新</button></div>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const dateField = el('day');
+const dateFormatter = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
+const currentDay = () => dateFormatter.format(new Date());
+const clock = new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+const money = new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY',minimumFractionDigits:2,maximumFractionDigits:2});
+function format(number,formatter) {
+  if(number == null || number === '' || !Number.isFinite(Number(number))) return '—';
+  return formatter.format(Number(number));
+}
+let view = 'usage', generation = 0, saving = false, lastToday = currentDay(), authFailed = false;
+dateField.value = lastToday;
+dateField.max = lastToday;
+const counts = new Intl.NumberFormat('zh-CN');
+function status(message,failed=false) {
+  el('status').textContent = message;
+  el('status').classList.toggle('error',failed);
+}
+async function api(url,options={}) {
+  const path = location.pathname.replace(/\/admin\/?$/, '') + url;
+  const response = await fetch(path,{...options,mode:'same-origin',credentials:'same-origin',cache:'no-store',redirect:'error'});
+  if(!response.ok) {
+    if(response.status===401 || response.status===403) { authFailed=true;throw Error('当前账号未取得管理权限。'); }
+    throw Error('服务返回 HTTP '+response.status+'。');
+  }
+  return response.status===204 ? null : response.json();
+}
+function messageRow(table,message) {
+  const cell=table.insertRow().insertCell();
+  cell.colSpan=4;cell.textContent=message;
+}
+function textCell(row,value) { const cell=row.insertCell();cell.textContent=value;return cell; }
+function showUsage(data) {
+  if(data.day!==dateField.value || data.currency!=='CNY' || !Array.isArray(data.users)) throw Error('用量回执格式异常。');
+  el('cost').textContent=format(data.estimated_cost,money);
+  el('tokens').textContent=format(data.tokens,counts);
+  el('limit').textContent='每人每天超过 '+format(data.limit,money)+' 时提醒';
+  const tbody=el('users');tbody.replaceChildren();
+  const users=[...data.users].sort((a,b)=>(b.estimated_cost??-1)-(a.estimated_cost??-1));
+  for(const user of users) {
+    const row=tbody.insertRow();
+    textCell(row,user.name || user.id);
+    textCell(row,format(user.tokens,counts));
+    textCell(row,format(user.estimated_cost,money));
+    const alertStates={pending:'私聊待发送',urgent_pending:'私聊已发送 · 待加急',urgent_sent:'已应用内加急',sent:'私聊已发送',retry:'待重试',failed:'发送失败',sending:'发送中',none:'—'};
+    const alert=textCell(row,alertStates[user.alert_status]??(user.alert_status?'状态待核对':'—'));
+    if(user.alert_status && user.alert_status!=='none') alert.className='warn';
+  }
+  if(!users.length) messageRow(tbody,'当天还没有调用。');
+  const pending=users.reduce((n,u)=>n+(Number(u.pending)||0),0);
+  el('pending').hidden=pending===0;
+  el('pending').textContent=pending+' 条请求的费用待核算。';
+}
+function makeSwitch(row,model,key,label) {
+  const button=document.createElement('button');
+  button.type='button';button.setAttribute('role','switch');
+  button.setAttribute('aria-label',model.id+' '+label);
+  button.setAttribute('aria-checked',String(model[key]));
+  button.onclick=async()=>{
+    if(saving) return;
+    saving=true;generation++;
+    document.querySelectorAll('[role=switch]').forEach(b=>b.disabled=true);
+    status('正在保存…');
+    try {
+      const values={translation:model.translation,review:model.review};
+      values[key]=!values[key];
+      await api('/admin/models/'+encodeURIComponent(model.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});
+      model[key]=values[key];button.setAttribute('aria-checked',String(values[key]));
+      if(view==='models')status('已保存 · '+clock.format(new Date()));
+    } catch(error) {
+      if(view==='models')status('保存未确认，刷新后核对。'+error.message,true);
+    } finally {
+      saving=false;
+      document.querySelectorAll('[role=switch]').forEach(b=>b.disabled=false);
+      if(view!=='models')refresh();
+    }
+  };
+  row.insertCell().append(button);
+}
+function showModels(data) {
+  if(!Array.isArray(data.data))throw Error('模型列表回执格式异常。');
+  const tbody=el('catalog');tbody.replaceChildren();
+  for(const model of data.data) {
+    const row=tbody.insertRow();
+    textCell(row,model.id);textCell(row,model.priced?'已配置':'待配置');
+    makeSwitch(row,model,'translation','AI 翻译');makeSwitch(row,model,'review','AI 审校');
+  }
+  if(!data.data.length)messageRow(tbody,'还没有配置模型。');
+}
+async function refresh() {
+  if(saving)return;
+  const ticket=++generation;
+  try {
+    const result=await api(view==='usage'?'/admin/usage?day='+encodeURIComponent(dateField.value):'/admin/models');
+    if(ticket!==generation)return;
+    if(view==='usage')showUsage(result);else showModels(result);
+    authFailed=false;status('更新于 '+clock.format(new Date())+' · 每 30 秒刷新');
+  } catch(error) {if(ticket===generation)status('刷新失败。'+error.message,true);}
+}
+function selectView(name) {
+  view=name;
+  for(const id of ['usage','models']) {
+    el(id).hidden=id!==name;
+    el(id+'-tab').setAttribute('aria-pressed',String(id===name));
+  }
+  el('date-label').hidden=name!=='usage';
+  status('正在读取…');refresh();
+}
+function clearDay() {
+  for(const id of ['tokens','cost'])el(id).textContent='—';
+  el('users').replaceChildren();el('pending').hidden=true;
+}
+dateField.onchange=()=>{if(!dateField.value || !dateField.validity.valid)dateField.value=currentDay();clearDay();status('正在读取…');refresh();};
+el('usage-tab').onclick=()=>selectView('usage');
+el('models-tab').onclick=()=>selectView('models');
+el('reload').onclick=refresh;
+function poll() {
+  if(document.hidden || authFailed || saving)return;
+  const today=currentDay();
+  if(today!==lastToday) {
+    dateField.max=today;
+    if(dateField.value===lastToday){dateField.value=today;clearDay();}
+    lastToday=today;
+  }
+  refresh();
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
+setInterval(poll,30000);refresh();
+</script>
+</body></html>
