@@ -14,7 +14,9 @@ function gatewayRequest(url, {method,headers,body,signal}) {
   const caPath=process.env.YEEHE_DSH_REPO ? join(process.env.YEEHE_DSH_REPO,'feishu-transfer-ca.pem') : new URL('../../feishu-transfer-ca.pem',import.meta.url)
   const ca=readFileSync(caPath)
   return new Promise((resolve,reject)=>{
-    const req=httpsRequest(dest,{method,headers,signal,ca,rejectUnauthorized:true},res=>{
+    // The packaged Electron TLS runtime requires explicit partial-chain trust
+    // to terminate verification at the company's bundled certificate.
+    const req=httpsRequest(dest,{method,headers,signal,ca,allowPartialTrustChain:true,rejectUnauthorized:true},res=>{
       const chunks=[]
       res.on('data',chunk=>chunks.push(chunk))
       res.on('error',reject)
@@ -34,7 +36,7 @@ export function createManagedModels({origin=managedModelOrigin, readKey, request
       ...(body===undefined?{}:{body:JSON.stringify(body)})})
   }
   function reject(status) {
-    const message={401:'托管模型登录已失效。',403:'当前账号或模型未获授权。',429:'当前账号已达到调用额度或频率限制。'}
+    const message={401:'当前 DeepSeek Key 未获公司模型授权，或登录已失效。',403:'当前账号或模型未获授权。',429:'当前账号已达到调用额度或频率限制。'}
     throw Object.assign(Error(message[status]||'托管模型服务调用失败（'+status+'）。'),{code:'managed_model_'+status})
   }
   async function authorize(key,fingerprint,signal) {
@@ -53,7 +55,11 @@ export function createManagedModels({origin=managedModelOrigin, readKey, request
         const health=await res.json()
         if(health.service==='yeehe-model-relay' && health.version===1)return
       }
-    }catch(error){if(signal.aborted)throw error}
+    }catch(error){
+      if(signal.aborted)throw error
+      const detail=error.code==='ENOENT'?'缺少网关证书':/CERT|SIGNATURE/.test(error.code||'')?'网关证书校验失败':'无法连接公司网关'
+      throw Object.assign(Error(detail+'。'),{code:'managed_service_unavailable'})
+    }
     throw Object.assign(Error('公司模型中转服务尚未就绪。'),{code:'managed_service_unavailable'})
   }
   async function call(path,body,signal) {
@@ -75,10 +81,7 @@ export function createManagedModels({origin=managedModelOrigin, readKey, request
   }
   return {
     async list(purpose) {
-      if(!origin)return []
-      let data
-      try{data=await call('/v1/models?purpose='+encodeURIComponent(purpose),undefined,AbortSignal.timeout(15000))}
-      catch(error){if(error.code==='managed_service_unavailable')return [];throw error}
+      const data=await call('/v1/models?purpose='+encodeURIComponent(purpose),undefined,AbortSignal.timeout(15000))
       if(!Array.isArray(data.data))throw Error('托管模型列表格式错误。')
       return [...new Set(data.data.map(m=>m?.id).filter(id=>typeof id==='string'&&id.length))]
     },

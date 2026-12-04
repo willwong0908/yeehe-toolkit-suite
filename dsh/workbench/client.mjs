@@ -879,9 +879,12 @@ window.__ModuleLoader__.load({
             placeholder:"搜索模型",value:query,onChange:e=>setQuery(e.target.value)}),
           h("div",{className:"ye-model-list scrollable"},pane==="model"?h(React.Fragment,null,
             follow&&choice("follow","跟随对话模型",!selection,null),
+            !remote&&h("div",{className:"ye-model-empty",role:"status"},"正在读取公司模型…"),
+            remote?.error&&h("div",{className:"ye-model-empty",role:"status"},"公司模型："+remote.error),
+            remote?.error&&h("button",{type:"button",className:"ye-model-choice",onClick:()=>setReload(n=>n+1)},"重新读取公司模型"),
+            remote&&!remote.error&&!remote.ids.length&&h("div",{className:"ye-model-empty",role:"status"},"公司暂未开放"+prefix+"模型"),
             ...resultGroups.map(g=>h(icons.MenuGroup,{key:g.id,label:g.name||g.id},
               g.models.map(m=>choice(m.id,m.name||m.id,g.id===selection?.provider&&m.id===selection?.model,{provider:g.id,model:m.id})))),
-            remote?.error&&h("button",{type:"button",className:"ye-model-choice",title:remote.error,onClick:()=>setReload(n=>n+1)},"重新读取公司模型"),
             status==="error"&&h("button",{type:"button",className:"ye-model-choice",title:error,onClick:()=>directory.load().catch(e=>reportFailure(e.message))},"重新读取模型"),
             !follow&&!resultGroups.length&&h("div",{className:"ye-model-empty",role:"status"},"未找到匹配的模型")):
             reasoning&&h(React.Fragment,null,choice("default","模型默认",selection.reasoningEffort===undefined,{provider:selection.provider,model:selection.model}),
