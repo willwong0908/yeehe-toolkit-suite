@@ -59,11 +59,12 @@
 
 产物默认位于 `dist_clean/译禾小助手-0.1.5-内部测试-x64.exe`。构建结束后会输出完整路径、大小、SHA-256 和插件清单。`--output` 可指定其他产物路径。`--fixture` 供合成任务验收使用，此模式会关闭正式审校任务上报。构建时需要访问官方发行源和包管理器。用户安装时使用包内资源。
 
-两版都支持补丁且 DSH 运行时、Python 依赖和更新助手一致时，可生成差分 ZIP。以已发布的基础安装包作为输入，保留目标版本完整安装包。将两份附件上传到目标 GitHub Release，再运行同步脚本。使用 `--atomgit-repo` 会同时镜像并校验两份附件。
+常规发布只需把新整包上传到 GitHub Release，再运行下方命令。发布器读取线上正式版，核对旧安装包的 SHA-256，自动生成并回放验证一个“上一正式版 → 新版”的增量包，随后上传 GitHub、同步 AtomGit 并验收公开清单。途中重试会复用同一附件。更新运行时等无法增量升级的发布可显式使用 `--full-only`。
 
 ```powershell
-python scripts/build_assistant_patch.py --base $baseInstaller --target $installer --output $patch
-python scripts/sync_assistant_release.py --tag $tag --installer $installer --patch $patch --atomgit-repo WillWongz97/yeehe-assistant
+python scripts/sync_assistant_release.py --tag $tag --installer $installer --atomgit-repo WillWongz97/yeehe-assistant
 ```
+
+清单滚动保留最近 32 条补丁路径。支持连续补丁的客户端按下载量选择路径，在一次退出后依次应用并重新启动。缺少路径或增量总量达到整包大小时使用整包。旧安装器和已发布的历史附件仍可从各版 Release 下载。
 
 每次发布译禾小助手更新时，先将本次构建对应的源码、版本号和更新日志提交并推送至项目的 GitHub 仓库，再用该提交创建 `assistant-v<版本号>` 发布标签。核对远端提交与标签一致后发布安装包并更新客户端下载入口。

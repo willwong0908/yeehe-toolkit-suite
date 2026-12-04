@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from urllib import request
@@ -55,7 +56,7 @@ class NoAdminRedirect(request.HTTPRedirectHandler):
         raise ValueError("The Worker administration endpoint redirected. Check --worker-url.")
 
 
-def verify_download(url: str, size: int, sha256: str) -> None:
+def verify_download(url: str, size: int, sha256: str, output=None) -> None:
     download = request.Request(check_https(url), headers={
         "User-Agent": USER_AGENT, "Accept-Encoding": "identity",
     })
@@ -69,6 +70,8 @@ def verify_download(url: str, size: int, sha256: str) -> None:
             if received > size:
                 raise ValueError("Download exceeds the local installer's size.")
             digest.update(data)
+            if output is not None:
+                output.write(data)
     if received != size or digest.hexdigest() != sha256:
         raise ValueError("Public download differs from the local installer (size or SHA-256).")
 
@@ -173,6 +176,85 @@ def publish(worker_url: str, token: str, manifest: dict) -> None:
             raise RuntimeError(f"Published manifest differs at {key}. Check the public feed.")
 
 
+def public_release(worker_url):
+    url = check_https(worker_url.rstrip("/") + "/assistant-update")
+    req = request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with request.build_opener(DownloadRedirect).open(req, timeout=30) as response:
+        return None if response.status == 204 else json.load(response)
+
+
+def previous_version_patch(previous, manifest, installer, repo, tag, dry_run):
+    """Prepare one delta against the actual public release; reuse immutable assets on retries."""
+    if not previous:
+        return None
+    source = str(previous["latest_version"])
+    target = manifest["latest_version"]
+    if not TAG.fullmatch("assistant-" + source) or not TAG.fullmatch("assistant-" + target):
+        raise ValueError("Invalid public release version.")
+    if source == target:
+        if previous["sha256"] != manifest["sha256"]:
+            raise ValueError("Changed installer bytes require a new version.")
+        return None
+    if tuple(map(int, source[1:].split("."))) > tuple(map(int, target[1:].split("."))):
+        raise ValueError("The public release is newer than the target.")
+    name = f"YeeheAssistant-{source[1:]}-to-{target[1:]}.zip"
+    patch = installer.with_name(name)
+    assets = json.loads(subprocess.check_output(
+        ["gh", "release", "view", tag, "--repo", repo, "--json", "assets"], encoding="utf-8"))["assets"]
+    existing = next((a for a in assets if a["name"] == name), None)
+    if existing:
+        digest = (existing.get("digest") or "").removeprefix("sha256:")
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("GitHub did not return a SHA-256 for the existing patch.")
+        if patch.is_file() and file_matches(patch, existing["size"], digest):
+            return patch
+        url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+        with tempfile.TemporaryDirectory(dir=patch.parent) as tmp:
+            pending = Path(tmp) / name
+            with pending.open("wb") as stream:
+                verify_download(url, existing["size"], digest, stream)
+            pending.replace(patch)
+        return patch
+    if dry_run:
+        raise ValueError("The adjacent-version patch has not yet been uploaded to GitHub.")
+    if __package__:
+        from .build_assistant_patch import FullInstallerRequired, build_from_installers
+    else:
+        from build_assistant_patch import FullInstallerRequired, build_from_installers
+    with tempfile.TemporaryDirectory(prefix="yeehe-base-") as tmp:
+        # Derive the local name from a validated version, never from a server-provided path.
+        base = installer.with_name(f"YeeheAssistant-{source[1:]}-x64.exe")
+        if not file_matches(base, previous["size_bytes"], previous["sha256"]):
+            base = Path(tmp) / "base.exe"
+            urls = list(dict.fromkeys((previous["download_url"], previous["fallback_download_url"])))
+            for index, url in enumerate(urls):
+                try:
+                    with base.open("wb") as stream:
+                        verify_download(url, previous["size_bytes"], previous["sha256"], stream)
+                    break
+                except (ValueError, OSError):
+                    if index == len(urls) - 1:
+                        raise
+        try:
+            build_from_installers(base, installer, patch)
+        except FullInstallerRequired as exc:
+            print(f"采用整包升级：{exc}", file=sys.stderr)
+            return None
+    with zipfile.ZipFile(patch) as archive:
+        identity = json.loads(archive.read("patch.json"))
+    if (identity.get("format"), identity.get("from"), identity.get("to")) != ("yeehe-patch-v1", source[1:], target[1:]):
+        raise ValueError("The installer-embedded versions do not match the public base and release tag.")
+    subprocess.run(["gh", "release", "upload", tag, str(patch), "--repo", repo], check=True)
+    return patch
+
+
+def file_matches(path, size, digest):
+    if not path.is_file() or path.stat().st_size != size:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == digest
+
+
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=DEFAULT_REPO)
@@ -184,6 +266,7 @@ def main(argv: list[str]) -> None:
     mirror.add_argument("--atomgit-repo", help="Upload the installer to the release in this AtomGit OWNER/REPO.")
     parser.add_argument("--worker-url", default=DEFAULT_WORKER_URL)
     parser.add_argument("--patch", type=Path, help="Optional verified differential ZIP on the same release.")
+    parser.add_argument("--full-only", action="store_true", help="Publish a full-only transition, e.g. for a runtime change.")
     parser.add_argument("--additional-patch", type=Path, action="append", default=[],
                         help="Additional verified patch to this release. Repeat for multiple source versions.")
     parser.add_argument("--patch-mirror-url", help="Existing permanently downloadable patch mirror.")
@@ -195,6 +278,8 @@ def main(argv: list[str]) -> None:
         parser.error("--patch-mirror-url requires --patch and cannot be combined with --atomgit-repo.")
     if args.additional_patch and not args.atomgit_repo:
         parser.error("--additional-patch requires --atomgit-repo for verified domestic uploads.")
+    if args.full_only and (args.patch or args.additional_patch or args.patch_mirror_url):
+        parser.error("--full-only cannot be combined with patches.")
     token = os.environ.get(DEFAULT_TOKEN_ENV, "").strip()
     if not args.dry_run and not token:
         raise ValueError(f"Set {DEFAULT_TOKEN_ENV} to publish.")
@@ -202,6 +287,9 @@ def main(argv: list[str]) -> None:
     if args.atomgit_repo and not atomgit_token:
         raise ValueError("Set ATOMGIT_TOKEN to upload a release asset.")
     manifest = verified_github_manifest(args.repo, args.tag, args.installer, args.asset_name or args.installer.name)
+    previous = public_release(args.worker_url)
+    if args.patch is None and not args.full_only:
+        args.patch = previous_version_patch(previous, manifest, args.installer, args.repo, args.tag, args.dry_run)
     mirror_url = args.mirror_url
     if args.atomgit_repo:
         mirror_url = mirror_installer(args.atomgit_repo, args.tag, args.installer, manifest["release_notes"], atomgit_token)
@@ -212,6 +300,10 @@ def main(argv: list[str]) -> None:
         if args.atomgit_repo:
             patch_mirror = mirror_asset(args.atomgit_repo, args.tag, args.patch, manifest["release_notes"], atomgit_token)
         manifest["patch"] = verified_patch(manifest, args.repo, args.tag, args.patch, patch_mirror)
+    if previous and previous["latest_version"] == manifest["latest_version"] and not args.patch and previous.get("patch"):
+        prior = previous["patch"]
+        verify_download(prior["fallback_download_url"], prior["size_bytes"], prior["sha256"])
+        manifest["patch"] = add_verified_mirror(prior, prior["download_url"])
     if args.additional_patch:
         manifest["patches"] = []
         for additional in args.additional_patch:

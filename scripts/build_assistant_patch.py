@@ -18,6 +18,10 @@ HELPER = "app/update/assistant_patch.py"
 RUNTIME = "$PLUGINSDIR/desktop.7z"
 
 
+class FullInstallerRequired(ValueError):
+    """The two valid installers require a full update."""
+
+
 def files(root):
     return {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()
             and (not p.relative_to(root).as_posix().startswith("$") or p.relative_to(root).as_posix() == RUNTIME)
@@ -103,9 +107,11 @@ def build(base, target, output, installer_size):
     if HELPER not in old or HELPER not in new or RUNTIME not in old or RUNTIME not in new:
         raise ValueError("请使用两份已支持补丁的正式 Windows 安装包")
     a, b = (json.loads(data[BUILD].read_text("utf-8")) for data in (old, new))
-    if not a["release"] or not b["release"] or a["dsh"] != b["dsh"] or \
+    if not a["release"] or not b["release"] or \
             tuple(map(int, a["version"].split("."))) >= tuple(map(int, b["version"].split("."))):
-        raise ValueError("运行时升级或版本不匹配，请使用完整安装包")
+        raise ValueError("只能为正式版生成向前升级的补丁")
+    if a["dsh"] != b["dsh"]:
+        raise FullInstallerRequired("DSH 运行时版本变化")
     output.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
@@ -118,7 +124,7 @@ def build(base, target, output, installer_size):
                 if prior == current:
                     continue
                 if not patchable(name):
-                    raise ValueError(f"{name} 发生变化，请使用完整安装包")
+                    raise FullInstallerRequired(f"{name} 发生变化，请使用完整安装包")
                 entry = {"path": name, "old": prior, "new": current, "size": after.stat().st_size if after else 0}
                 member = f"data/{len(entries)}"
                 if after:
@@ -135,10 +141,20 @@ def build(base, target, output, installer_size):
                 {"format": FORMAT, "from": a["version"], "to": b["version"], "files": entries},
                 ensure_ascii=False, separators=(",", ":")), compress_type=zipfile.ZIP_DEFLATED)
         if count > MAX_OUTPUT or draft.stat().st_size >= installer_size:
-            raise ValueError("补丁超出大小限制，请使用完整安装包")
+            raise FullInstallerRequired("补丁超出大小限制，请使用完整安装包")
         apply(base, draft, sha(draft), a["version"], b["version"])
         draft.replace(output)
     print(f"{a['version']} → {b['version']}  {output.stat().st_size:,} bytes  SHA-256 {sha(output)}")
+
+
+def build_from_installers(base_installer, target_installer, output):
+    sevenzip = shutil.which("7z.exe") or str(Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe")
+    with tempfile.TemporaryDirectory(prefix="yeehe-patch-build-") as temp:
+        base, target = Path(temp) / "base", Path(temp) / "target"
+        for source, destination in [(base_installer, base), (target_installer, target)]:
+            subprocess.run([sevenzip, "x", "-y", "-bd", "-bso0", "-bsp0", str(source.resolve()),
+                            "-o" + str(destination)], check=True)
+        build(base, target, output.resolve(), target_installer.stat().st_size)
 
 
 def main():
@@ -147,13 +163,7 @@ def main():
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     params = parser.parse_args()
-    sevenzip = shutil.which("7z.exe") or str(Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe")
-    with tempfile.TemporaryDirectory(prefix="yeehe-patch-build-") as temp:
-        base, target = Path(temp) / "base", Path(temp) / "target"
-        for source, destination in [(params.base, base), (params.target, target)]:
-            subprocess.run([sevenzip, "x", "-y", "-bd", "-bso0", "-bsp0", str(source.resolve()),
-                            "-o" + str(destination)], check=True)
-        build(base, target, params.output.resolve(), params.target.stat().st_size)
+    build_from_installers(params.base, params.target, params.output)
 
 
 if __name__ == "__main__":

@@ -73,4 +73,19 @@ test("assistant feed is independent, authenticated, validated and metadata only"
   const after = await (await get("/assistant-update")).json();
   assert.deepEqual(after.patches, [{...patch, to_version:"v3.0.0"}]);
   assert.equal((await save({...withVersion("v3.10.0"),patches:[{...patch,to_version:"v3.0.0",sha256:"b".repeat(64)}]})).status,409);
+  let base = "v3.10.0";
+  for (let i = 1; i <= 160; i++) {
+    const version = "v3.10." + i;
+    const next = withVersion(version);
+    const url = next.download_url.replace("installer.exe", "patch.zip");
+    const delta = { ...patch, from_version: base, download_url: url, fallback_download_url: url };
+    assert.equal((await save({ ...next, patch: delta })).status, 200);
+    base = version;
+  }
+  const rolling = await (await get("/assistant-update")).json();
+  assert.equal(rolling.patches.length, 32);
+  assert.deepEqual(rolling.patches.map(p => p.to_version), Array.from({length: 32}, (_, i) => "v3.10." + (160-i)));
+  const stale = withVersion("v3.10.161");
+  const url = stale.download_url.replace("installer.exe", "patch.zip");
+  assert.equal((await save({...stale, patch: {...patch, from_version:"v3.10.159", download_url:url, fallback_download_url:url}})).status,409);
 });

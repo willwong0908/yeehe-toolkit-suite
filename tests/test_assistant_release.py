@@ -99,6 +99,30 @@ class AssistantReleaseTests(unittest.TestCase):
         self.assertEqual([c.get_header("User-agent") for c in calls], [release.USER_AGENT] * 2)
         self.assertIsNone(calls[1].get_header("Authorization"))
 
+    def test_normal_publish_builds_only_from_the_public_base_and_retries_immutably(self):
+        target = {"latest_version": "v3.0.0", "sha256": self.sha}
+        old = {"latest_version": "v2.9.7", "sha256": self.sha, "size_bytes": len(self.payload)}
+        base = self.installer.with_name("YeeheAssistant-2.9.7-x64.exe")
+        base.write_bytes(self.payload)
+        expected = self.installer.with_name("YeeheAssistant-2.9.7-to-3.0.0.zip")
+        def build_zip(_, __, output):
+            with zipfile.ZipFile(output, "w") as archive:
+                archive.writestr("patch.json", json.dumps({"format":"yeehe-patch-v1", "from":"2.9.7", "to":"3.0.0"}))
+
+        args = (old, target, self.installer, "org/repo", self.tag, False)
+        with patch.object(release.subprocess, "check_output", return_value='{"assets":[]}'), \
+                patch("scripts.build_assistant_patch.build_from_installers", side_effect=build_zip) as build, \
+                patch.object(release.subprocess, "run") as upload:
+            self.assertEqual(release.previous_version_patch(*args), expected)
+            build.assert_called_once_with(base, self.installer, expected)
+            upload.assert_called_once()
+        expected.write_bytes(b"existing")
+        asset = {"name": expected.name, "size": 8, "digest": "sha256:" + hashlib.sha256(b"existing").hexdigest()}
+        with patch.object(release.subprocess, "check_output", return_value=json.dumps({"assets":[asset]})), \
+                patch.object(release.subprocess, "run") as upload:
+            self.assertEqual(release.previous_version_patch(*args), expected)
+            upload.assert_not_called()
+
     def test_patch_downloads_are_verified_and_bound_to_release(self):
         delta = self.installer.with_name("assistant-2.9.0-to-3.0.0.zip")
         with zipfile.ZipFile(delta, "w") as archive:

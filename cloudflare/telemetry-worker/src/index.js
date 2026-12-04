@@ -1205,6 +1205,10 @@ async function saveAssistantUpdate(env, manifest) {
     if (changed === 0 && (old.sha256 !== manifest.sha256 || old.size_bytes !== manifest.size_bytes)) {
       return jsonResponse({ ok: false, message: "Changed installer bytes require a new version." }, 409);
     }
+    if (changed > 0 && manifest.patch && manifest.patch.from_version !== old.latest_version) {
+      return jsonResponse({ ok: false, message: "Base changed. Build the delta from the current public release." }, 409);
+    }
+    if (changed === 0 && old.patch && !manifest.patch) manifest.patch = old.patch;
     if (changed === 0 && old.patch && manifest.patch &&
         (old.patch.sha256 !== manifest.patch.sha256 || old.patch.from_version !== manifest.patch.from_version ||
          old.patch.size_bytes !== manifest.patch.size_bytes)) {
@@ -1220,9 +1224,12 @@ async function saveAssistantUpdate(env, manifest) {
         return jsonResponse({ ok: false, message: "Changed patch bytes require a new version." }, 409);
       if (!next) combined.push(previous);
     }
-    if (combined.length > 128)
-      return jsonResponse({ ok: false, message: "Assistant patch history exceeds its limit." }, 409);
-    if (combined.length) manifest.patches = combined;
+    if (manifest.patch && !combined.some(p => p.from_version === manifest.patch.from_version && p.to_version === manifest.latest_version))
+      combined.push({ ...manifest.patch, to_version: manifest.latest_version });
+    // Match the desktop helper's 32-step limit. Existing downloads stay immutable.
+    combined.sort((a, b) => compareAssistantVersion(b.to_version, a.to_version) ||
+      compareAssistantVersion(b.from_version, a.from_version));
+    if (combined.length) manifest.patches = combined.slice(0, 32);
   }
   const result = await env.DB.prepare(
     `INSERT INTO worker_state (key, value, updated_at) VALUES (?, ?, ?)
