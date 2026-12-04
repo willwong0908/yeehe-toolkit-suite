@@ -100,7 +100,7 @@ async function run() {
     const translation = await project('翻译')
     await plus.click()
     await page.getByRole('option',{name:/文件.*file/i}).waitFor()
-    assert.ok(await page.getByRole('option').count()>3)
+    assert.equal(await pick('QuerySheet').count(),0)
     assert.equal(await pick('Buglist').count(),0)
     await page.keyboard.press('Escape')
     await expectRail(['PT'])
@@ -172,6 +172,21 @@ async function run() {
     await section('AI 翻译')
     await button('PT',rail).click()
     await chip.waitFor()
+    async function expectShortcuts(files) {
+      assert.deepEqual(await page.evaluate(()=>globalThis.qaProjectShortcuts()), {
+        'session.archive':'blocked', 'session.fork':'blocked', 'workspace.files':files
+      })
+    }
+    for (const module of ['AI 翻译','AI 审校','文件预处理','飞书文件传输']) {
+      await section(module)
+      await editor.waitFor()
+      await expectShortcuts('handled')
+    }
+    for (const module of ['Diff 对比','跨 Excel 检索与合并']) {
+      await button(module).click()
+      await page.getByRole('heading',{name:module,exact:true}).first().waitFor()
+      await expectShortcuts('blocked')
+    }
     assert.deepEqual(errors,[])
     console.log('Verified independent project rails/drafts, opt-in reuse across and within modules, same-name distinct folders, native file lookup and group visibility.')
   } catch(error) {

@@ -73,6 +73,40 @@ rightbar = one(rightbar,
 rightbar = one(rightbar, 'show(layout.panelInfo.getSnapshot().activePanelId===null?selected?.sessionId:void 0)',
   'const panel=layout.panelInfo.getSnapshot().activePanelId;show(panel===null||yeeheProject(panel)===selected?.sessionId?selected?.sessionId:void 0)')
 add(rightbarPath, rightbar)
+// DSH retains the general chat as mainView behind every plugin panel. Actions
+// that change the general chat must only resolve while that chat is visible.
+const clientChanges = new Map([[rightbarPath, rightbar]])
+function adaptClient(module, changes) {
+  const path = 'dsh/node_modules/@deepseek-ai/dsh-client-ui-' + module + '/lib/client.js'
+  let sourceText = asar.extractFile(source, normalize(path)).toString('utf8')
+  for (const [before, after] of changes) sourceText = one(sourceText, before, after)
+  clientChanges.set(path, sourceText)
+  add(path, sourceText)
+}
+adaptClient('workspace', [[
+  'const current=()=>Object.values(ctx.sessions.list.getSnapshot().byId).find(row=>(row.retainedBy.mainView??0)>0);const addReason=',
+  'const current=()=>ctx.layout.panelInfo.getSnapshot().activePanelId===null?Object.values(ctx.sessions.list.getSnapshot().byId).find(row=>(row.retainedBy.mainView??0)>0):void 0;const addReason='
+]])
+adaptClient('open-in-app', [[
+  'const target=()=>{if(ctx.layout.panelInfo.getSnapshot().activePanelId!==null)return void 0;const session=Object.values(ctx.sessions.list.getSnapshot().byId).find(row=>(row.retainedBy.mainView??0)>0);',
+  'const target=()=>{const panel=ctx.layout.panelInfo.getSnapshot().activePanelId;const rows=ctx.sessions.list.getSnapshot().byId;const project=globalThis.__yeeheProjectSidebar;const session=panel===null?Object.values(rows).find(row=>(row.retainedBy.mainView??0)>0):project&&project.panelId===panel?rows[project.sessionId]:void 0;'
+]])
+adaptClient('agent-preset', [
+  ['const inject=[`slots`,`sessions`,`locale`,', 'const inject=[`layout`,`slots`,`sessions`,`locale`,'],
+  ['const captureBlankSessionSync=()=>{const summary=', 'const captureBlankSessionSync=()=>{if(ctx.layout.panelInfo.getSnapshot().activePanelId!==null)return async()=>{};const summary='],
+  ['if(seat===void 0||sessionId===void 0||binding===void 0||seats.get(binding)!==seat)', 'if(ctx.layout.panelInfo.getSnapshot().activePanelId!==null||seat===void 0||sessionId===void 0||binding===void 0||seats.get(binding)!==seat)']
+])
+adaptClient('cordis', [
+  ['const inject=[`slots`,`locale`,`remote`,`remote.dynamicCordisRunner`','const inject=[`layout`,`slots`,`locale`,`remote`,`remote.dynamicCordisRunner`'],
+  ['function CordisPanel({wide,useSessions,','function CordisPanel({wide,usePanelInfo,useSessions,'],
+  ['id:`cordis-panel`,locale:NS,inject:()=>({hooks:{inventory,','id:`cordis-panel`,locale:NS,inject:()=>({hooks:{panelInfo:ctx.layout.panelInfo,inventory,'],
+  ['const current=useSessions(state=>Object.values(state.byId).find(session=>(session.retainedBy.mainView??0)>0)?.id);',
+   `const panel=usePanelInfo(info=>info.activePanelId);
+    const general=useSessions(state=>Object.values(state.byId).find(session=>(session.retainedBy.mainView??0)>0)?.id);
+    const project=react.useSyncExternalStore(subscribeProject,()=>globalThis.__yeeheProjectSidebar);
+    const current=panel===null?general:project?.panelId===panel?project.sessionId:void 0;`],
+  ['function CordisPanel({','function subscribeProject(listener){globalThis.addEventListener("yeehe:project-sidebar",listener);return()=>globalThis.removeEventListener("yeehe:project-sidebar",listener)}function CordisPanel({']
+])
 let main = asar.extractFile(source, normalize('lib/main.js')).toString('utf8')
 // Both Excel controls use the parented DSH shell dialog, including its existing
 // window ownership, top-frame checks, cancellation and duplicate-dialog handling.
@@ -120,9 +154,9 @@ for (const full of asar.listPackage(source)) {
   if (!name.startsWith('dsh/')) continue
   const before = asar.statFile(source, normalize(name), false)
   const after = asar.statFile(output, normalize(name), false)
-  if (name === rightbarPath) {
-    if (!asar.extractFile(output,normalize(name)).equals(Buffer.from(rightbar)) || after.unpacked !== before.unpacked)
-      throw Error('项目会话右栏资源校验失败')
+  if (clientChanges.has(name)) {
+    if (!asar.extractFile(output,normalize(name)).equals(Buffer.from(clientChanges.get(name))) || after.unpacked !== before.unpacked)
+      throw Error('桌面控件适配资源校验失败：' + name)
     continue
   }
   if (before.integrity?.hash !== after.integrity?.hash || before.size !== after.size ||

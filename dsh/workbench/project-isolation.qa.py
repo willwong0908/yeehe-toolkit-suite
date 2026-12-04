@@ -16,6 +16,21 @@ def run():
     exe, _ = desktop_program(base)
     prepare(base, exe)
     profile = base / "home/profiles/desktop"
+    # Observe the same command resolutions used by the desktop shortcut menu.
+    # Only instrument the disposable copy, never the production workbench.
+    client = profile / "node_modules/@yeehe/dsh-workbench/client.mjs"
+    assert client.resolve().is_relative_to(base) and client.stat().st_nlink == 1
+    source = client.read_text(encoding="utf8")
+    anchor = "const api=makeApi(ctx);"
+    assert source.count(anchor) == 1
+    client.write_text(source.replace(anchor, anchor + '''
+      globalThis.qaProjectShortcuts = () => {
+        const registry = ctx.get('shortcuts').registry;
+        const view = {region:'page', modal:null, target:document.activeElement};
+        return Object.fromEntries(['session.archive','session.fork','workspace.files'].map(id =>
+          [id, registry.commands.get(id).resolve(view).status]));
+      };
+'''), encoding="utf8")
     bridge = profile / "node_modules/@yeehe/dsh-integrations/backend.py"
     assert bridge.resolve().is_relative_to(base)
     bridge.write_text('''import json, sys
