@@ -87,6 +87,7 @@ window.__ModuleLoader__.load({
       .yt-create{display:grid;gap:5px;margin:0 2px 9px}.yt-create input{background:var(--yt-page);color:inherit;border:1px solid var(--yt-line);border-radius:6px;font:inherit;width:100%;padding:6px}.yt-create button{font-size:12px;padding:5px;border:1px solid var(--yt-line)}.yt-create button:disabled{opacity:.5;cursor:default}
       .yt-main{min-width:0;min-height:0;display:flex;flex:1 1 0;flex-direction:column;overflow:hidden}.yt-crumb{min-height:42px;padding:8px 18px;border-block-end:1px solid var(--yt-line);display:flex;align-items:center;gap:10px;flex:none;color:var(--yt-muted);font-size:13px}.yt-crumb strong{color:var(--yt-ink);font-weight:550}
       .yt-guide-editor{min-width:0;min-height:0;flex:0 0 clamp(286px,32%,440px);overflow:auto;border-inline-start:1px solid var(--yt-line);background:var(--yt-page)}.yt-alert{position:absolute;z-index:5;bottom:8px;left:8px;max-width:300px;padding:8px;background:var(--yt-page);color:var(--dsw-alias-label-danger,CanvasText)}
+      .yt-report-resizer{flex:0 0 8px;cursor:col-resize;touch-action:none;position:relative;z-index:3;outline:none}.yt-report-resizer::after{content:"";position:absolute;inset:0 3px;background:transparent}.yt-report-resizer:hover::after,.yt-report-resizer:focus-visible::after{background:var(--dsw-alias-focus-ring,Highlight)}
       .yp-language-pop:popover-open{display:flex;flex-direction:column;gap:7px;position:fixed;inset:auto;margin:0;box-sizing:border-box;padding:9px;border:1px solid var(--yt-line);border-radius:10px;color:var(--yt-ink);background:var(--yt-page);box-shadow:0 7px 22px #0003;font:inherit;font-size:13px}
       .yp-language-pop input[type=search]{box-sizing:border-box;width:100%;border:1px solid var(--yt-line);border-radius:6px;background:transparent;color:inherit;padding:6px 8px;font:inherit}
       .yp-language-list{overflow:auto;min-height:0}.yp-language-list label,.yp-language-list button{display:flex;align-items:center;gap:8px;padding:6px 8px;cursor:pointer;overflow-wrap:anywhere}.yp-language-list label:hover{background:var(--dsw-alias-interactive-bg-hover)}.yp-language-list input{accent-color:var(--yt-ink)}
@@ -105,7 +106,7 @@ window.__ModuleLoader__.load({
       .yt-question{margin:0 10px 24px;text-align:center;font-size:clamp(23px,3vw,32px);font-weight:600;letter-spacing:-.035em}
       .yt-main :has(>[data-slot="conversation.input.left"] .yp-action){flex-wrap:wrap;min-width:0;row-gap:3px}
       .yt-main [data-slot="conversation.input.left"] .yp-action{flex-shrink:0;white-space:nowrap}
-      @container (max-width:850px){.yt-projects{flex-basis:145px}.yt-guide-editor{position:absolute;inset:0 0 0 auto;width:min(80%,398px);z-index:2;box-shadow:-6px 0 18px #0002}}
+      @container (max-width:850px){.yt-projects{flex-basis:145px}.yt-guide-editor{position:absolute;inset:0 0 0 auto;width:min(80%,398px);z-index:2;box-shadow:-6px 0 18px #0002}.yt-report-resizer{display:none}}
       @container (max-width:540px){.yt-projects{flex-basis:108px;padding-inline:4px}.yt-project{padding-inline:6px;gap:4px}.yt-railhead{padding-inline:4px}.yt-crumb{padding-inline:10px}}
     `;
     function btn(label,onClick,options={}) {
@@ -601,6 +602,15 @@ window.__ModuleLoader__.load({
         return ()=>window.removeEventListener("yeehe:memoq-account-changed",accountChanged);
       },[groups,module]);
       const [report,setReport]=useState(null),[reviewPane,setReviewPane]=useState("");
+      const [reportWidth,setReportWidth]=useState(null);
+      const shellRef=useRef(null),dragRef=useRef(null);
+      function resizeReport(width){
+        const shell=shellRef.current;
+        if(!shell)return;
+        const rail=shell.querySelector('.yt-projects');
+        const available=shell.getBoundingClientRect().width-(rail?.getBoundingClientRect().width||0)-8;
+        setReportWidth(Math.max(240,Math.min(width,Math.max(240,available-280))));
+      }
       const openPane=useRef("");
       openPane.current=reviewPane;
       const openReport=React.useCallback((task,automatic=false)=>{
@@ -643,7 +653,7 @@ window.__ModuleLoader__.load({
           if(next){api.projectChanged(next.sessionId,next);select(next.sessionId)}
         }catch(e){setError(e.message)}finally{setBusy(false)}
       }
-      return h("div",{className:"yt-shell"},h("style",null,previewStyles),
+      return h("div",{className:"yt-shell",ref:shellRef},h("style",null,previewStyles),
         h("nav",{className:"yt-projects","aria-label":groups?"群会话":modules[module].name+"项目"},
           h("div",{className:"yt-railhead"},h("h2",null,groups?"群聊":"项目会话"),!groups&&btn("+",()=>create(),{"aria-label":"选择项目文件夹",title:"选择项目文件夹",disabled:busy||!overview})),
           groups&&overview&&h(React.Fragment,{key:accountRevision},renderSlot("yeehe.workbench.groups",{...features(api,project),project,selectGroup,onMembership:setMembership,disabled:busy},{only:"feishu"})),
@@ -670,7 +680,12 @@ window.__ModuleLoader__.load({
           reviewPane==="project"?h("div",{className:"yw",style:{paddingInline:14}},h("style",null,styles),
             h(ProjectActions,{key:id,api,project,update:p=>api.projectChanged(id,p),onRemove:()=>{api.projectChanged(id,null);select("")}})):
             renderSlot("yeehe.workbench.tool",features(api,project,{view:reviewPane,openReport}),{only:"review"})),
-        report&&report.owner===id&&project&&!tools&&h("aside",{className:"yt-guide-editor","aria-label":"结果报告"},
+        report&&report.owner===id&&project&&!tools&&h("div",{className:"yt-report-resizer",role:"separator",tabIndex:0,"aria-label":"调整报告宽度","aria-orientation":"vertical",
+          onPointerDown:e=>{if(e.button!==0)return;const aside=e.currentTarget.nextElementSibling;dragRef.current={x:e.clientX,width:aside.getBoundingClientRect().width};e.currentTarget.setPointerCapture(e.pointerId)},
+          onPointerMove:e=>{if(dragRef.current)resizeReport(dragRef.current.width+dragRef.current.x-e.clientX)},
+          onPointerUp:e=>{dragRef.current=null;e.currentTarget.releasePointerCapture(e.pointerId)},onPointerCancel:()=>{dragRef.current=null},
+          onKeyDown:e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();resizeReport((reportWidth??e.currentTarget.nextElementSibling.getBoundingClientRect().width)+(e.key==='ArrowLeft'?20:-20))}}}),
+        report&&report.owner===id&&project&&!tools&&h("aside",{className:"yt-guide-editor","aria-label":"结果报告",style:reportWidth===null?undefined:{flexBasis:reportWidth,maxWidth:'calc(100% - 280px)'}},
           h("header",{className:"yt-crumb"},h("strong",null,"结果报告"),btn("关闭",()=>setReport(null),{"aria-label":"关闭报告",style:{marginInlineStart:"auto"}})),
           renderFactorySlot("yeehe.workbench.reportBody",features(api,project,{reportId:report.id,closeReport:()=>setReport(null),
             sendAgent:async text=>{await api.send(id,text,false);setReport(null)}}))));
