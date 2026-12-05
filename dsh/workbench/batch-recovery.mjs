@@ -111,6 +111,13 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
       const structured = await format([{role:'system',content:instructions},{role:'user',content:submitted}])
       collect(structured, allowed, raw)
     } catch (error) {
+      // The formatter is not a new billed batch. A non-stop finish can still
+      // carry parsed items; keep those rows instead of dropping the reply.
+      const parsed = error?.parsed
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.items)) {
+        collect(parsed, allowed, raw)
+        return
+      }
       if (typeof error.modelReply !== 'string') throw error
     }
   }

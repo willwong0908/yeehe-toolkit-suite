@@ -111,6 +111,30 @@ test('string item ids match numeric batch ids without a missing-item retry', asy
   assert.deepEqual(result, {items:replies})
 })
 
+test('format recovery keeps JSON from a formatter that did not finish with stop', async () => {
+  const {requestExecutionJson} = await import('./execution-model.mjs')
+  const quote = {1:'保存 → Save', 2:'继续 → Continue', 3:'返回 → Back'}
+  const raw = '保存 → Save\n继续 → Continue\n返回 → Back'
+  let calls = 0
+  const llm = {async *stream() {
+    yield {type:'text-delta', text:JSON.stringify({items:replies.map(row => ({...row, reply_quote:quote[row.id]}))})}
+    yield {type:'finish', reason:{kind:'length'}}
+  }}
+  const result = await recoverBatch({batch, messages,
+    generate:async () => {
+      calls++
+      const error = Error('上游已结算')
+      error.modelReply = raw
+      error.billedPartial = true
+      throw error
+    },
+    format:packet => requestExecutionJson(llm, {model:'chat'}, 's', packet, 'yeehe-format-recovery')})
+  assert.equal(calls, 1)
+  assert.deepEqual(result.items, replies)
+  assert.equal(result.recovery.formatCalls, 1)
+  assert.equal(result.recovery.retried, 0)
+})
+
 test('a settled length reply is formatted without a second billed request', async () => {
   const {createManagedModels} = await import('./managed-models.mjs')
   let calls = 0
