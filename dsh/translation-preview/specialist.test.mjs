@@ -110,8 +110,8 @@ test('TM prompt keeps every exact hit and caps lower-scoring fuzzy hits', async 
       },
       save:(_id, value) => {receipt = value}})
     assert.deepEqual(seen.filter(hit => hit.exact).map(hit => hit.target), ['Exact A', 'Exact B'])
-    assert.deepEqual(seen.filter(hit => !hit.exact).map(hit => hit.target), ['F9', 'F8', 'F7', 'F6', 'F5', 'F4', 'F3', 'F2'])
-    assert.deepEqual(receipt.promptLimits, [{row:1, library:'tm', kept:10, omitted:2, cap:8}])
+    assert.deepEqual(seen.filter(hit => !hit.exact).map(hit => hit.target), ['F9', 'F8', 'F7'])
+    assert.deepEqual(receipt.promptLimits, [{row:1, library:'tm', kept:5, omitted:7, cap:3}])
     process.env.YEEHE_TM_PROMPT_FUZZY_CAP = '1'
     let narrowed
     await translateBatch({selection:{provider:'a', model:'writer'}, fileKey:'book',

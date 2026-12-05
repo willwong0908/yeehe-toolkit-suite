@@ -4,10 +4,9 @@ import os
 from uuid import UUID
 from xml.sax.saxutils import escape, unescape
 
-# Review lookupTM already keeps the first 8 hits after an exact-first sort.
-# Exact matches are never dropped here. Fuzzy hits use that same window unless
+# Exact matches are never dropped. Fuzzy hits use a three-hit window unless
 # YEEHE_TM_PROMPT_FUZZY_CAP overrides it. Truncation is logged and returned.
-DEFAULT_TM_FUZZY_CAP = 8
+DEFAULT_TM_FUZZY_CAP = 3
 _log = logging.getLogger("yeehe.memoq")
 
 

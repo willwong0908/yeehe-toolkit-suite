@@ -102,10 +102,10 @@ def test_tm_prompt_cap_keeps_exact_hits_and_limits_fuzzy_hits(caplog, monkeypatc
     hits.append(_tm_hit(99, "<seg>甲</seg>", "<seg>Exact</seg>", 100))
     parsed = candidates("tm", {"TMHits": hits}, "甲")
     assert sum(hit["exact"] for hit in parsed) == 1
-    assert tm_fuzzy_cap() == 8
+    assert tm_fuzzy_cap() == 3
     with caplog.at_level(logging.INFO, logger="yeehe.memoq"):
         kept, omitted = limit_tm_hits(parsed)
-    assert omitted == 2 and len(kept) == 9
+    assert omitted == 7 and len(kept) == 4
     assert kept[0]["exact"] is True and kept[0]["target"] == "Exact"
     assert "fuzzy" in caplog.text
 
@@ -114,7 +114,7 @@ def test_tm_prompt_cap_keeps_exact_hits_and_limits_fuzzy_hits(caplog, monkeypatc
     assert dropped == 10 and [hit["target"] for hit in only_exact] == ["Exact"]
     monkeypatch.setenv("YEEHE_TM_PROMPT_FUZZY_CAP", "nope")
     fallback, _ = limit_tm_hits(parsed)
-    assert len(fallback) == 9
+    assert len(fallback) == 4
 
     class Client(Service):
         def request(self, verb, path, **kwargs):
@@ -126,9 +126,9 @@ def test_tm_prompt_cap_keeps_exact_hits_and_limits_fuzzy_hits(caplog, monkeypatc
     monkeypatch.delenv("YEEHE_TM_PROMPT_FUZZY_CAP", raising=False)
     result = lookup(Client(), {"tm": [TM]}, ["甲"], "zho-CN", "eng")
     group = result["rows"][0]["tm"][0]
-    assert group["omitted"] == 2
+    assert group["omitted"] == 7
     assert sum(hit["exact"] for hit in group["hits"]) == 1
-    assert len(group["hits"]) == 9
+    assert len(group["hits"]) == 4
     assert group["status"] == "原文精确命中"
 
 

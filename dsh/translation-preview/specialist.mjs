@@ -1,9 +1,9 @@
 import {createHash,randomUUID} from 'node:crypto'
 
 // memoQ lookup uses OnlyBest=False. Exact hits stay. Fuzzy hits use the same
-// 8-hit window as review lookupTM unless YEEHE_TM_PROMPT_FUZZY_CAP overrides it.
+// three-hit window unless YEEHE_TM_PROMPT_FUZZY_CAP overrides it.
 // Truncation is stored on the receipt and logged.
-export const DEFAULT_TM_FUZZY_CAP=8
+export const DEFAULT_TM_FUZZY_CAP=3
 export function tmFuzzyCap(env=process.env){
   const raw=env.YEEHE_TM_PROMPT_FUZZY_CAP
   if(raw==null||raw==='')return DEFAULT_TM_FUZZY_CAP
