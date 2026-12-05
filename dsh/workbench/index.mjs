@@ -104,13 +104,13 @@ export function apply(ctx) {
   ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
     confirmAction:(exec,question,options)=>confirmAction(ctx,exec,question,options),
     executionJson:(route,id,messages,purpose,signal,batch)=>{
-      const generate=async input=>{
+      const generate=async (input,logicalId)=>{
         if(route.provider!==managedProvider)return requestExecutionJson(ctx.llm,route,id,input,purpose,signal)
         const module=purpose==='yeehe-translation'?'translate':purpose==='yeehe-review'?'review':undefined
         const project=requireProject(id,module)
         if(project.resources.executionModel?.provider!==managedProvider || project.resources.executionModel.model!==route.model)
           throw Error('项目的执行模型已更改，请重新发起任务。')
-        return managed.generate(route.model,modelPurpose(module),input,signal)
+        return managed.generate(route.model,modelPurpose(module),input,signal,logicalId)
       }
       if(!batch)return generate(messages)
       const module=purpose==='yeehe-review'?'review':'translate'

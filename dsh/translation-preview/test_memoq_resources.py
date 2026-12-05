@@ -4,7 +4,9 @@ from uuid import UUID
 
 import pytest
 
-from memoq_resources import candidates, lookup, serve
+import logging
+
+from memoq_resources import candidates, limit_tm_hits, lookup, serve, tm_fuzzy_cap
 
 
 TB = {"id": str(UUID(int=1)), "name": "术语"}
@@ -89,6 +91,45 @@ def test_multilingual_project_queries_compatible_memories_for_each_batch():
     data = lookup(client, {"tm":[german,english]}, ["甲"], "zho-CN", "eng")
     assert data["errors"] == [] and len(data["rows"][0]["tm"]) == 1
     assert all(german["id"] not in path for _, path, _ in client.calls)
+
+
+def _tm_hit(key, source, target, rate):
+    return {"MatchRate": rate, "TransUnit": {"Key": key, "SourceSegment": source, "TargetSegment": target}}
+
+
+def test_tm_prompt_cap_keeps_exact_hits_and_limits_fuzzy_hits(caplog, monkeypatch):
+    hits = [_tm_hit(i, "<seg>其他</seg>", f"<seg>F{i}</seg>", 70 + i) for i in range(10)]
+    hits.append(_tm_hit(99, "<seg>甲</seg>", "<seg>Exact</seg>", 100))
+    parsed = candidates("tm", {"TMHits": hits}, "甲")
+    assert sum(hit["exact"] for hit in parsed) == 1
+    assert tm_fuzzy_cap() == 8
+    with caplog.at_level(logging.INFO, logger="yeehe.memoq"):
+        kept, omitted = limit_tm_hits(parsed)
+    assert omitted == 2 and len(kept) == 9
+    assert kept[0]["exact"] is True and kept[0]["target"] == "Exact"
+    assert "fuzzy" in caplog.text
+
+    monkeypatch.setenv("YEEHE_TM_PROMPT_FUZZY_CAP", "0")
+    only_exact, dropped = limit_tm_hits(parsed)
+    assert dropped == 10 and [hit["target"] for hit in only_exact] == ["Exact"]
+    monkeypatch.setenv("YEEHE_TM_PROMPT_FUZZY_CAP", "nope")
+    fallback, _ = limit_tm_hits(parsed)
+    assert len(fallback) == 9
+
+    class Client(Service):
+        def request(self, verb, path, **kwargs):
+            self.calls.append((verb, path, kwargs))
+            if verb == "GET":
+                return dict(TMGuid=TM["id"], FriendlyName=TM["name"], SourceLangCode="zho-CN", TargetLangCode="eng")
+            return {"Result": [{"TMHits": hits}]}
+
+    monkeypatch.delenv("YEEHE_TM_PROMPT_FUZZY_CAP", raising=False)
+    result = lookup(Client(), {"tm": [TM]}, ["甲"], "zho-CN", "eng")
+    group = result["rows"][0]["tm"][0]
+    assert group["omitted"] == 2
+    assert sum(hit["exact"] for hit in group["hits"]) == 1
+    assert len(group["hits"]) == 9
+    assert group["status"] == "原文精确命中"
 
 
 def test_workbook_reuses_connection_and_metadata_but_always_queries_fresh_hits():

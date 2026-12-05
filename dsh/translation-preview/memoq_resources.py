@@ -6,7 +6,7 @@ from pathlib import Path
 from time import monotonic
 
 sys.path.insert(0, str(Path(os.environ.get("YEEHE_DSH_REPO") or Path(__file__).resolve().parents[2])))
-from term_extractor_app.ai_review.memoq_references import candidates, lookup, main
+from term_extractor_app.ai_review.memoq_references import candidates, limit_tm_hits, lookup, main, tm_fuzzy_cap
 
 
 def serve(requests, output, credentials_for, open_client):

@@ -29,6 +29,93 @@ test('verified route exchanges credentials only at the gateway session endpoint'
     [managedModelOrigin+'/v1/models?purpose=translation','Bearer fake-token']])
 })
 
+function relay(onCompletion) {
+  return async (url, options) => {
+    if (url.endsWith('/health')) return {ok:true, json:async () => ({service:'yeehe-model-relay', version:1})}
+    if (url.endsWith('/v1/session')) return {ok:true, json:async () => ({access_token:'session-token', expires_in:900})}
+    return onCompletion(url, options)
+  }
+}
+
+test('401 retry keeps the key and a changed body or batch id does not', async () => {
+  const keys = []
+  let completions = 0, sessions = 0
+  const client = createManagedModels({readKey:async () => 'fake-demo-key', request:async (url, options) => {
+    if (url.endsWith('/health')) return {ok:true, json:async () => ({service:'yeehe-model-relay', version:1})}
+    if (url.endsWith('/v1/session')) {
+      sessions++
+      return {ok:true, json:async () => ({access_token:'token-'+sessions, expires_in:900})}
+    }
+    const key = options.headers['Idempotency-Key']
+    keys.push(key)
+    if (++completions === 1) return {ok:false, status:401, json:async () => ({detail:'expired'})}
+    return {ok:true, json:async () => ({choices:[{finish_reason:'stop', message:{content:'{"ok":true}'}}]})}
+  }})
+  await client.generate('sample', 'translation', [{role:'user', content:'甲'}], undefined, 'batch-a')
+  assert.equal(keys.length, 2)
+  assert.equal(keys[0], keys[1])
+  assert.equal(sessions, 2)
+  await client.generate('sample', 'translation', [{role:'user', content:'乙'}], undefined, 'batch-a')
+  await client.generate('sample', 'translation', [{role:'user', content:'甲'}], undefined, 'batch-b')
+  assert.equal(new Set(keys).size, 3)
+})
+
+test('duplicate registration is not a generic failure and does not mint another key', async () => {
+  let completions = 0
+  const keys = []
+  const client = createManagedModels({readKey:async () => 'fake-demo-key', request:relay(async (_url, options) => {
+    keys.push(options.headers['Idempotency-Key'])
+    if (++completions === 1) return {ok:true, json:async () => ({choices:[{finish_reason:'stop', message:{content:'{"ok":true}'}}]})}
+    return {ok:false, status:409, json:async () => ({detail:'这笔请求已登记，请检查上一笔结果'})}
+  })})
+  await client.generate('sample', 'translation', [{role:'user', content:'甲'}], undefined, 'batch-a')
+  await assert.rejects(
+    client.generate('sample', 'translation', [{role:'user', content:'甲'}], undefined, 'batch-a'),
+    error => error.code === 'managed_model_duplicate' && /不要换一个新编号/.test(error.message) && /已登记/.test(error.message))
+  assert.equal(completions, 2)
+  assert.equal(keys[0], keys[1])
+})
+
+test('pending upstream state is distinct from a rejected upstream response', async () => {
+  const replies = [
+    [502, '上游请求状态待核对 abc'],
+    [503, '上一笔用量待核对'],
+    [502, '上游未返回可计量用量，须核对 abc'],
+    [502, '模型服务返回 500（abc）'],
+    [502, '模型服务返回 404（abc）'],
+  ]
+  let step = 0
+  const client = createManagedModels({readKey:async () => 'fake-demo-key', request:relay(async () => {
+    const [status, detail] = replies[step++]
+    return {ok:false, status, json:async () => ({detail})}
+  })})
+  for (const code of ['managed_model_pending', 'managed_model_pending', 'managed_model_pending', 'managed_model_pending']) {
+    await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'甲'+code+step}], undefined, 'batch-'+step),
+      error => error.code === code && /请勿再次提交同一批次/.test(error.message) && !/托管模型服务调用失败/.test(error.message))
+  }
+  await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'拒绝'}], undefined, 'batch-rejected'),
+    error => error.code === 'managed_model_502' && /没有记入待核对/.test(error.message) && /404/.test(error.message))
+})
+
+test('a settled length reply keeps its JSON or its raw text for recovery', async () => {
+  let mode = 'json'
+  const client = createManagedModels({readKey:async () => 'fake-demo-key', request:relay(async () => {
+    const content = mode === 'json' ? '{"items":[{"id":"1","translation":"Open"}]}'
+      : mode === 'prose' ? '保存 → Save' : ''
+    return {ok:true, json:async () => ({choices:[{finish_reason:'length', message:{content}}]})}
+  })})
+  const parsed = await client.generate('sample', 'translation', [{role:'user', content:'甲'}], undefined, 'length-json')
+  assert.equal(parsed.items[0].translation, 'Open')
+  assert.equal(parsed.billedPartial, true)
+  assert.equal(JSON.stringify(parsed).includes('billedPartial'), false)
+  mode = 'prose'
+  await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'乙'}], undefined, 'length-prose'),
+    error => error.code === 'managed_model_settled_incomplete' && error.modelReply === '保存 → Save' && error.billedPartial === true && /不要重新提交/.test(error.message))
+  mode = 'empty'
+  await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'丙'}], undefined, 'length-empty'),
+    error => error.code === 'managed_model_settled_incomplete' && error.modelReply === undefined && /不要重新提交/.test(error.message))
+})
+
 // Opt-in smoke for the packaged TLS implementation. Stop after the verified
 // health response so this test never sends an account key or starts inference.
 test('packaged Electron verifies the production relay with the shipped certificate',

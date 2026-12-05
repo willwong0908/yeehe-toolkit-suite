@@ -72,6 +72,82 @@ test('review TM handoff and transport failures do not generate replacement reque
   await assert.rejects(recoverBatch({batch,messages,format:unexpected,generate:unexpected,signal:AbortSignal.abort()}),{name:'AbortError'})
 })
 
+test('execution length keeps a usable reply instead of dropping it', async () => {
+  const {requestExecutionJson} = await import('./execution-model.mjs')
+  const stream = text => ({async *stream() {
+    yield {type:'text-delta', text}
+    yield {type:'finish', reason:{kind:'length'}}
+  }})
+  await assert.rejects(requestExecutionJson(stream('保存 → Save'), {model:'chat'}, 's',
+    [{role:'user', content:'x'}], 'yeehe-format-recovery'),
+    error => error.modelReply === '保存 → Save' && error.billedPartial === true)
+  const parsed = await requestExecutionJson(stream('{"items":[{"id":1,"translation":"Open"}]}'), {model:'chat'}, 's',
+    [{role:'user', content:'x'}], 'yeehe-translation')
+  assert.equal(parsed.items[0].translation, 'Open')
+  assert.equal(parsed.billedPartial, true)
+})
+
+test('string item ids match numeric batch ids without a missing-item retry', async () => {
+  let calls = 0
+  const result = await recoverBatch({batch, messages, format:unexpected, generate:async () => {
+    calls++
+    return {items:replies.map(row => ({...row, id:String(row.id)}))}
+  }})
+  assert.equal(calls, 1)
+  assert.deepEqual(result, {items:replies})
+})
+
+test('a settled length reply is formatted without a second billed request', async () => {
+  const {createManagedModels} = await import('./managed-models.mjs')
+  let calls = 0
+  const managed = createManagedModels({readKey:async () => 'local-test', request:async (url) => {
+    let data
+    if (url.endsWith('/health')) data = {service:'yeehe-model-relay', version:1}
+    else if (url.endsWith('/v1/session')) data = {access_token:'test-session', expires_in:600}
+    else {
+      calls++
+      data = {choices:[{finish_reason:'length', message:{content:'保存 → Save\n继续 → Continue\n返回 → Back'}}]}
+    }
+    return {ok:true, json:async () => data}
+  }})
+  const quote = {1:'保存 → Save', 2:'继续 → Continue', 3:'返回 → Back'}
+  const result = await recoverBatch({
+    batch:{...batch, idempotencyKey:'logical-length'},
+    messages,
+    generate:(packet, logicalId) => {
+      assert.equal(logicalId, 'logical-length')
+      return managed.generate('gpt-6.2-sol', 'translation', packet, undefined, logicalId)
+    },
+    format:async () => ({items:replies.map(row => ({...row, reply_quote:quote[row.id]}))}),
+  })
+  assert.equal(calls, 1)
+  assert.deepEqual(result.items, replies)
+  assert.equal(result.recovery.formatCalls, 1)
+  assert.equal(result.recovery.retried, 0)
+})
+
+test('a settled partial reply does not open another billed request for the hole', async () => {
+  const {createManagedModels} = await import('./managed-models.mjs')
+  let calls = 0
+  const managed = createManagedModels({readKey:async () => 'local-test', request:async (url) => {
+    let data
+    if (url.endsWith('/health')) data = {service:'yeehe-model-relay', version:1}
+    else if (url.endsWith('/v1/session')) data = {access_token:'test-session', expires_in:600}
+    else {
+      calls++
+      data = {choices:[{finish_reason:'length', message:{content:JSON.stringify({items:[replies[0], replies[1]]})}}]}
+    }
+    return {ok:true, json:async () => data}
+  }})
+  await assert.rejects(recoverBatch({
+    batch:{...batch, idempotencyKey:'logical-partial'},
+    messages,
+    format:unexpected,
+    generate:(packet, logicalId) => managed.generate('gpt-6.2-sol', 'translation', packet, undefined, logicalId),
+  }), error => error.code === 'managed_model_settled_incomplete' && /不再发起新的计费请求/.test(error.message) && /不要重新提交/.test(error.message))
+  assert.equal(calls, 1)
+})
+
 test('unresolved output never commits a partial packet',async()=>{
   let calls=0
   await assert.rejects(recoverBatch({batch,messages,format:unexpected,generate:async()=>{calls++;return {items:[replies[0]]}}}),/2 条无法可靠对应/)

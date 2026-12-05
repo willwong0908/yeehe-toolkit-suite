@@ -30,11 +30,23 @@ export async function requestExecutionJson(llm,selection,sessionId,messages,purp
     if(chunk.type==='text-delta') text+=chunk.text
     if(chunk.type==='finish') finish=chunk.reason
   }
-  if(finish?.kind!=='stop') throw Error('执行模型未完整返回结果（'+(finish?.kind||'连接中断')+'）。')
+  const reason=finish?.kind
   const clean=text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')
-  try {
-    const result=JSON.parse(clean)
-    if(!result||typeof result!=='object'||Array.isArray(result)) throw Error()
-    return result
-  }catch{throw Object.defineProperty(Error('执行模型返回了无效 JSON。'),'modelReply',{value:text})}
+  if(clean){
+    try{
+      const result=JSON.parse(clean)
+      if(result&&typeof result==='object'&&!Array.isArray(result)){
+        // Non-stop output can already have been billed. Callers must not open
+        // a second request for the same batch; format recovery can still read it.
+        if(reason!=='stop')Object.defineProperty(result,'billedPartial',{value:true})
+        return result
+      }
+    }catch{}
+  }
+  if(reason!=='stop'){
+    const error=Error('执行模型未完整返回结果（'+(reason||'连接中断')+'）。')
+    if(text.trim())Object.defineProperty(error,'modelReply',{value:text})
+    throw Object.assign(error,{billedPartial:true,finishReason:reason||'missing'})
+  }
+  throw Object.defineProperty(Error('执行模型返回了无效 JSON。'),'modelReply',{value:text})
 }

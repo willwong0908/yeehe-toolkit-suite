@@ -7,6 +7,7 @@ import { workers } from './bridge.mjs'
 import { registerReviewIntake } from './intake.mjs'
 import { advanceReview } from './advance.mjs'
 import { runDriver, sameReviewModel } from './run-driver.mjs'
+import { gatewayHoldCodes } from '../workbench/managed-models.mjs'
 
 export const name = 'yeehe-review'
 export const inject = ['tools','skills','settings','credentials','llm','jobs','sandboxPolicy','systemPrompt','yeeheWorkbench']
@@ -176,7 +177,7 @@ export function apply(ctx) {
     const messages=packet.messages.map(({role,content})=>({role,content}))
     if(packet.hasTM)messages.unshift({role:'system',content:'仅当历史用词确实影响判断时，可先返回 {"tm_queries":["原文短语"]}，最多三条。否则直接按原规则给出完整 items。'})
     const index=messages.length-1
-    const batch=packet.batchBounds && {index,field:'items',bounds:packet.batchBounds,allowTM:packet.hasTM}
+    const batch=packet.batchBounds && {index,field:'items',bounds:packet.batchBounds,allowTM:packet.hasTM,idempotencyKey:String(packet.packetId)}
     const generate=()=>ctx.yeeheWorkbench.executionJson(packet.route,sessionId,messages,'yeehe-review',signal,batch)
     let result=await generate()
     if(packet.hasTM&&Array.isArray(result.tm_queries)&&!result.items){
@@ -208,7 +209,7 @@ export function apply(ctx) {
     try{return await executePacket(project,packet,signal)}
     catch(error){
       if(signal.aborted)throw error
-      if(['managed_model_401','managed_model_403','managed_model_429'].includes(error.code)){
+      if(gatewayHoldCodes.has(error.code)){
         await interrupt(project,packet.runId)
         throw error
       }
