@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
-export const UPDATE_FEED = 'https://yeehe-telemetry.willwong0908.workers.dev/assistant-update'
+export const UPDATE_FEED = 'https://yeehe-telemetry.willwong0908.workers.dev/assistant-update?patch_only=1'
 const reminderDelay = 24 * 60 * 60 * 1000
 const versionPattern = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const patchFormat = 'yeehe-patch-v1'
@@ -24,8 +24,12 @@ export function parseRelease(value) {
       !/^[^/\\:*?"<>|\x00-\x1f]+\.exe$/i.test(value.asset_name) ||
       !Number.isSafeInteger(value.size_bytes) || value.size_bytes <= 0 ||
       !/^[a-f0-9]{64}$/.test(value.sha256)) throw Error('译禾更新清单无效')
+  const version = value.latest_version.replace(/^v/, '')
+  const installerVersion = value.installer_version ?? value.latest_version
+  if (!versionPattern.test(installerVersion) || newer(installerVersion.replace(/^v/, ''), version))
+    throw Error('译禾完整安装包版本无效')
   const release = {
-    version: value.latest_version.replace(/^v/, ''), notes: value.release_notes,
+    version, installerVersion: installerVersion.replace(/^v/, ''), notes: value.release_notes,
     hash: value.sha256, size: value.size_bytes,
     urls: [...new Set([value.download_url, value.fallback_download_url].map(httpsUrl))],
   }
@@ -60,7 +64,7 @@ export function parseRelease(value) {
   return release
 }
 
-export function patchChain(release, version) {
+export function patchChain(release, version, excluded = []) {
   const queue=[{version,steps:[],size:0}], best=new Map([[version,0]])
   while (queue.length) {
     queue.sort((a,b)=>a.size-b.size)
@@ -68,7 +72,7 @@ export function patchChain(release, version) {
     if (current.version===release.version) return current.steps
     if (current.size!==best.get(current.version) || current.steps.length>=32) continue
     for (const step of release.patches || []) {
-      if (step.from!==current.version) continue
+      if (step.from!==current.version || excluded.includes(step.hash)) continue
       const size=current.size+step.size
       if (size>=release.size || size >= (best.get(step.to) ?? Infinity)) continue
       best.set(step.to,size)
@@ -113,6 +117,7 @@ export class YeeheUpdates extends EventEmitter {
     this.preferences = join(directory, 'reminder.json')
     this.patchFile = join(directory, 'assistant-patch.zip')
     this.patchFailure = join(directory, 'patch-failed.json')
+    this.repairAttempt = join(directory, 'repair-attempt.json')
   }
 
   async initialize() {
@@ -201,21 +206,27 @@ export class YeeheUpdates extends EventEmitter {
     await mkdir(this.directory, { recursive: true })
     this.selectedPatch = undefined
     this.selectedChain = undefined
+    this.selectedInstaller = undefined
     const failure = await readFile(this.patchFailure, 'utf8').then(JSON.parse).catch(() => null)
+    const patchOnly = release.installerVersion !== release.version
     const candidate = release.patch
     let fallbackReason = '当前版本没有通往最新版的完整补丁路径'
-    const chain = this.patch?.installChain ? patchChain(release,this.version) : []
-    if (chain.length && !chain.some(step=>step.hash===failure?.hash || step.hash===this.rejectedPatch)) {
+    const chain = this.patch?.installChain ? patchChain(release,this.version,[failure?.hash,this.rejectedPatch]) : []
+    if (chain.length) {
+      let downloaded = false
       try {
         for (const step of chain) {
           step.file=join(this.directory,'patch-'+step.hash+'.zip')
           await this.downloadAsset(step,step.file,token.signal)
         }
+        downloaded = true
         await this.patch.check(chain[0].file,chain[0].hash,chain[0].to,token.signal)
         token.signal.throwIfAborted()
         this.selectedChain=chain
       } catch (error) {
         if (token.signal.aborted) throw error
+        // A download failure can be retried without reinstalling the base.
+        if (patchOnly && !downloaded) throw error
         this.rejectedPatch=chain[0].hash
         fallbackReason='连续补丁下载或校验失败'
       }
@@ -234,12 +245,24 @@ export class YeeheUpdates extends EventEmitter {
       }
     }
     if (!this.selectedPatch && !this.selectedChain) {
+      if (patchOnly) {
+        const repaired = await readFile(this.repairAttempt, 'utf8').then(JSON.parse).catch(() => null)
+        if (newer(this.version, release.installerVersion) || repaired?.version === release.version) {
+          if (failure?.hash) await rm(this.patchFailure, {force:true})
+          this.rejectedPatch = undefined
+          throw Error('补丁未应用。已保留当前版本，可重试补丁。若仍失败，可将完整安装版 ' +
+            release.installerVersion + ' 安装到新目录后再更新。')
+        }
+      }
       if (!this.fallbackNotice) {
         this.fallbackNotice=true
         const reason=failure?.reason ? '上次补丁应用失败：'+String(failure.reason).slice(0,150) : fallbackReason
-        throw Error(reason+'。重试将下载完整安装包并更新到当前目录。')
+        throw Error(reason + (patchOnly
+          ? '。重试将安装完整版本 ' + release.installerVersion + '，重启后可继续更新。'
+          : '。重试将下载完整安装包并更新到当前目录。'))
       }
       await this.downloadAsset(release, this.installer, token.signal)
+      this.selectedInstaller = release
     }
     this.emit('update-downloaded', { version: release.version })
   }
@@ -269,7 +292,7 @@ export class YeeheUpdates extends EventEmitter {
       } catch {
         this.rejectedPatch=this.selectedChain[0].hash
         this.selectedChain=undefined
-        throw Object.assign(Error('补丁无法启动，请重试以下载完整安装包'), {code:'YEEHE_INSTALLER_CHANGED'})
+        throw Object.assign(Error('补丁无法启动，请重试更新'), {code:'YEEHE_INSTALLER_CHANGED'})
       }
     }
     if (this.selectedPatch) {
@@ -284,9 +307,20 @@ export class YeeheUpdates extends EventEmitter {
         throw Object.assign(Error('补丁无法启动，请重试以下载完整安装包'), { code: 'YEEHE_INSTALLER_CHANGED' })
       }
     }
-    if (!this.release || !await matchesRelease(this.installer, this.release)) {
+    const installer = this.selectedInstaller
+    if (!installer || installer !== this.release || !await matchesRelease(this.installer, installer)) {
       throw Object.assign(Error('安装包已变更，请重新下载'), { code: 'YEEHE_INSTALLER_CHANGED' })
     }
-    await this.install(this.installer)
+    if (installer.installerVersion !== installer.version) {
+      await writeFile(this.repairAttempt, JSON.stringify({version:installer.version}))
+      await rm(this.patchFailure, {force:true})
+      try { await this.install(this.installer) }
+      catch (error) {
+        await rm(this.repairAttempt, {force:true})
+        throw error
+      }
+    } else {
+      await this.install(this.installer)
+    }
   }
 }

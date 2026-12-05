@@ -88,4 +88,33 @@ test("assistant feed is independent, authenticated, validated and metadata only"
   const stale = withVersion("v3.10.161");
   const url = stale.download_url.replace("installer.exe", "patch.zip");
   assert.equal((await save({...stale, patch: {...patch, from_version:"v3.10.159", download_url:url, fallback_download_url:url}})).status,409);
+  const checkpoint = {...withVersion("v4.0.0"), patch_only_supported:true, release_notes:"checkpoint"};
+  const patchOnly = (from, to) => {
+    const url = withVersion(to).download_url.replace("installer.exe", "patch.zip");
+    return {product:manifest.product, platform:manifest.platform, latest_version:to,
+      installer_version:"v4.0.0", release_notes:to, published_at:manifest.published_at,
+      patch:{...patch, from_version:from, download_url:url, fallback_download_url:url}};
+  };
+  const first = patchOnly("v4.0.0", "v4.0.1");
+  assert.equal((await save(first)).status,409);
+  assert.equal((await save(checkpoint)).status,200);
+  assert.equal((await save(first)).status,200);
+  const second = patchOnly("v4.0.1", "v4.0.2");
+  assert.equal((await save(second)).status,200);
+  assert.equal((await save(second)).status,200);
+  const modern = await (await get("/assistant-update?patch_only=1")).json();
+  assert.equal(modern.latest_version,"v4.0.2");
+  assert.equal(modern.installer_version,"v4.0.0");
+  assert.equal(modern.download_url,checkpoint.download_url);
+  assert.deepEqual(modern.patches.slice(0,2).map(step=>step.to_version),["v4.0.2","v4.0.1"]);
+  const legacy = await (await get("/assistant-update")).json();
+  assert.equal(legacy.latest_version,"v4.0.0");
+  assert.equal(legacy.release_notes,"checkpoint");
+  assert.equal(legacy.patch,undefined);
+  assert.ok(!legacy.patches.some(step=>step.from_version.startsWith("v4.")));
+  const oversized = patchOnly("v4.0.2","v4.0.3");
+  oversized.patch.size_bytes = manifest.size_bytes - 100;
+  assert.equal((await save(oversized)).status,409);
+  assert.equal((await save({...withVersion("v4.1.0"), patch_only_supported:true})).status,200);
+  assert.equal((await (await get("/assistant-update")).json()).latest_version,"v4.1.0");
 });

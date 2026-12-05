@@ -1158,15 +1158,23 @@ function assistantUpdateManifest(body) {
   if (product !== "yeehe-assistant" || platform !== "win32-x64" || !assistantVersion.test(latest_version)) {
     throw new Error("Invalid assistant release identity.");
   }
-  const installer = assistantAsset(body, latest_version, ".exe");
+  const installerVersion = body.installer_version ?? latest_version;
+  if (!assistantVersion.test(installerVersion) || compareAssistantVersion(installerVersion, latest_version) > 0) {
+    throw new Error("Invalid assistant installer version.");
+  }
+  const patchOnly = installerVersion !== latest_version;
+  const installer = patchOnly ? {} : assistantAsset(body, installerVersion, ".exe");
   let patch;
   if (body.patch !== undefined) {
     const candidate = body.patch;
     if (candidate?.format !== "yeehe-patch-v1" || !assistantVersion.test(candidate.from_version) ||
         compareAssistantVersion(candidate.from_version, latest_version) >= 0 ||
-        candidate.size_bytes >= installer.size_bytes) throw new Error("Invalid assistant patch.");
+        (!patchOnly && candidate.size_bytes >= installer.size_bytes)) throw new Error("Invalid assistant patch.");
     patch = { format: candidate.format, from_version: candidate.from_version,
       ...assistantAsset(candidate, latest_version, ".zip") };
+  }
+  if (patchOnly && (!patch || body.patches !== undefined)) {
+    throw new Error("A patch-only release requires a single patch from the current version.");
   }
   let patches;
   if (body.patches !== undefined) {
@@ -1189,13 +1197,29 @@ function assistantUpdateManifest(body) {
   if (!Number.isFinite(publishedAt) || typeof body.release_notes !== "string") {
     throw new Error("Invalid release metadata.");
   }
-  return { product, platform, latest_version, ...installer, ...(patch ? { patch } : {}), ...(patches ? { patches } : {}),
+  return { product, platform, latest_version, ...installer, ...(patchOnly ? {installer_version: installerVersion} : {}),
+    ...(!patchOnly && body.patch_only_supported === true ? {patch_only_supported: true} : {}),
+    ...(patch ? { patch } : {}), ...(patches ? { patches } : {}),
     release_notes: body.release_notes, published_at: new Date(publishedAt).toISOString(),
     updated_at: utcNow() };
 }
 
 async function saveAssistantUpdate(env, manifest) {
   const raw = await readState(env, STATE_ASSISTANT_UPDATE_INFO);
+  if (manifest.installer_version) {
+    const previous = raw && JSON.parse(raw);
+    const checkpoint = previous?.installer_version ?? previous?.latest_version;
+    if (!previous?.patch_only_supported || manifest.installer_version !== checkpoint ||
+        manifest.patch.size_bytes >= previous.size_bytes) {
+      return jsonResponse({ ok: false, message: "Patch-only releases require the current complete installer." }, 409);
+    }
+    manifest.patch_only_supported = true;
+    for (const key of ["asset_name", "size_bytes", "sha256", "download_url", "fallback_download_url"]) {
+      manifest[key] = previous[key];
+    }
+    manifest.installer_release_notes = previous.installer_release_notes ?? previous.release_notes;
+    manifest.installer_published_at = previous.installer_published_at ?? previous.published_at;
+  }
   if (raw) {
     const old = JSON.parse(raw);
     const changed = compareAssistantVersion(manifest.latest_version, old.latest_version);
@@ -1230,6 +1254,18 @@ async function saveAssistantUpdate(env, manifest) {
     combined.sort((a, b) => compareAssistantVersion(b.to_version, a.to_version) ||
       compareAssistantVersion(b.from_version, a.from_version));
     if (combined.length) manifest.patches = combined.slice(0, 32);
+    if (manifest.installer_version) {
+      const reachable = new Map([[manifest.installer_version, 0]]);
+      for (const step of [...manifest.patches].reverse()) {
+        const size = (reachable.get(step.from_version) ?? Infinity) + step.size_bytes;
+        if (size < manifest.size_bytes && size < (reachable.get(step.to_version) ?? Infinity)) {
+          reachable.set(step.to_version, size);
+        }
+      }
+      if (!reachable.has(manifest.latest_version)) {
+        return jsonResponse({ ok: false, message: "The installer can no longer reach the latest version by patches. Publish a new installer." }, 409);
+      }
+    }
   }
   const result = await env.DB.prepare(
     `INSERT INTO worker_state (key, value, updated_at) VALUES (?, ?, ?)
@@ -1253,7 +1289,16 @@ export default {
     if (request.method === "GET" && url.pathname === "/assistant-update") {
       try {
         const raw = await readState(env, STATE_ASSISTANT_UPDATE_INFO);
-        return raw ? jsonResponse(JSON.parse(raw)) : new Response(null, {
+        if (raw) {
+          const manifest = JSON.parse(raw);
+          if (manifest.installer_version && url.searchParams.get("patch_only") !== "1") {
+            const { installer_version, installer_release_notes, installer_published_at, patch, patches, ...installer } = manifest;
+            return jsonResponse({ ...installer, latest_version: installer_version, release_notes: installer_release_notes,
+              published_at: installer_published_at, patches: patches.filter(step => compareAssistantVersion(step.to_version, installer_version) <= 0) });
+          }
+          return jsonResponse(manifest);
+        }
+        return new Response(null, {
           status: 204, headers: { "cache-control": "no-store" },
         });
       } catch {

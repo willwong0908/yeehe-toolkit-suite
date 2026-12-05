@@ -76,10 +76,22 @@ def verify_download(url: str, size: int, sha256: str, output=None) -> None:
         raise ValueError("Public download differs from the local installer (size or SHA-256).")
 
 
-def verified_github_manifest(repo: str, tag: str, installer: Path, asset_name: str) -> dict:
+def github_release(repo: str, tag: str) -> dict:
     version = TAG.fullmatch(tag)
     if not version or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII):
         raise ValueError("Use an OWNER/REPO and an explicit assistant-vX.Y.Z release tag.")
+    proc = subprocess.run([
+        "gh", "release", "view", tag, "--repo", repo, "--json",
+        "tagName,isDraft,isPrerelease,publishedAt,body,assets",
+    ], check=True, capture_output=True, encoding="utf-8")
+    release = json.loads(proc.stdout)
+    if release["tagName"] != tag or release["isDraft"] or release["isPrerelease"] or not release["publishedAt"]:
+        raise ValueError("Only a published stable assistant release may be announced.")
+    return release
+
+
+def verified_github_manifest(repo: str, tag: str, installer: Path, asset_name: str) -> dict:
+    release = github_release(repo, tag)
     if not re.fullmatch(r'[^/\\\x00-\x1f:<>|"?*]+\.exe', asset_name, re.I):
         raise ValueError("Expected the exact Windows installer asset name.")
     with installer.open("rb") as source:
@@ -88,13 +100,6 @@ def verified_github_manifest(repo: str, tag: str, installer: Path, asset_name: s
         source.seek(0)
         size = os.fstat(source.fileno()).st_size
         sha256 = hashlib.file_digest(source, "sha256").hexdigest()
-    proc = subprocess.run([
-        "gh", "release", "view", tag, "--repo", repo, "--json",
-        "tagName,isDraft,isPrerelease,publishedAt,body,assets",
-    ], check=True, capture_output=True, encoding="utf-8")
-    release = json.loads(proc.stdout)
-    if release["tagName"] != tag or release["isDraft"] or release["isPrerelease"] or not release["publishedAt"]:
-        raise ValueError("Only a published stable assistant release may be announced.")
     assets = [asset for asset in release["assets"] if asset["name"] == asset_name]
     if len(assets) != 1 or assets[0]["size"] != size:
         raise ValueError("GitHub must contain the named installer with the matching size.")
@@ -105,7 +110,7 @@ def verified_github_manifest(repo: str, tag: str, installer: Path, asset_name: s
     github_url = f"https://github.com/{repo}/releases/download/{tag}/{quote(asset_name, safe='')}"
     verify_download(github_url, size, sha256)
     return {
-        "product": "yeehe-assistant", "platform": "win32-x64", "latest_version": "v" + version[1],
+        "product": "yeehe-assistant", "platform": "win32-x64", "latest_version": tag.removeprefix("assistant-"),
         "asset_name": asset_name, "size_bytes": size, "sha256": sha256,
         "release_notes": release["body"] or "", "published_at": release["publishedAt"],
         "download_url": github_url, "fallback_download_url": github_url,
@@ -159,7 +164,7 @@ def publish(worker_url: str, token: str, manifest: dict) -> None:
     with request.build_opener(NoAdminRedirect).open(post, timeout=30) as stream:
         if json.load(stream).get("ok") is not True:
             raise RuntimeError("The Worker did not acknowledge the new release.")
-    read_back = request.Request(worker_url.rstrip("/") + "/assistant-update",
+    read_back = request.Request(worker_url.rstrip("/") + "/assistant-update?patch_only=1",
                                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     with request.build_opener(DownloadRedirect).open(read_back, timeout=30) as stream:
         public = json.load(stream)
@@ -177,7 +182,7 @@ def publish(worker_url: str, token: str, manifest: dict) -> None:
 
 
 def public_release(worker_url):
-    url = check_https(worker_url.rstrip("/") + "/assistant-update")
+    url = check_https(worker_url.rstrip("/") + "/assistant-update?patch_only=1")
     req = request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     with request.build_opener(DownloadRedirect).open(req, timeout=30) as response:
         return None if response.status == 204 else json.load(response)
@@ -224,7 +229,11 @@ def previous_version_patch(previous, manifest, installer, repo, tag, dry_run):
     with tempfile.TemporaryDirectory(prefix="yeehe-base-") as tmp:
         # Derive the local name from a validated version, never from a server-provided path.
         base = installer.with_name(f"YeeheAssistant-{source[1:]}-x64.exe")
-        if not file_matches(base, previous["size_bytes"], previous["sha256"]):
+        if previous.get("installer_version", source) != source:
+            if not base.is_file():
+                print("采用整包升级：缺少上一版本本地安装包，无法生成相邻补丁。", file=sys.stderr)
+                return None
+        elif not file_matches(base, previous["size_bytes"], previous["sha256"]):
             base = Path(tmp) / "base.exe"
             urls = list(dict.fromkeys((previous["download_url"], previous["fallback_download_url"])))
             for index, url in enumerate(urls):
@@ -255,11 +264,34 @@ def file_matches(path, size, digest):
         return hashlib.file_digest(stream, "sha256").hexdigest() == digest
 
 
+def patch_only_manifest(args, previous, atomgit_token):
+    if not previous or previous.get("patch_only_supported") is not True:
+        raise ValueError("Publish a complete installer that supports patch-only updates first.")
+    release = github_release(args.repo, args.tag)
+    latest = args.tag.removeprefix("assistant-")
+    patch = verified_patch(previous, args.repo, args.tag, args.patch, args.patch_mirror_url)
+    expected = previous["latest_version"]
+    if latest == expected and previous.get("patch"):
+        expected = previous["patch"]["from_version"]
+    if patch["from_version"] != expected:
+        raise ValueError("Build the patch from the current public version.")
+    if args.atomgit_repo:
+        url = mirror_asset(args.atomgit_repo, args.tag, args.patch, release["body"] or "", atomgit_token)
+        patch = add_verified_mirror(patch, url)
+    return {
+        "product": "yeehe-assistant", "platform": "win32-x64", "latest_version": latest,
+        "installer_version": previous.get("installer_version", previous["latest_version"]),
+        "release_notes": release["body"] or "", "published_at": release["publishedAt"], "patch": patch,
+    }
+
+
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--tag", required=True, help="Exact release tag, for example assistant-v3.0.0.")
-    parser.add_argument("--installer", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--installer", type=Path)
+    mode.add_argument("--patch-only", action="store_true", help="Publish the patch and keep the existing complete installer.")
     parser.add_argument("--asset-name", help="GitHub asset name if different from the local filename.")
     mirror = parser.add_mutually_exclusive_group()
     mirror.add_argument("--mirror-url", help="Existing permanent, anonymously downloadable HTTPS mirror URL.")
@@ -267,11 +299,16 @@ def main(argv: list[str]) -> None:
     parser.add_argument("--worker-url", default=DEFAULT_WORKER_URL)
     parser.add_argument("--patch", type=Path, help="Optional verified differential ZIP on the same release.")
     parser.add_argument("--full-only", action="store_true", help="Publish a full-only transition, e.g. for a runtime change.")
+    parser.add_argument("--enable-patch-only", action="store_true",
+                        help="Mark a full installer as supporting patch-only updates.")
     parser.add_argument("--additional-patch", type=Path, action="append", default=[],
                         help="Additional verified patch to this release. Repeat for multiple source versions.")
     parser.add_argument("--patch-mirror-url", help="Existing permanently downloadable patch mirror.")
     parser.add_argument("--dry-run", action="store_true", help="Read and verify existing downloads, then print the manifest.")
     args = parser.parse_args(argv)
+    if args.patch_only and (not args.patch or args.full_only or args.additional_patch or
+                            args.asset_name or args.mirror_url or args.enable_patch_only):
+        parser.error("--patch-only requires --patch and publishes no installer.")
     if args.dry_run and args.atomgit_repo:
         parser.error("--dry-run accepts --mirror-url for an existing mirror. --atomgit-repo uploads an asset.")
     if args.patch_mirror_url and (not args.patch or args.atomgit_repo):
@@ -286,8 +323,16 @@ def main(argv: list[str]) -> None:
     atomgit_token = os.environ.get("ATOMGIT_TOKEN", "").strip()
     if args.atomgit_repo and not atomgit_token:
         raise ValueError("Set ATOMGIT_TOKEN to upload a release asset.")
-    manifest = verified_github_manifest(args.repo, args.tag, args.installer, args.asset_name or args.installer.name)
     previous = public_release(args.worker_url)
+    if args.patch_only:
+        manifest = patch_only_manifest(args, previous, atomgit_token)
+        if not args.dry_run:
+            publish(args.worker_url, token, manifest)
+        print(json.dumps(manifest, indent=2, ensure_ascii=False))
+        return
+    manifest = verified_github_manifest(args.repo, args.tag, args.installer, args.asset_name or args.installer.name)
+    if args.enable_patch_only or (previous and previous.get("patch_only_supported")):
+        manifest["patch_only_supported"] = True
     if args.patch is None and not args.full_only:
         args.patch = previous_version_patch(previous, manifest, args.installer, args.repo, args.tag, args.dry_run)
     mirror_url = args.mirror_url

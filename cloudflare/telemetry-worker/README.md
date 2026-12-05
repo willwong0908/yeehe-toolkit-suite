@@ -64,7 +64,7 @@
 
 ## 译禾小助手桌面更新
 
-桌面端通过 `GET /assistant-update` 检查 Windows x64 更新，首次发布前返回 HTTP 204。D1 仅保存版本、更新日志、下载地址、安装包大小和 SHA-256。客户端直接连接镜像或 GitHub 下载。旧合集继续使用 `/app-update`。
+桌面端通过 `GET /assistant-update` 检查 Windows x64 更新，首次发布前返回 HTTP 204。支持仅发补丁的客户端加上 `?patch_only=1`，同时读取最新版本、完整安装包版本和补丁链。旧客户端通过原地址读取可直接安装的完整版本。D1 仅保存更新清单，客户端直接连接镜像或 GitHub 下载。旧合集继续使用 `/app-update`。
 
 1. 在 GitHub 将公开安装包作为 `assistant-vX.Y.Z` 正式 Release 的附件发布。如果与旧合集共用仓库，创建 Release 时使用 `--latest=false` 保留旧合集的 Latest 标记。
 2. 从仓库根目录运行下列命令。`--mirror-url` 接受已经存在的永久公开附件链接。`--dry-run` 匿名下载 GitHub 和镜像的完整文件，分别与本地安装包校验。可省略镜像参数以仅发布 GitHub 下载。
@@ -75,6 +75,14 @@ python scripts/sync_assistant_release.py --tag assistant-v3.0.0 --installer ".\d
 
 3. 确认外放后提供环境变量 `YEEHE_WORKER_ADMIN_TOKEN`，移除 `--dry-run` 同步清单。若需同步上传 AtomGit 附件，提供 `ATOMGIT_TOKEN`，用 `--atomgit-repo OWNER/REPO` 代替 `--mirror-url`。目标仓库须可供同事匿名下载。此流程上传安装包，不同步仓库源码或提交历史。
 4. 发布工具读取公开清单核对结果。相同版本可更新镜像和日志，更改安装包内容需要提升版本。失败时保留上一次已发布清单。
+
+首次启用补丁发布时，先发布支持新清单的完整安装包，并在同步命令中加入 `--enable-patch-only`。此后日常发布仍在本机构建并留存版本化安装包，用相邻两版生成并回放校验补丁。GitHub Release 只上传补丁 ZIP，再用下面的命令同步国内镜像和客户端清单：
+
+```powershell
+python scripts/sync_assistant_release.py --tag assistant-v0.1.15 --patch-only --patch ".\dist_clean\YeeheAssistant-0.1.14-to-0.1.15.zip" --atomgit-repo WillWongz97/yeehe-assistant
+```
+
+建议每累计 5 至 8 个补丁版本更新一次完整安装包。DSH 运行时更新或补丁生成工具提示需要整包时，直接发布完整安装包。每个版本对应的源码和标签均同步 Git。
 
 ## 查看统计
 

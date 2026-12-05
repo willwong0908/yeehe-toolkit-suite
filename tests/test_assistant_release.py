@@ -139,6 +139,33 @@ class AssistantReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.verified_patch(manifest, "org/repo", "assistant-v3.0.1", delta)
 
+    def test_patch_only_release_uploads_and_verifies_only_the_delta(self):
+        delta = self.installer.with_name("YeeheAssistant-2.9.0-to-3.0.0.zip")
+        with zipfile.ZipFile(delta, "w") as archive:
+            archive.writestr("patch.json", json.dumps(
+                {"format": "yeehe-patch-v1", "from": "2.9.0", "to": "3.0.0"}))
+        content = delta.read_bytes()
+        previous = {"latest_version": "v2.9.0", "installer_version": "v2.8.0",
+                    "size_bytes": len(self.payload), "patch_only_supported": True}
+        mirror = "https://example.com/" + delta.name
+        with self.open_downloads(iter([content, content])), \
+                patch.object(release, "public_release", return_value=previous), \
+                patch.object(release, "github_release", return_value=self.metadata), \
+                patch.object(release, "mirror_installer") as full, \
+                patch.object(release, "mirror_asset", return_value=mirror) as upload, \
+                patch.object(release, "publish") as publish, \
+                patch.dict(release.os.environ, {release.DEFAULT_TOKEN_ENV: "test", "ATOMGIT_TOKEN": "test"}):
+            release.main(["--repo", "org/repo", "--tag", self.tag, "--patch-only",
+                          "--patch", str(delta), "--atomgit-repo", "org/mirror"])
+        full.assert_not_called()
+        upload.assert_called_once()
+        manifest = publish.call_args.args[2]
+        self.assertEqual(manifest["installer_version"], "v2.8.0")
+        self.assertEqual(manifest["latest_version"], "v3.0.0")
+        self.assertEqual(manifest["patch"]["from_version"], "v2.9.0")
+        self.assertEqual(manifest["patch"]["download_url"], mirror)
+        self.assertNotIn("asset_name", manifest)
+
 
 if __name__ == "__main__":
     unittest.main()

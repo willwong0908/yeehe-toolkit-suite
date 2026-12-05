@@ -20,7 +20,7 @@ test('finds a complete lowest-byte chain and hands it off once', async t => {
   const entries=bodies.map((body,i)=>({format:'yeehe-patch-v1',from_version:'v3.0.'+i,
     to_version:'v3.0.'+(i+1),size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex'),
     download_url:'https://atomgit.com/'+i,fallback_download_url:'https://github.com/'+i}))
-  const manifest={...release,latest_version:'v3.0.2',patches:entries}
+  const manifest={...release,latest_version:'v3.0.2',installer_version:'v3.0.0',patches:entries}
   const calls=[]
   const app=await updater(t,async url=>url===UPDATE_FEED?Response.json(manifest):new Response(bodies[Number(url.at(-1))]),{
     install:()=>assert.fail('expected patch chain'),
@@ -31,6 +31,63 @@ test('finds a complete lowest-byte chain and hands it off once', async t => {
   await app.downloadUpdate(state.cancellationToken)
   await app.quitAndInstall()
   assert.deepEqual(calls,[['check','3.0.1'],['chain',['3.0.1','3.0.2']]])
+})
+
+test('patch-only downloads can be retried and an intermediate version never installs an older checkpoint', async t => {
+  const delta = Buffer.from('delta')
+  const hash = createHash('sha256').update(delta).digest('hex')
+  const manifest = {...release, latest_version:'v3.0.2', installer_version:'v2.9.0', patch:{
+    format:'yeehe-patch-v1', from_version:'v3.0.0', sha256:hash, size_bytes:delta.length,
+    download_url:'https://atomgit.com/patch.zip', fallback_download_url:'https://github.com/patch.zip',
+  }}
+  let unavailable = true, applied = false
+  const app = await updater(t, async url => {
+    if (url === UPDATE_FEED) return Response.json(manifest)
+    assert.match(url, /\.zip$/)
+    return unavailable ? new Response(null,{status:503}) : new Response(delta)
+  }, {
+    install: () => assert.fail('unexpected installation of an older checkpoint'),
+    patch:{check:async()=>{},installChain:async()=>{applied=true}},
+  })
+  const {cancellationToken} = await app.checkForUpdates()
+  await assert.rejects(app.downloadUpdate(cancellationToken), /503/)
+  unavailable = false
+  // Simulate a failure recorded by the previous process, after its rollback.
+  await writeFile(app.patchFailure, JSON.stringify({hash,reason:'locked base file'}))
+  await assert.rejects(app.downloadUpdate(cancellationToken), /已保留当前版本/)
+  await app.downloadUpdate(cancellationToken)
+  await app.quitAndInstall()
+  assert.equal(applied,true)
+})
+
+test('a failed patch from the checkpoint can be repaired once and then retried', async t => {
+  const delta = Buffer.from('delta')
+  const hash = createHash('sha256').update(delta).digest('hex')
+  const manifest = {...release, installer_version:'v3.0.0', patch:{
+    format:'yeehe-patch-v1', from_version:'v3.0.0', sha256:hash, size_bytes:delta.length,
+    download_url:'https://atomgit.com/patch.zip', fallback_download_url:'https://github.com/patch.zip',
+  }}
+  let repairs = 0, fail = true
+  const app = await updater(t, async url => {
+    if (url === UPDATE_FEED) return Response.json(manifest)
+    return new Response(url.endsWith('.zip') ? delta : payload)
+  }, {
+    install: async path => { assert.deepEqual(await readFile(path), payload); repairs++ },
+    patch:{check:async()=>{if (fail) throw Error('bad base')},installChain:async()=>{}},
+  })
+  const {cancellationToken} = await app.checkForUpdates()
+  await assert.rejects(app.downloadUpdate(cancellationToken), /重试将安装完整版本 3\.0\.0/)
+  await app.downloadUpdate(cancellationToken)
+  await app.quitAndInstall()
+  assert.equal(repairs,1)
+  const restarted = new YeeheUpdates({directory:app.directory,version:app.version,fetch:app.fetch,patch:app.patch})
+  await restarted.initialize()
+  const next = await restarted.checkForUpdates()
+  await assert.rejects(restarted.downloadUpdate(next.cancellationToken), /已保留当前版本/)
+  fail = false
+  await restarted.downloadUpdate(next.cancellationToken)
+  await restarted.quitAndInstall()
+  assert.equal(repairs,1)
 })
 
 async function updater(t, fetch, extra) {
