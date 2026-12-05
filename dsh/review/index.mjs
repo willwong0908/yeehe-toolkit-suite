@@ -7,7 +7,6 @@ import { workers } from './bridge.mjs'
 import { registerReviewIntake } from './intake.mjs'
 import { advanceReview } from './advance.mjs'
 import { runDriver, sameReviewModel } from './run-driver.mjs'
-import { gatewayHoldCodes } from '../workbench/managed-models.mjs'
 
 export const name = 'yeehe-review'
 export const inject = ['tools','skills','settings','credentials','llm','jobs','sandboxPolicy','systemPrompt','yeeheWorkbench']
@@ -209,7 +208,7 @@ export function apply(ctx) {
     try{return await executePacket(project,packet,signal)}
     catch(error){
       if(signal.aborted)throw error
-      if(gatewayHoldCodes.has(error.code)){
+      if(ctx.yeeheWorkbench.shouldPauseForGatewayError(error)){
         await interrupt(project,packet.runId)
         throw error
       }

@@ -1,7 +1,7 @@
 import {getProject, requireProject, projectAction, beginRemoval, endRemoval, saveExecutionModel} from './projects.mjs'
 import {recoverBatch} from './batch-recovery.mjs'
 import {requestExecutionJson,validateExecutionSelection} from './execution-model.mjs'
-import {createManagedModels,managedProvider} from './managed-models.mjs'
+import {createManagedModels,gatewayHoldCodes,managedProvider} from './managed-models.mjs'
 import {legacyRoute} from './legacy-route.mjs'
 import {credentialRef} from '@deepseek-ai/dsh-credentials'
 import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.mjs'
@@ -102,6 +102,7 @@ export function apply(ctx) {
     }catch(e){if(acquired&&!changesStarted)endRemoval(id,false);throw e}finally{removing.delete(id)}
   }
   ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
+    shouldPauseForGatewayError:error=>gatewayHoldCodes.has(error?.code),
     confirmAction:(exec,question,options)=>confirmAction(ctx,exec,question,options),
     executionJson:(route,id,messages,purpose,signal,batch)=>{
       const generate=async (input,logicalId)=>{

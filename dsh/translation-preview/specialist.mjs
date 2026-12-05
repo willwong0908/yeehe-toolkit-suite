@@ -1,5 +1,4 @@
 import {createHash,randomUUID} from 'node:crypto'
-import {batchIdKey} from '../workbench/batch-recovery.mjs'
 
 // memoQ lookup uses OnlyBest=False. Exact hits stay. Fuzzy hits use the same
 // 8-hit window as review lookupTM unless YEEHE_TM_PROMPT_FUZZY_CAP overrides it.
@@ -77,11 +76,11 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
     if(!Array.isArray(response.items)||response.items.length!==rows.length) throw Error('执行模型返回的条目数不符，请重试该批。')
     const byId=new Map()
     for(const row of response.items){
-      const key=batchIdKey(row?.id)
+      const key=typeof row?.id==='number'?String(row.id):row?.id
       byId.set(key,byId.has(key)?null:row)
     }
     const translated=input.map((item,i)=>{
-      const out=byId.get(batchIdKey(item.id))
+      const out=byId.get(String(item.id))
       if(!out||typeof out.translation!=='string'||!out.translation.trim())
         throw Error('执行模型缺少第 '+item.id+' 条译文，请重试该批。')
       // Export validates the source and can sample the exact TM baseline for
