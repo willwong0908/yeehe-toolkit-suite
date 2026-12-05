@@ -71,3 +71,61 @@ test('same-turn retries share work and its saved receipt; changes to provider, u
   assert.notEqual(first.generationId,(await translateBatch(job)).generationId)
   assert.equal(calls,5)
 })
+
+test('a retry of the same logical batch reuses its idempotency key and accepts string ids', async () => {
+  const receipts = new Map()
+  const retry = {turn:'t1', pending:new Map(), read:key => receipts.get(key)}
+  const keys = []
+  let calls = 0
+  const job = {retry, fileKey:'file1', args:{sourceLanguage:'中文', targetLanguage:'英语', rows:[{source:'打开'}]},
+    selection:{provider:'a', model:'writer'},
+    evidenceFor:() => ({evidence:{source:'打开', tb:[], tm:[]}}),
+    generate:async (_route, _messages, meta) => {
+      keys.push(meta.idempotencyKey)
+      if (++calls === 1) throw Error('连接中断')
+      return {items:[{id:'1', translation:'Open'}]}
+    },
+    save:(id, data) => receipts.set(id, data)}
+  await assert.rejects(translateBatch(job), /连接中断/)
+  const done = await translateBatch({...job, retry:{...retry, pending:new Map()}})
+  assert.equal(keys[0], keys[1])
+  assert.equal(keys[0], done.generationId)
+  assert.equal(done.rows[0].translation, 'Open')
+  assert.equal(calls, 2)
+})
+
+test('TM prompt keeps every exact hit and caps lower-scoring fuzzy hits', async () => {
+  const previous = process.env.YEEHE_TM_PROMPT_FUZZY_CAP
+  delete process.env.YEEHE_TM_PROMPT_FUZZY_CAP
+  const fuzzy = Array.from({length:10}, (_, i) => ({source:'打开', target:'F'+i, exact:false, score:70 + i}))
+  const exact = [{source:'打开', target:'Exact A', exact:true, score:100}, {source:'打开', target:'Exact B', exact:true, score:100}]
+  let seen, receipt
+  try {
+    await translateBatch({selection:{provider:'a', model:'writer'}, fileKey:'book',
+      args:{sourceLanguage:'中文', targetLanguage:'英语', rows:[{source:'打开'}]},
+      evidenceFor:() => ({evidence:{tb:[], tm:[{hits:[...fuzzy, ...exact]}]}}),
+      generate:async (_route, messages) => {
+        seen = JSON.parse(messages[1].content).rows[0].tm
+        return {items:[{id:1, translation:'Open'}]}
+      },
+      save:(_id, value) => {receipt = value}})
+    assert.deepEqual(seen.filter(hit => hit.exact).map(hit => hit.target), ['Exact A', 'Exact B'])
+    assert.deepEqual(seen.filter(hit => !hit.exact).map(hit => hit.target), ['F9', 'F8', 'F7', 'F6', 'F5', 'F4', 'F3', 'F2'])
+    assert.deepEqual(receipt.promptLimits, [{row:1, library:'tm', kept:10, omitted:2, cap:8}])
+    process.env.YEEHE_TM_PROMPT_FUZZY_CAP = '1'
+    let narrowed
+    await translateBatch({selection:{provider:'a', model:'writer'}, fileKey:'book',
+      args:{sourceLanguage:'中文', targetLanguage:'英语', rows:[{source:'打开'}]},
+      evidenceFor:() => ({evidence:{tb:[], tm:[{hits:[...fuzzy, ...exact]}]}}),
+      generate:async (_route, messages) => {
+        narrowed = JSON.parse(messages[1].content).rows[0].tm
+        return {items:[{id:1, translation:'Open'}]}
+      },
+      save:() => {}})
+    assert.deepEqual(narrowed.filter(hit => !hit.exact).map(hit => hit.target), ['F9'])
+    assert.equal(narrowed.filter(hit => hit.exact).length, 2)
+  } finally {
+    if (previous === undefined) delete process.env.YEEHE_TM_PROMPT_FUZZY_CAP
+    else process.env.YEEHE_TM_PROMPT_FUZZY_CAP = previous
+  }
+})

@@ -29,6 +29,16 @@ test('stopping during export waiting interrupts the local poll',async()=>{
   await assert.rejects(waiting,{name:'AbortError'})
 })
 
+test('a thrown gateway hold stops the run before the next packet', async () => {
+  let judged = 0
+  const pending = Object.assign(Error('上一笔用量待核对，网关会拒绝下一批。请勿再次提交同一批次。'), {code:'managed_model_pending'})
+  await assert.rejects(advanceReview({state:'packet', runId:'run', packetId:1}, {
+    next:async () => assert.fail('continued after a pending gateway hold'),
+    judge:async () => {judged++; throw pending},
+  }), error => error.code === 'managed_model_pending')
+  assert.equal(judged, 1)
+})
+
 test('a packet from a different run is never sent to the model',async()=>{
   await assert.rejects(advanceReview({state:'packet',runId:'previous'},{
     runId:'current',judge:()=>assert.fail('ran stale packet')

@@ -1,6 +1,39 @@
 """Read-only memoQ resources for translation and on-demand review."""
+import logging
+import os
 from uuid import UUID
 from xml.sax.saxutils import escape, unescape
+
+# Review lookupTM already keeps the first 8 hits after an exact-first sort.
+# Exact matches are never dropped here. Fuzzy hits use that same window unless
+# YEEHE_TM_PROMPT_FUZZY_CAP overrides it. Truncation is logged and returned.
+DEFAULT_TM_FUZZY_CAP = 8
+_log = logging.getLogger("yeehe.memoq")
+
+
+def tm_fuzzy_cap():
+    raw = os.environ.get("YEEHE_TM_PROMPT_FUZZY_CAP", "")
+    if raw == "":
+        return DEFAULT_TM_FUZZY_CAP
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_TM_FUZZY_CAP
+    return value if value >= 0 else DEFAULT_TM_FUZZY_CAP
+
+
+def limit_tm_hits(hits, cap=None):
+    if cap is None:
+        cap = tm_fuzzy_cap()
+    exact = [hit for hit in hits if hit.get("exact")]
+    fuzzy = [hit for hit in hits if not hit.get("exact")]
+    kept_fuzzy = fuzzy[:cap]
+    omitted = len(fuzzy) - len(kept_fuzzy)
+    if omitted:
+        _log.info(
+            "memoQ TM prompt cap kept %s exact and %s of %s fuzzy hits (YEEHE_TM_PROMPT_FUZZY_CAP=%s)",
+            len(exact), len(kept_fuzzy), len(fuzzy), cap)
+    return exact + kept_fuzzy, omitted
 
 
 def resource(row, kind):
@@ -94,12 +127,18 @@ def lookup(client, selected, texts, source, target, metadata=None):
                     raise ValueError("memoQ 返回的行数与查询不符")
                 parsed = [candidates(kind, r, t) for r, t in zip(data["Result"], texts)]
                 for row, items in zip(rows, parsed):
+                    omitted = 0
+                    if kind == "tm":
+                        items, omitted = limit_tm_hits(items)
                     if kind == "tb":
                         status = "术语命中" if items else "无术语命中"
                     else:
                         status = ("原文精确命中" if any(h["exact"] for h in items)
                                   else "模糊命中" if items else "无记忆库命中")
-                    row[kind].append(dict(library=chosen["name"], id=guid, status=status, hits=items))
+                    group = dict(library=chosen["name"], id=guid, status=status, hits=items)
+                    if omitted:
+                        group["omitted"] = omitted
+                    row[kind].append(group)
             except Exception as exc:
                 if metadata is not None:
                     metadata.pop(path, None)

@@ -548,6 +548,8 @@ export function apply(ctx) {
     const run={session:id,turn,fileKey,jobId:null,receipt:null}
     const jobId=ctx.jobs.start({owner:id,kind:'translation',label:'翻译 '+ref.name,toolCall:{callId:exec.callId,rootCallId:exec.rootCallId},run:job=>{
       const work=async()=>{
+        // No dedicated execution model still uses the chat model for the workbook.
+        // A direct batch call without this route follows the chat and translates in the conversation.
         dispatch.workbookRoute=turn.selection||await ctx.llm.resolveCallConfig(await ctx.yeeheWorkbench.projectModel(id,'translate'))
         signal.throwIfAborted()
         const signature=snapshotId([dispatch.workbookRoute,selected,original])
@@ -624,8 +626,9 @@ export function apply(ctx) {
         if(r.batchId||libraries.tb.length||libraries.tm.length)throw Error('请先为本批次原文查阅所选术语库和记忆库。')
         return {evidence:{source:r.source,tb:[],tm:[]},errors:[],direction:[args.sourceLanguage,args.targetLanguage],tmIds:[]}
       },
-      generate:(s,messages)=>ctx.yeeheWorkbench.executionJson(s,id,messages,'yeehe-translation',
-        exec.signal?AbortSignal.any([exec.signal,turn.controller.signal]):turn.controller.signal,{index:1,field:'rows'}),
+      generate:(s,messages,meta)=>ctx.yeeheWorkbench.executionJson(s,id,messages,'yeehe-translation',
+        exec.signal?AbortSignal.any([exec.signal,turn.controller.signal]):turn.controller.signal,
+        {index:1,field:'rows',idempotencyKey:meta?.idempotencyKey}),
       save:(batch,value)=>store(db=>db.prepare('INSERT INTO generated_batches VALUES(?,?,?)').run(id,batch,JSON.stringify(value)))})
   })
   register('yeehe_translation_export','把各工作表的译文一次写入附件副本。batch 输入带坐标时直接传 generationIds。直接导出须附各工作表的 layouts。直接填写 rows 时提供 sheet、excelRow、sourceCol、targetCol、source、translation 或生成编号，以及已查库的 batchId 和 row。已有译文跳过。',{

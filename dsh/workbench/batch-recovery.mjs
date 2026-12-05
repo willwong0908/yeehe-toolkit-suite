@@ -1,3 +1,14 @@
+// Numeric ids and their decimal strings are the same batch item. Review ids
+// that are not plain integers stay on SameValue equality.
+export function batchIdKey(id) {
+  if (typeof id === 'number' && Number.isSafeInteger(id)) return String(id)
+  if (typeof id === 'string' && /^(0|[1-9]\d*)$/.test(id)) {
+    const n = Number(id)
+    if (Number.isSafeInteger(n) && String(n) === id) return id
+  }
+  return id
+}
+
 // A packet is committed by its caller only after every input has an unambiguous result.
 export async function recoverBatch({messages, batch, generate, format, signal}) {
   const {index, field} = batch
@@ -5,9 +16,12 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
   const [start, end] = batch.bounds ?? [0, text.length]
   const payload = JSON.parse(text.slice(start, end))
   const rows = payload[field]
-  const input = new Map(rows.map(row => [row.id, row]))
+  const input = new Map(rows.map(row => [batchIdKey(row.id), row]))
   if (!rows.length || input.size !== rows.length || input.has(undefined))
     throw Error('批次条目缺少唯一 ID，已停止写回。')
+  // Set when the upstream reply may already have been billed. Format recovery
+  // may still read that reply; a second generate() would be a new charge.
+  let rebillBlocked = false
 
   const accepted = new Map()
   const contextRequests = []
@@ -24,7 +38,7 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
   function supported(row, raw) {
     const quote = row.reply_quote
     if (typeof quote !== 'string' || !quote.trim() || !raw.includes(quote)) return false
-    const source = input.get(row.id).source
+    const source = input.get(batchIdKey(row.id)).source
     const hasUniqueSource = source && quote.includes(source) && rows.filter(r => r.source === source).length === 1
     const tokens = quote.match(/[\p{L}\p{N}_-]+/gu) || []
     if (!hasUniqueSource && !tokens.includes(String(row.id))) return false
@@ -36,25 +50,27 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
   function collect(response, allowed, raw) {
     const unique = new Map()
     for (const row of Array.isArray(response?.items) ? response.items : []) {
-      if (row && allowed.has(row.id)) unique.set(row.id, unique.has(row.id) ? null : row)
+      const key = batchIdKey(row?.id)
+      if (row && allowed.has(key)) unique.set(key, unique.has(key) ? null : row)
     }
     const added = new Set()
     for (const [id, row] of unique) {
       if (!row || !valid(row) || (raw !== undefined && !supported(row, raw))) continue
       const {reply_quote, ...clean} = row
+      clean.id = input.get(id).id
       accepted.set(id, clean)
       added.add(id)
     }
     for (const request of Array.isArray(response?.context_requests) ? response.context_requests : [])
-      if (added.has(request?.item_id)) contextRequests.push(request)
+      if (added.has(batchIdKey(request?.item_id))) contextRequests.push(request)
   }
 
   function subset(missing) {
-    const next = {...payload, [field]: rows.filter(row => missing.has(row.id))}
+    const next = {...payload, [field]: rows.filter(row => missing.has(batchIdKey(row.id)))}
     if (Array.isArray(payload.initial_results))
-      next.initial_results = payload.initial_results.filter(row => missing.has(row.id))
+      next.initial_results = payload.initial_results.filter(row => missing.has(batchIdKey(row.id)))
     for (const key of ['questions','evidence','required_terms'])
-      if (payload[key]) next[key] = Object.fromEntries(Object.entries(payload[key]).filter(([id]) => missing.has(id)))
+      if (payload[key]) next[key] = Object.fromEntries(Object.entries(payload[key]).filter(([id]) => missing.has(batchIdKey(id))))
     return messages.map((m,i) => i === index ? {...m, content:text.slice(0,start)+JSON.stringify(next)+text.slice(end)} : m)
   }
 
@@ -62,7 +78,8 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
     signal?.throwIfAborted()
     let raw
     try {
-      const reply = await generate(packet)
+      const reply = await generate(packet, batch.idempotencyKey)
+      if (reply?.billedPartial) rebillBlocked = true
       if (allowTM && Array.isArray(reply?.tm_queries) && !reply.items) return reply
       if (Array.isArray(reply?.items)) {
         collect(reply, allowed)
@@ -70,6 +87,15 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
       }
       raw = JSON.stringify(reply)
     } catch (error) {
+      if (error?.billedPartial || error?.settled) rebillBlocked = true
+      const parsed = error?.parsed
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (allowTM && Array.isArray(parsed.tm_queries) && !parsed.items) return parsed
+        if (Array.isArray(parsed.items)) {
+          collect(parsed, allowed)
+          return
+        }
+      }
       if (typeof error.modelReply !== 'string') throw error
       raw = error.modelReply
     }
@@ -80,11 +106,18 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
     // Include the actual output schema even for review templates embedded in the user turn.
     const submitted = JSON.stringify({protocol:packet.filter(m => m.role === 'system').map(m => m.content),
       outputInstructions:text.slice(0,start)+text.slice(end),
-      rows:rows.filter(r => allowed.has(r.id)), reply:raw})
+      rows:rows.filter(r => allowed.has(batchIdKey(r.id))), reply:raw})
     try {
       const structured = await format([{role:'system',content:instructions},{role:'user',content:submitted}])
       collect(structured, allowed, raw)
     } catch (error) {
+      // The formatter is not a new billed batch. A non-stop finish can still
+      // carry parsed items; keep those rows instead of dropping the reply.
+      const parsed = error?.parsed
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.items)) {
+        collect(parsed, allowed, raw)
+        return
+      }
       if (typeof error.modelReply !== 'string') throw error
     }
   }
@@ -93,13 +126,18 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
   const lookup = await attempt(messages, ids, batch.allowTM)
   if (lookup) return lookup
   const missing = new Set([...ids].filter(id => !accepted.has(id)))
-  if (missing.size) await attempt(subset(missing), missing, false)
+  if (missing.size && !rebillBlocked) await attempt(subset(missing), missing, false)
   signal?.throwIfAborted()
   if (accepted.size !== ids.size) {
     const remaining = [...ids].filter(id => !accepted.has(id))
+    if (rebillBlocked) {
+      const recovered = ids.size - remaining.length
+      throw Object.assign(Error('上游已完成本批计费，已从返回内容恢复 '+recovered+' 条，不再发起新的计费请求。仍有 '+remaining.length+' 条无法可靠对应。不要重新提交同一批次。ID：'+remaining.join('、')),
+        {code:'managed_model_settled_incomplete', settled:true, billedPartial:true})
+    }
     throw Error('补处理后仍有 '+remaining.length+' 条无法可靠对应，批次未提交。ID：'+remaining.join('、'))
   }
-  const result = {items:rows.map(row => accepted.get(row.id))}
+  const result = {items:rows.map(row => accepted.get(batchIdKey(row.id)))}
   if (contextRequests.length) result.context_requests = contextRequests
   if (formatCalls || missing.size) result.recovery = {retained:ids.size-missing.size, retried:missing.size, formatCalls}
   return result
