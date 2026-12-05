@@ -80,11 +80,25 @@ test('execution length keeps a usable reply instead of dropping it', async () =>
   }})
   await assert.rejects(requestExecutionJson(stream('保存 → Save'), {model:'chat'}, 's',
     [{role:'user', content:'x'}], 'yeehe-format-recovery'),
-    error => error.modelReply === '保存 → Save' && error.billedPartial === true)
-  const parsed = await requestExecutionJson(stream('{"items":[{"id":1,"translation":"Open"}]}'), {model:'chat'}, 's',
-    [{role:'user', content:'x'}], 'yeehe-translation')
-  assert.equal(parsed.items[0].translation, 'Open')
-  assert.equal(parsed.billedPartial, true)
+    error => error.modelReply === '保存 → Save' && error.billedPartial === undefined && error.code === undefined)
+  await assert.rejects(requestExecutionJson(stream('{"items":[{"id":1,"translation":"Open"}]}'), {model:'chat'}, 's',
+    [{role:'user', content:'x'}], 'yeehe-translation'),
+    error => error.parsed.items[0].translation === 'Open' && error.modelReply.includes('Open') && error.billedPartial === undefined)
+})
+
+test('a direct model can still request the rows missing from a non-settled reply', async () => {
+  let calls = 0
+  const result = await recoverBatch({batch, messages, format:unexpected, generate:async () => {
+    if (++calls === 1) {
+      const error = Error('执行模型未完整返回结果（length）。')
+      error.modelReply = JSON.stringify({items:[replies[0], replies[1]]})
+      error.parsed = {items:[replies[0], replies[1]]}
+      throw error
+    }
+    return {items:[replies[2]]}
+  }})
+  assert.equal(calls, 2)
+  assert.deepEqual(result.items, replies)
 })
 
 test('string item ids match numeric batch ids without a missing-item retry', async () => {

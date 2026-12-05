@@ -87,8 +87,16 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
       }
       raw = JSON.stringify(reply)
     } catch (error) {
+      if (error?.billedPartial || error?.settled) rebillBlocked = true
+      const parsed = error?.parsed
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (allowTM && Array.isArray(parsed.tm_queries) && !parsed.items) return parsed
+        if (Array.isArray(parsed.items)) {
+          collect(parsed, allowed)
+          return
+        }
+      }
       if (typeof error.modelReply !== 'string') throw error
-      if (error.billedPartial || error.settled) rebillBlocked = true
       raw = error.modelReply
     }
     if (!raw?.trim()) return

@@ -214,7 +214,11 @@ export function apply(ctx) {
         throw error
       }
       await pool.call(project,'failExecution',{packetId:packet.packetId})
-      return {state:'execution_failed',taskId:packet.taskId,model:packet.route.model,error:'指定审校模型未成功返回本批结果。请在任务报告中查看失败条目。'}
+      // A settled incomplete reply fails this packet only. The ledger is not
+      // holding the account, so the rest of the run continues.
+      const settled=error.code==='managed_model_settled_incomplete'
+      return {state:'execution_failed',taskId:packet.taskId,model:packet.route.model,
+        error:settled?error.message:'指定审校模型未成功返回本批结果。请在任务报告中查看失败条目。'}
     }
   }
   async function call(sessionId,op,args,signal) {

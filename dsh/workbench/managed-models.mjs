@@ -16,7 +16,6 @@ export const gatewayHoldCodes = new Set([
   'managed_model_429',
   'managed_model_pending',
   'managed_model_duplicate',
-  'managed_model_settled_incomplete',
 ])
 
 // The relay bills the first time it sees an Idempotency-Key and answers 409
@@ -146,26 +145,27 @@ export function createManagedModels({origin=managedModelOrigin, readKey, request
     async generate(model,purpose,messages,signal,logicalId) {
       const timeout=AbortSignal.timeout(180000)
       const body={model,purpose,messages,response_format:{type:'json_object'}}
-      const data=await call('/v1/chat/completions',body,signal?AbortSignal.any([signal,timeout]):timeout,
-        logicalBatchKey(logicalId??'',body))
+      // Only a known logical batch reuses a key. Style learning and other
+      // one-shot calls keep a fresh id so a later identical body is not a 409.
+      const idempotencyKey=typeof logicalId==='string'&&logicalId?logicalBatchKey(logicalId,body):undefined
+      const data=await call('/v1/chat/completions',body,signal?AbortSignal.any([signal,timeout]):timeout,idempotencyKey)
       const choice=data.choices?.[0], text=choice?.message?.content, reason=choice?.finish_reason
       const usable=typeof text==='string'?parsedObject(text):null
-      if(usable){
-        // A non-stop finish (especially length) is already settled by the relay.
-        // Keep the object so recovery can read it, and mark it so the caller
-        // does not open another billed request for the same batch.
-        if(reason!=='stop')Object.defineProperty(usable,'billedPartial',{value:true})
-        return usable
+      if(reason==='stop'){
+        if(usable)return usable
+        if(typeof text==='string')throw Object.defineProperty(Error('托管模型返回了无效 JSON。'),'modelReply',{value:text})
+        throw Error('托管模型未完整返回结果。')
       }
-      if(reason!=='stop'||typeof text!=='string'){
-        const incomplete=typeof text==='string'&&text.trim()
-        const error=Error(incomplete
-          ?'托管模型已返回内容但未正常结束'+(reason?'（'+reason+'）':'')+'。已保留原文供恢复，不要重新提交同一批次。'
-          :'托管模型未完整返回结果'+(reason&&reason!=='stop'?'（'+reason+'）':'')+'。上一笔可能已经计费，不要重新提交同一批次。')
-        if(incomplete)Object.defineProperty(error,'modelReply',{value:text})
-        throw Object.assign(error,{code:'managed_model_settled_incomplete',finishReason:reason||'missing',settled:true,billedPartial:true})
-      }
-      throw Object.defineProperty(Error('托管模型返回了无效 JSON。'),'modelReply',{value:text})
+      // The relay has already settled this response. Keep the text, and any
+      // JSON that did parse, for batch recovery. Callers that do not recover
+      // must see a failure rather than a truncated object.
+      const incomplete=typeof text==='string'&&!!text.trim()
+      const error=Error(incomplete
+        ?'托管模型已返回内容但未正常结束（'+(reason||'missing')+'）。已保留原文供恢复，不要重新提交同一批次。'
+        :'托管模型未完整返回结果（'+(reason||'missing')+'）。上一笔可能已经计费，不要重新提交同一批次。')
+      if(incomplete)Object.defineProperty(error,'modelReply',{value:text})
+      if(usable)error.parsed=usable
+      throw Object.assign(error,{code:'managed_model_settled_incomplete',finishReason:reason||'missing',settled:true,billedPartial:true})
     }
   }
 }

@@ -32,21 +32,22 @@ export async function requestExecutionJson(llm,selection,sessionId,messages,purp
   }
   const reason=finish?.kind
   const clean=text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')
+  let usable
   if(clean){
     try{
       const result=JSON.parse(clean)
-      if(result&&typeof result==='object'&&!Array.isArray(result)){
-        // Non-stop output can already have been billed. Callers must not open
-        // a second request for the same batch; format recovery can still read it.
-        if(reason!=='stop')Object.defineProperty(result,'billedPartial',{value:true})
-        return result
-      }
+      if(result&&typeof result==='object'&&!Array.isArray(result))usable=result
     }catch{}
   }
+  // A direct chat or style call is not the managed ledger. Non-stop output
+  // stays a failure so truncated JSON is not saved as success. The text is
+  // kept for batch recovery, which may still request only the missing rows.
   if(reason!=='stop'){
     const error=Error('执行模型未完整返回结果（'+(reason||'连接中断')+'）。')
     if(text.trim())Object.defineProperty(error,'modelReply',{value:text})
-    throw Object.assign(error,{billedPartial:true,finishReason:reason||'missing'})
+    if(usable)error.parsed=usable
+    throw error
   }
+  if(usable)return usable
   throw Object.defineProperty(Error('执行模型返回了无效 JSON。'),'modelReply',{value:text})
 }

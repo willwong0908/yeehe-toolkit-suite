@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import test from 'node:test'
-import {createManagedModels,managedModelOrigin} from './managed-models.mjs'
+import {createManagedModels,gatewayHoldCodes,managedModelOrigin} from './managed-models.mjs'
 
 test('unpublished or unrelated service receives no identity credentials',async()=>{
   for(const reply of [{ok:false,status:401},{ok:true,json:async()=>({service:'monitor',version:1})},
@@ -101,19 +101,35 @@ test('a settled length reply keeps its JSON or its raw text for recovery', async
   let mode = 'json'
   const client = createManagedModels({readKey:async () => 'fake-demo-key', request:relay(async () => {
     const content = mode === 'json' ? '{"items":[{"id":"1","translation":"Open"}]}'
-      : mode === 'prose' ? '保存 → Save' : ''
-    return {ok:true, json:async () => ({choices:[{finish_reason:'length', message:{content}}]})}
+      : mode === 'prose' ? '保存 → Save' : mode === 'stop-empty' ? null : ''
+    return {ok:true, json:async () => ({choices:[{finish_reason:mode==='stop-empty'?'stop':'length', message:{content}}]})}
   })})
-  const parsed = await client.generate('sample', 'translation', [{role:'user', content:'甲'}], undefined, 'length-json')
-  assert.equal(parsed.items[0].translation, 'Open')
-  assert.equal(parsed.billedPartial, true)
-  assert.equal(JSON.stringify(parsed).includes('billedPartial'), false)
+  await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'甲'}], undefined, 'length-json'),
+    error => error.code === 'managed_model_settled_incomplete' && error.parsed.items[0].translation === 'Open' &&
+      error.modelReply.includes('Open') && error.billedPartial === true && !gatewayHoldCodes.has(error.code))
   mode = 'prose'
   await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'乙'}], undefined, 'length-prose'),
-    error => error.code === 'managed_model_settled_incomplete' && error.modelReply === '保存 → Save' && error.billedPartial === true && /不要重新提交/.test(error.message))
+    error => error.code === 'managed_model_settled_incomplete' && error.modelReply === '保存 → Save' && error.parsed === undefined && error.billedPartial === true && /不要重新提交/.test(error.message))
   mode = 'empty'
   await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'丙'}], undefined, 'length-empty'),
     error => error.code === 'managed_model_settled_incomplete' && error.modelReply === undefined && /不要重新提交/.test(error.message))
+  mode = 'stop-empty'
+  await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'丁'}], undefined, 'stop-empty'),
+    error => error.message === '托管模型未完整返回结果。' && error.code === undefined && !gatewayHoldCodes.has(error.code))
+})
+
+test('calls without a logical batch id do not share an Idempotency-Key', async () => {
+  const keys = []
+  const client = createManagedModels({readKey:async () => 'fake-demo-key', request:relay(async (_url, options) => {
+    keys.push(options.headers['Idempotency-Key'])
+    return {ok:true, json:async () => ({choices:[{finish_reason:'stop', message:{content:'{"ok":true}'}}]})}
+  })})
+  const messages = [{role:'user', content:'同样的学习请求'}]
+  await client.generate('sample', 'translation', messages)
+  await client.generate('sample', 'translation', messages)
+  assert.equal(keys.length, 2)
+  assert.notEqual(keys[0], keys[1])
+  assert.match(keys[0], /^[0-9a-f-]{36}$/)
 })
 
 // Opt-in smoke for the packaged TLS implementation. Stop after the verified
