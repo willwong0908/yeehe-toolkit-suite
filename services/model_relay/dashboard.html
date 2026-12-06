@@ -234,7 +234,9 @@ function showUsage(data) {
   if(!users.length) messageRow(tbody,'当天还没有调用。');
   const pending=users.reduce((n,u)=>n+(Number(u.pending)||0),0);
   el('pending').hidden=pending===0;
-  el('pending').textContent=pending+' 条请求的费用待核算。';
+  const stopped=users.reduce((n,u)=>n+(Number(u.stopped_pending)||0),0);
+  const reserved=users.reduce((n,u)=>n+(Number(u.reserved_cost)||0),0);
+  el('pending').textContent=pending+' 条请求的费用待核算。'+(stopped?'其中 '+stopped+' 条由客户端中止，临时预留额度 '+money.format(reserved)+'，待核账后释放。':'');
 }
 function makeSwitch(row,model,key,label) {
   const button=document.createElement('button');

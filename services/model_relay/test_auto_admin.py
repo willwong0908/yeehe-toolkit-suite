@@ -10,7 +10,7 @@ import httpx
 from fastapi import HTTPException
 
 from .accounts import Accounts
-from .auto_call import forward_auto
+from .auto_call import AutoResponse, forward_auto
 from .auto_routing import DEFAULTS, HOLIDAYS, Routing, period
 from .ledger import BEIJING, Ledger
 from .staff_admin import StaffAdmin
@@ -36,7 +36,6 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_route_stream_and_accounting(self):
         self.routing.save({**DEFAULTS,"keys":{"deepseek":"ds-fixture","ark":"ark-fixture"}})
         self.assertNotIn("fixture",json.dumps(self.routing.describe()))
-        locks={}
         staff={"id":"staff01","name":"测试"}
         calls=[]
         def reply(req):
@@ -57,7 +56,7 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
                     out=await forward_auto({"model":"auto","messages":[{"role":"assistant","content":"prior reply"}],
                                             "tools":[{"type":"function","function":{"name":"lookup"}}],
                                             "max_completion_tokens":512,"stream":stream},
-                                           staff,client,self.ledger,self.routing,locks)
+                                           staff,client,self.ledger,self.routing)
                     if stream:
                         text="".join([x async for x in out.body_iterator])
                         self.assertIn('"model":"auto"',text)
@@ -70,6 +69,82 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
         with self.ledger.db() as c:
             rows=c.execute("SELECT uid,amount,tokens,state FROM calls ORDER BY rowid").fetchall()
         self.assertEqual([tuple(r) for r in rows],[("staff01",5807,1100,"done"),("staff01",0,1100,"done")])
+
+    async def test_desktop_abort_cancels_upstream_and_keeps_account_available(self):
+        self.routing.save({**DEFAULTS, "peak":"deepseek", "offpeak":"deepseek", "keys":{"deepseek":"fixture-upstream"}})
+        for phase in ("headers", "stream", "write"):
+            with self.subTest(phase=phase):
+                started, closed = asyncio.Event(), asyncio.Event()
+                class Stream(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        yield b'data: {"id":"provider-123","choices":[]}\n\n'
+                        await asyncio.Event().wait()
+                    async def aclose(self):
+                        closed.set()
+
+                async def upstream(request):
+                    if phase == "headers":
+                        started.set()
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            closed.set()
+                    return httpx.Response(200, headers={"content-type":"text/event-stream"}, stream=Stream())
+
+                async def receive():
+                    if phase == "write":
+                        await asyncio.Event().wait()
+                    await started.wait()
+                    return {"type":"http.disconnect"}
+
+                async def send(message):
+                    if message.get("body"):
+                        started.set()
+                        if phase == "write":
+                            raise BrokenPipeError()
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+                    body = {"messages":[{"role":"user","content":"hello"}], "stream":True}
+                    response = AutoResponse(lambda stopped: forward_auto(body, {"id":phase,"name":phase},
+                                            client, self.ledger, self.routing, stopped))
+                    await asyncio.wait_for(response({}, receive, send), 3)
+                    self.assertTrue(closed.is_set())
+                with self.ledger.db() as db:
+                    row = db.execute("SELECT * FROM calls WHERE uid=?", (phase,)).fetchone()
+                self.assertEqual((row["state"], row["tokens"], row["amount"]), ("cancelled_pending",0,0))
+                self.assertEqual(row["upstream_id"], None if phase == "headers" else "provider-123")
+                self.assertGreater(row["budget_hold"], 0)
+                rid = self.ledger.begin(phase,phase,"model","auto",row["day"])
+                self.ledger.settle(rid, 2, 100_000_000 - row["budget_hold"])
+                with self.assertRaises(OverflowError):
+                    self.ledger.begin(phase,phase,"model","auto",row["day"])
+                self.ledger.settle(row["id"], 5, 10, "interrupted")
+                self.ledger.settle(row["id"], 5, 10, "interrupted")
+                self.ledger.begin(phase,phase,"model","auto",row["day"])
+                user = next(u for u in self.ledger.summary(row["day"])["users"] if u["id"] == phase)
+                self.assertEqual((user["tokens"],user["pending"],user["reserved_cost"]), (7,0,0))
+
+    async def test_disconnect_after_usage_settles_only_reported_tokens(self):
+        self.routing.save({**DEFAULTS,"keys":{"deepseek":"fixture-deepseek","ark":"fixture-ark"}})
+        for slot in ("peak", "offpeak"):
+            with self.subTest(slot=slot), patch("services.model_relay.auto_call.period", return_value=slot):
+                async def handle(request):
+                    return httpx.Response(200, headers={"content-type":"text/event-stream"},
+                        text='data: {"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\ndata: [DONE]\n\n')
+                async def receive():
+                    await asyncio.Event().wait()
+                async def send(message):
+                    if b'"usage"' in message.get("body",b""):
+                        raise BrokenPipeError()
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+                    body = {"messages":[{"role":"user","content":"hello"}], "stream":True}
+                    response = AutoResponse(lambda stopped: forward_auto(body, {"id":slot,"name":slot},
+                                            client, self.ledger, self.routing, stopped))
+                    await asyncio.wait_for(response({},receive,send), 3)
+                with self.ledger.db() as db:
+                    state,tokens,hold = db.execute("SELECT state,tokens,budget_hold FROM calls WHERE uid=?",
+                                                   (slot,)).fetchone()
+                self.assertEqual((state,tokens,hold), ("interrupted",9,0))
 
     async def test_staff_rename_reset_sync_and_delete(self):
         accounts=Accounts(self.ledger)

@@ -5,10 +5,10 @@ from fastapi.responses import JSONResponse
 
 from .accounts import Accounts
 
-from .auto_call import forward_auto
+from .auto_call import AutoResponse, forward_auto
 
 
-def install_company_routes(app, ledger, bearer, routing, locks):
+def install_company_routes(app, ledger, bearer, routing):
     accounts = Accounts(ledger)
     password_slots = asyncio.Semaphore(3)
 
@@ -50,6 +50,6 @@ def install_company_routes(app, ledger, bearer, routing, locks):
         if (not isinstance(body, dict) or body.get("model") != "auto"
                 or not isinstance(body.get("messages"), list) or not body["messages"]):
             raise HTTPException(400, "Auto 模型或消息格式无效")
-        return await forward_auto(body, account, app.state.http, ledger, routing, locks)
+        return AutoResponse(lambda stopped: forward_auto(body, account, app.state.http, ledger, routing, stopped))
 
     return accounts

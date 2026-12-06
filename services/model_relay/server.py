@@ -110,7 +110,6 @@ def create_app():
         raise ValueError("需要配置负责人的飞书 open_id")
     db = Ledger(os.environ["RELAY_DB"])
     registry = Catalog(db, PROVIDERS, cfg["rates"])
-    locks = {u["id"]:asyncio.Lock() for u in cfg["users"].values()}
 
     routing = Routing(db, master)
     directory = StaffAdmin(db, master, cfg["users"])
@@ -130,6 +129,7 @@ def create_app():
 
     @asynccontextmanager
     async def life(app):
+        db.recover_inflight()
         async with httpx.AsyncClient(timeout=150,follow_redirects=False) as client, httpx.AsyncClient(
             base_url="http://127.0.0.1:28481", trust_env=False, timeout=3, follow_redirects=False
         ) as monitor:
@@ -168,7 +168,7 @@ def create_app():
             return
         raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe Monitor"'})
 
-    accounts = install_company_routes(app, db, credential, routing, locks)
+    accounts = install_company_routes(app, db, credential, routing)
 
     @app.get("/admin/auto")
     async def get_auto(req:Request):
@@ -307,20 +307,18 @@ def create_app():
         if key is not None and not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}",key):
             raise HTTPException(400,"请求编号无效")
         rid=digest(master,"request:"+account["id"]+"\x00"+key) if key else None
-        queued=time.monotonic()
-        async with locks.setdefault(account["id"], asyncio.Lock()):
-            queue_ms=round((time.monotonic()-queued)*1000)
-            route=registry.get(model)
-            if not route or not route[purpose] or not route["rate"] or not route["key"]:
-                raise HTTPException(403,"该模型已停用或未配置费率")
-            try:
-                rid=db.begin(account["id"],account["name"],model,purpose,today(),rid)
-            except FileExistsError as exc:
-                raise HTTPException(409,str(exc))
-            except OverflowError as exc:
-                raise HTTPException(429,str(exc))
-            except RuntimeError as exc:
-                raise HTTPException(503,str(exc))
+        route=registry.get(model)
+        if not route or not route[purpose] or not route["rate"] or not route["key"]:
+            raise HTTPException(403,"该模型已停用或未配置费率")
+        try:
+            rid=db.begin(account["id"],account["name"],model,purpose,today(),rid)
+        except FileExistsError as exc:
+            raise HTTPException(409,str(exc))
+        except OverflowError as exc:
+            raise HTTPException(429,str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(503,str(exc))
+        try:
             try:
                 started=time.monotonic()
                 resp=await app.state.http.post(route["base"]+"/chat/completions",json=data,headers={
@@ -338,8 +336,11 @@ def create_app():
                 n,cost=price(result["usage"],route["rate"])
             except (ValueError,KeyError,TypeError):
                 raise HTTPException(502,"上游未返回可计量用量，须核对 "+rid)
-            db.settle(rid,n,cost,latency_ms=latency_ms,queue_ms=queue_ms)
-            return result
+            db.settle(rid,n,cost,latency_ms=latency_ms,queue_ms=0)
+        except BaseException:
+            db.await_receipt(rid)
+            raise
+        return result
 
     return app
 
@@ -357,7 +358,7 @@ if __name__=="__main__":
         db=Ledger(os.environ["RELAY_DB"])
         if args.action=="pending":
             with db.db() as c:
-                for row in c.execute("SELECT id,day,uid,model FROM calls WHERE state='pending'"):
+                for row in c.execute("SELECT id,day,uid,model,state,upstream_id FROM calls WHERE state IN ('pending','cancelled_pending')"):
                     print(*row)
         elif args.id and args.tokens is not None and args.tokens>=0 and args.cny is not None and args.cny.is_finite() and args.cny>=0:
             db.settle(args.id,args.tokens,int(args.cny*1000000))

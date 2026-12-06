@@ -66,6 +66,10 @@ class Ledger:
             for name in ("latency_ms","queue_ms"):
                 if name not in call_columns:
                     c.execute(f"ALTER TABLE calls ADD COLUMN {name} INTEGER")
+            if "budget_hold" not in call_columns:
+                c.execute("ALTER TABLE calls ADD COLUMN budget_hold INTEGER NOT NULL DEFAULT 0")
+            if "upstream_id" not in call_columns:
+                c.execute("ALTER TABLE calls ADD COLUMN upstream_id TEXT")
             columns = {row["name"] for row in c.execute("PRAGMA table_info(alerts)")}
             for name in ("message_id", "recipient_id"):
                 if name not in columns:
@@ -88,20 +92,34 @@ class Ledger:
             if c.execute("SELECT id FROM calls WHERE id=?", (rid,)).fetchone():
                 raise FileExistsError("这笔请求已登记，请检查上一笔结果")
             pending, total = c.execute(
-                "SELECT COUNT(CASE WHEN state='pending' THEN 1 END),COALESCE(SUM(amount),0) FROM calls WHERE day=? AND uid=?", (day, uid)
+                "SELECT COUNT(CASE WHEN state='pending' THEN 1 END),COALESCE(SUM(amount+budget_hold),0) FROM calls WHERE day=? AND uid=?", (day, uid)
             ).fetchone()
             if total >= LIMIT:
                 raise OverflowError("当日额度已用完")
             if pending:
                 raise RuntimeError("上一笔用量待核对")
-            c.execute("INSERT INTO calls(id,day,uid,name,model,purpose,state) VALUES(?,?,?,?,?,?,'pending')",
+            c.execute("INSERT INTO calls(id,day,uid,name,model,purpose,state) VALUES(?,?,?,?,?,?,'running')",
                       (rid, day, uid, name, model, purpose))
         return rid
+
+    def await_receipt(self, rid):
+        with self.db() as c:
+            c.execute("UPDATE calls SET state='pending' WHERE id=? AND state='running'", (rid,))
+
+    def cancel_without_receipt(self, rid, budget_hold, upstream_id):
+        with self.db() as c:
+            c.execute("""UPDATE calls SET state='cancelled_pending',budget_hold=?,upstream_id=?,queue_ms=0
+                         WHERE id=? AND state='running'""", (budget_hold, upstream_id, rid))
+
+    def recover_inflight(self):
+        # Only the single serving worker calls this, before accepting requests.
+        with self.db() as c:
+            c.execute("UPDATE calls SET state='pending' WHERE state='running'")
 
     def settle(self, rid, tokens, amount, state="done", *, latency_ms=None, queue_ms=None):
         with self.db() as c:
             c.execute("BEGIN IMMEDIATE")
-            if not c.execute("UPDATE calls SET state=?,tokens=?,amount=?,latency_ms=?,queue_ms=? WHERE id=? AND state='pending'",
+            if not c.execute("UPDATE calls SET state=?,tokens=?,amount=?,latency_ms=?,queue_ms=?,budget_hold=0 WHERE id=? AND state IN ('running','pending','cancelled_pending')",
                              (state,tokens,amount,latency_ms,queue_ms,rid)).rowcount:
                 return
             row = c.execute("SELECT day,uid,name FROM calls WHERE id=?", (rid,)).fetchone()
@@ -115,7 +133,9 @@ class Ledger:
             rows = c.execute("""
               SELECT c.uid AS id,MAX(c.name) AS name,SUM(tokens) AS tokens,
                 SUM(c.amount)/1000000.0 AS estimated_cost,COUNT(*) AS requests,
-                SUM(c.state='pending') AS pending,MAX(a.state) AS alert_status
+                SUM(c.state IN ('pending','cancelled_pending')) AS pending,
+                SUM(c.state='cancelled_pending') AS stopped_pending,
+                SUM(c.budget_hold)/1000000.0 AS reserved_cost,MAX(a.state) AS alert_status
               FROM calls c LEFT JOIN alerts a ON c.uid=a.uid AND c.day=a.day
               WHERE c.day=? GROUP BY c.uid ORDER BY SUM(c.amount) DESC
             """,(day,)).fetchall()

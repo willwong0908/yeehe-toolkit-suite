@@ -6,10 +6,60 @@ from datetime import datetime
 
 import httpx
 from fastapi import HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .auto_routing import PROVIDERS, RATES, period
 from .ledger import BEIJING, price
+
+
+class AutoResponse(Response):
+    """Monitor the desktop connection through both upstream headers and the response body."""
+    def __init__(self, forward):
+        super().__init__()
+        self.forward = forward
+
+    async def __call__(self, scope, receive, send):
+        stopped = asyncio.Event()
+
+        async def watch():
+            while (await receive())["type"] != "http.disconnect":
+                pass
+            stopped.set()
+
+        async def deliver(message):
+            try:
+                await send(message)
+            except OSError:
+                stopped.set()
+                raise
+
+        async def run():
+            response = await self.forward(stopped)
+            if isinstance(response, AutoStream):
+                try:
+                    await response.stream_response(deliver)
+                finally:
+                    await response.finish()
+            else:
+                await response(scope, receive, deliver)
+
+        worker = asyncio.create_task(run())
+        watcher = asyncio.create_task(watch())
+        try:
+            done, _ = await asyncio.wait((worker, watcher), return_when=asyncio.FIRST_COMPLETED)
+            if worker in done:
+                try:
+                    await worker
+                except OSError:
+                    if not stopped.is_set():
+                        raise
+            else:
+                await watcher
+        finally:
+            for task in (worker, watcher):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(worker, watcher, return_exceptions=True)
 
 
 class AutoStream(StreamingResponse):
@@ -18,32 +68,24 @@ class AutoStream(StreamingResponse):
                          headers={"Cache-Control":"no-store","X-Accel-Buffering":"no"})
         self.finish = finish
 
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            await self.finish()
 
-
-async def forward_auto(body, account, client, ledger, routing, locks):
-    lock = locks.setdefault(account["id"], asyncio.Lock())
-    queued = time.monotonic()
-    await lock.acquire()
-    started = time.monotonic()
-    queue_ms = round((started - queued) * 1000)
+async def forward_auto(body, account, client, ledger, routing, stopped=None):
     upstream = None
     handed_to_stream = False
     rid = None
     usage = None
     finished = False
     provider = None
+    upstream_id = None
 
     def receipt(data):
-        nonlocal usage
+        nonlocal usage, upstream_id
         if not isinstance(data, dict):
             raise ValueError("无效的模型响应")
         if data.get("usage"):
             usage = data["usage"]
+        if upstream_id is None and isinstance(data.get("id"), str):
+            upstream_id = data["id"][:160]
         if "model" in data:
             data["model"] = "auto"
         return data
@@ -54,19 +96,31 @@ async def forward_auto(body, account, client, ledger, routing, locks):
                 await upstream.aclose()
         finally:
             try:
-                if rid:
+                if rid and not finished and not usage and stopped is not None and stopped.is_set():
+                    # DeepSeek gives usage only in the final chunk. A stop must close
+                    # upstream immediately; retain budget exposure separately until reconciled.
+                    hold = 0
+                    if provider == "deepseek":
+                        limit = body.get("max_tokens")
+                        ceiling = min(limit, 393216) if type(limit) is int and limit > 0 else 393216
+                        _, hold = price({"prompt_tokens":1_048_576 - ceiling, "completion_tokens":ceiling}, rates)
+                    ledger.cancel_without_receipt(rid, hold, upstream_id)
+                elif rid and (usage or provider == "ark"):
                     amount = tokens = 0
                     if usage:
                         normalized = dict(usage)
                         if "prompt_cache_hit_tokens" in usage:
-                            normalized["prompt_tokens_details"] = {"cached_tokens":usage["prompt_cache_hit_tokens"]}
+                            normalized["prompt_tokens_details"] = {"cached_tokens": usage["prompt_cache_hit_tokens"]}
                         tokens, amount = price(normalized, rates)
-                    if usage or provider == "ark":
-                        ledger.settle(rid, tokens, amount, "done" if finished else "interrupted",
-                                      latency_ms=round((time.monotonic()-started)*1000) if finished else None,
-                                      queue_ms=queue_ms)
-            finally:
-                lock.release()
+                    ledger.settle(rid, tokens, amount, "done" if finished else "interrupted",
+                                  latency_ms=round((time.monotonic()-started)*1000) if finished else None,
+                                  queue_ms=0)
+                elif rid:
+                    ledger.await_receipt(rid)
+            except (KeyError, TypeError, ValueError):
+                if rid:
+                    ledger.await_receipt(rid)
+                raise
 
     try:
         now = datetime.now(BEIJING)
@@ -103,6 +157,7 @@ async def forward_auto(body, account, client, ledger, routing, locks):
             raise HTTPException(503,str(exc)) from exc
         request = client.build_request("POST",base+"/chat/completions",json=body,
                       headers={"Authorization":"Bearer "+key, "Accept-Encoding":"identity"})
+        started = time.monotonic()
         upstream = await client.send(request,stream=True,follow_redirects=False)
         if not upstream.is_success:
             code = upstream.status_code

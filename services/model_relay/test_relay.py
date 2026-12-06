@@ -88,8 +88,11 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                     rid=db.begin("other","Other",m,"translation",today(),"stable-id")
                     with self.assertRaises(FileExistsError):
                         db.begin("other","Other",m,"translation",today(),rid)
+                    parallel=db.begin("other","Other",m,"translation",today())
+                    db.await_receipt(parallel)
                     with self.assertRaises(RuntimeError):
                         db.begin("other","Other",m,"translation",today())
+                    db.settle(parallel,0,0,"reconciled")
                     db.settle(rid,7,1234)
                     with self.assertRaises(FileExistsError):
                         db.begin("other","Other",m,"translation",today(),rid)
