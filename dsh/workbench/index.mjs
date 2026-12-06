@@ -3,7 +3,7 @@ import {recoverBatch} from './batch-recovery.mjs'
 import {requestExecutionJson,validateExecutionSelection} from './execution-model.mjs'
 import {createManagedModels,gatewayHoldCodes,managedProvider} from './managed-models.mjs'
 import {legacyRoute} from './legacy-route.mjs'
-import {credentialRef} from '@deepseek-ai/dsh-credentials'
+import {companyAccount} from './company-account.mjs'
 import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.mjs'
 import {createActivity} from './activity.mjs'
 import {sidebarInstalls} from './sidebar-installs.mjs'
@@ -39,35 +39,12 @@ export function apply(ctx) {
     const project=getProject(agent.id)
     if(project) pinProjectModel(ctx,agent,project.module)
   },{global:true})
-  async function auth() {
-    const provider = ctx.llm.listConfigurableProviders().find(item => item.provider === 'deepseek-official')
-    if (!provider) throw Error('当前 DSH 配置没有启用官方 DeepSeek 模型。')
-    const ns = ctx.settings.describe({redactSecrets:true}).find(item => item.ns === provider.settingsNs)
-    const profile = provider.settingsPath.reduce((value,key) => value?.[key],ns?.value)
-    const ref = credentialRef(profile?.apiKeyEnv || 'DEEPSEEK_API_KEY')
-    let configured = (await ctx.credentials.describe(ref)).configured
-    if (!configured) {
-      // The desktop welcome writes to llm-deepseek's reference; the official
-      // provider may use a different one. Reuse the welcome credential locally.
-      const welcome = ctx.settings.describe({redactSecrets:true}).find(item => item.ns === 'llm-deepseek')
-      const welcomeRef = credentialRef(welcome?.value?.apiKeyEnv || 'DEEPSEEK_API_KEY')
-      if (welcomeRef !== ref) {
-        const saved = await ctx.credentials.resolve(welcomeRef)
-        if (saved?.value) {
-          await ctx.credentials.set(ref, saved.value)
-          configured = (await ctx.credentials.describe(ref)).configured
-        }
-      }
-    }
-    return {ref,configured}
+  const account=companyAccount(ctx.credentials)
+  const auth=process.env.YEEHE_TRANSLATION_PREVIEW==='1'?async()=>({configured:true}):account.auth
+  async function requireAccount() {
+    if (!(await auth()).configured) throw Error('请先登录公司账号。')
   }
-  async function requireKey() {
-    if (!(await auth()).configured) throw Error('请先在译禾小助手绑定个人 DeepSeek API Key。')
-  }
-  const managed=createManagedModels({readKey:async()=>{
-    const {ref}=await auth()
-    return (await ctx.credentials.resolve(ref))?.value
-  }})
+  const managed=createManagedModels({readSession:account.read})
   function modelPurpose(module){
     if(module==='translate')return 'translation'
     if(module==='review')return 'review'
@@ -101,7 +78,7 @@ export function apply(ctx) {
       return {removed:true}
     }catch(e){if(acquired&&!changesStarted)endRemoval(id,false);throw e}finally{removing.delete(id)}
   }
-  ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
+  ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey:requireAccount, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
     shouldPauseForGatewayError:error=>gatewayHoldCodes.has(error?.code),
     confirmAction:(exec,question,options)=>confirmAction(ctx,exec,question,options),
     executionJson:(route,id,messages,purpose,signal,batch)=>{
@@ -120,7 +97,11 @@ export function apply(ctx) {
         return requestExecutionJson(ctx.llm,chat,id,input,'yeehe-format-recovery',signal)
       }
       return recoverBatch({messages,batch,generate,format,signal})
-    }, legacyRoute:selection=>legacyRoute(ctx,selection),
+    }, legacyRoute:async selection=>{
+      const route=await legacyRoute(ctx,selection)
+      if(selection.provider==='yeehe-auto')route.accountId=(await auth()).accountId
+      return route
+    },
     isTaskRunning:()=>activity.running, onTaskActivity:activity.subscribe,
     duringTask:activity.during, recordTask(sessionId,module,task) {
     const result=projectAction('record',{...task,sessionId,module})
@@ -143,6 +124,7 @@ export function apply(ctx) {
           if (op === 'translationPreviewProjects') return reply({ok:true,value:previewProjects()})
           if (op === 'createTranslationPreviewFolder') return reply({ok:true,value:createPreviewFolder(args.name)})
           if (op === 'bindTranslationPreview') return reply({ok:true,value:await bindPreview(host,args.sessionId)})
+          if (op === 'login') return reply({ok:true,value:await account.login(args.username,args.password)})
           if (op === 'auth') return reply({ok:true,value:await auth()})
           if (op === 'overview') {
             const account=await auth()
@@ -150,7 +132,7 @@ export function apply(ctx) {
             return reply({ok:true,value:{auth:account,languageOptions,projects:account.configured?projects:[],
               ...(account.configured?{}:{projectSessionIds:projects.map(p=>p.sessionId)})}})
           }
-          await requireKey()
+          await requireAccount()
           if(op==='managedModels')return reply({ok:true,value:await managed.list(modelPurpose(requireProject(args.sessionId,args.module).module))})
           if(op==='setExecutionModel'){
             const projectModule=requireProject(args.sessionId,args.module).module

@@ -2,6 +2,23 @@
 
 复用广州业务网关 `https://biz.iyeely.com:28480`，在同一反向代理内单独加载本目录的 `nginx.location.conf`。上线后统一管理台入口为 `/`，旧书签 `/model-relay/admin` 跳转到首页，健康检查为 `/model-relay/health`。健康检查须返回服务名 `yeehe-model-relay` 和版本号 1。管理台使用服务器监控的同一份 HTTP Basic 登录，网关将凭据仅交给本机监控服务校验；翻译与审校接口验证网关令牌。
 
+## 公司账号与 Agent Auto
+
+在广州服务器的网关部署目录运行以下命令。首次设置账号时可用 `--uid` 沿用该员工在用量表中的人员 ID。重设密码或停用账号会撤销其所有设备的登录会话。
+
+```sh
+export RELAY_DB="$HOME/.config/yeehe/model-relay/production.sqlite3"
+venv/bin/python -m services.model_relay.accounts set staff01 --name '员工姓名'
+venv/bin/python -m services.model_relay.accounts disable staff01
+venv/bin/python -m services.model_relay.ark_key
+```
+
+最后一条命令在终端隐藏输入方舟共享套餐 Key，原子替换服务账号专用文件；下一次 Auto 请求即生效。服务的 `YEEHE_ARK_TEAM_KEY_FILE` 指向同一个文件，默认路径为 `~/.config/yeehe/model-relay/ark-team.key`。部署侧可以通过该变量指定其他路径。
+
+新版桌面从 `POST /v1/account/login` 取得公司会话，用它访问具名模型和 `POST /agent/v1/chat/completions`。Auto 映射到方舟 Agent Plan 的 `ark-code-latest`。缺少上游密钥时该路由返回 503，会话失效时返回 401。具名翻译和审校模型继续沿用原有路由、计量和限额。
+
+## 具名翻译与审校模型
+
 同目录的 `rayin.rates.example.json` 是 2026-12-04 核对的渠道估价，可复制到仓库外作为初始配置。Gemini、Codex Pro 满血组和 Claude Kiro 企业组分别对应三条线路，单价已经含分组倍率。基础充值档 ¥10 到账 10 个账户余额单位，示例按该档折算人民币，不计大额充值赠额。切换上游分组时请重新核价。
 
 Sonnet 费率取自 Kiro 企业组实际使用记录，缓存写入沿用该组观测到的单价。Hydrogen 的价目未列缓存写入价，若出现独立写入计数则暂按普通输入估算。Claude 线路仅提供 Sonnet。模板不含用户映射，所有模型开关须由管理员显式启用。可在「模型开放 → 配置来源 / 添加 Key」修改 HTTPS 基站，拉取其 OpenAI 兼容模型目录，并分别选择翻译、审校用途。切换基站须重新填 Key。来源密钥保存在网关私有 SQLite 文件中，部署时使用 0700 数据目录、0077 umask 并限制备份访问。新增模型填写人民币/百万 token 的输入和输出价格，未提供缓存价时按普通输入估算。统计按北京时间汇总，成功请求计时从发出到完整返回，排队单列，升级之前的请求只计用量。

@@ -10,6 +10,7 @@ main { align-self: center; justify-self: center; width: min(380px, calc(100% - 6
 h1 { font-size: 30px; line-height: 1.25; letter-spacing: -.02em; margin: 0; }
 p { margin: 12px 0 32px; color: var(--muted); }
 label { display: block; margin-bottom: 8px; font-weight: 600; }
+input + label { margin-top: 16px; }
 input, button { width: 100%; height: 44px; border-radius: 7px; font: inherit; }
 input { border: 1px solid var(--line); background: var(--input); color: inherit; padding: 0 12px; }
 button { border: 0; margin-top: 16px; background: var(--button); color: var(--on-button); font-weight: 600; cursor: pointer; }

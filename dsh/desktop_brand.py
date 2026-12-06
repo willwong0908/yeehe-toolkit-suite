@@ -16,7 +16,7 @@ BIRD_PNG = PACKAGING / "yeehe-bird.png"
 BIRD_ICO = PACKAGING / "yeehe-bird.ico"
 SHELL_FILES = (
     "brand_desktop.mjs", "desktop-entry.mjs", "yeehe-updates.mjs", "update-patch.mjs",
-    "welcome.html", "welcome.css", "welcome.js", "yeehe-bird.png", "yeehe-bird.ico",
+    "company-bridge.mjs", "company-welcome.mjs", "welcome.html", "welcome.css", "welcome.js", "yeehe-bird.png", "yeehe-bird.ico",
 )
 
 
@@ -25,6 +25,7 @@ def shell_key(source, version):
     # Fingerprint the pinned runtime without reading its 200 MB ASAR on every launch.
     key = hashlib.sha256(f"{source.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{APP_VERSION}|{version}".encode())
     key.update(Path(__file__).read_bytes())
+    key.update((ROOT.parent / 'feishu-transfer-ca.pem').read_bytes())
     for name in SHELL_FILES:
         key.update((PACKAGING / name).read_bytes())
     return key.hexdigest()

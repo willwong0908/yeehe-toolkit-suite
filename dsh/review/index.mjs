@@ -41,17 +41,14 @@ const readOnly = new Set(['readRows','status','report','anchor','evidence','memo
 for (const op of ['projectMemoQ','projectMemoQLogin','projectMemoQLogout','listRemoteBases','setRemoteBases','saveTemplate',
   'pendingFiles','resumeAttachment','removeAttachment','resourceCatalog','learningActivity','memoryRevision']) manual.add(op)
 async function identity(ctx,project,start,traditional) {
-  const provider=ctx.llm.listConfigurableProviders().find(p => p.provider === 'deepseek-official')
-  const desc=provider && ctx.settings.describe({redactSecrets:true}).find(s => s.ns === provider.settingsNs)
-  const profile=provider?.settingsPath.reduce((value,key)=>value?.[key],desc?.value)
-  const learningModel=profile?.models?.[0]?.id||'deepseek-flash'
-  const official=await ctx.yeeheWorkbench.legacyRoute({provider:'deepseek-official',model:learningModel})
-  if(!start)return {...official,learningModel}
-  const chat=await ctx.yeeheWorkbench.projectModel(project.sessionId,'review')
-  const selected=project.resources.executionModel||chat
-  if(traditional&&selected.provider!=='deepseek-official')throw Error('请在项目对话中使用所选审校模型启动任务。')
+  // Detached learning uses the company account even when the specialist is managed.
+  const learning=await ctx.yeeheWorkbench.legacyRoute({provider:'yeehe-auto',model:'auto'})
+  if(!start)return {...learning,learningModel:learning.model}
+  const selected=project.resources.executionModel||await ctx.yeeheWorkbench.projectModel(project.sessionId,'review')
+  if(traditional&&selected.provider==='yeehe-managed')throw Error('请在项目对话中使用所选审校模型启动任务。')
   const route=selected.provider==='yeehe-managed'?selected:await ctx.llm.resolveCallConfig(selected)
-  return {...official,model:route.model,learningModel:traditional?route.model:learningModel,
+  const connection=traditional?await ctx.yeeheWorkbench.legacyRoute(route):learning
+  return {...connection,model:route.model,learningModel:traditional?route.model:learning.model,
     route,dedicated:!!project.resources.executionModel}
 }
 export function apply(ctx) {

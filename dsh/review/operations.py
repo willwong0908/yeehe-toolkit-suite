@@ -328,7 +328,7 @@ class ReviewProject:
         if mode not in ("agent","traditional"):
             raise ValueError("审校模式无效")
         if not self.engine.identity.get("key"):
-            raise ValueError("请先在 DSH 设置中配置个人 DeepSeek Key")
+            raise ValueError("当前模型缺少调用凭据，请检查公司登录或所选模型配置")
         with get_connection() as db:
             row=db.execute("""SELECT plan_json,status FROM workspace_runs WHERE session_id=?
                 AND id=? AND id=(SELECT id FROM workspace_runs WHERE session_id=? ORDER BY rowid DESC LIMIT 1)""",(self.sid,run_id,self.sid)).fetchone()

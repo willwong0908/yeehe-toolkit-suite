@@ -19,6 +19,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from .ledger import Ledger, price, today
 from .catalog import Catalog
+from .agent import install_company_routes
 
 PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI",
              "gpt-6.1-terra":"GPT","gpt-6.2-sol":"GPT","claude-sonnet-5-5":"CLAUDE"}
@@ -153,8 +154,16 @@ def create_app():
             return
         raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe Monitor"'})
 
+    accounts = install_company_routes(app, db, credential)
+
     def user(req):
-        parts=credential(req).split(".")
+        token = credential(req)
+        if token.startswith("yh1_"):
+            account = accounts.user(token)
+            if account:
+                return account
+            raise HTTPException(401, "公司会话已失效，请重新登录")
+        parts=token.split(".")
         if len(parts)==3:
             fp,exp,signature=parts
             if (len(exp)<13 and exp.isascii() and exp.isdigit() and int(exp)>time.time()
@@ -246,7 +255,7 @@ def create_app():
             raise HTTPException(400,"请求编号无效")
         rid=digest(master,"request:"+account["id"]+"\x00"+key) if key else None
         queued=time.monotonic()
-        async with locks[account["id"]]:
+        async with locks.setdefault(account["id"], asyncio.Lock()):
             queue_ms=round((time.monotonic()-queued)*1000)
             route=registry.get(model)
             if not route or not route[purpose] or not route["rate"] or not route["key"]:

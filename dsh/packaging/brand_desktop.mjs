@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join, normalize } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Readable } from 'node:stream'
+import { patchCompanyWelcome, patchWelcomePreload } from './company-welcome.mjs'
 import { brandUpdates, brandUpdatePreload } from './update-patch.mjs'
 
 const [source, output, toolkit, assets, icon, appVersion, dshVersion] = process.argv.slice(2)
@@ -23,6 +24,9 @@ delete pkg.dshDesktopUpdateChannel
 pkg.main = 'lib/yeehe-entry.mjs'
 add('package.json', JSON.stringify(pkg, null, 2))
 add('lib/yeehe-entry.mjs', bytes('desktop-entry.mjs'))
+add('lib/company-bridge.mjs', bytes('company-bridge.mjs'))
+add('lib/yeehe-gateway-ca.pem', bytes('../../feishu-transfer-ca.pem'))
+add('lib/preload-welcome.cjs',patchWelcomePreload(asar.extractFile(source,normalize('lib/preload-welcome.cjs')).toString('utf8'),one))
 add('lib/yeehe-updates.mjs', bytes('yeehe-updates.mjs'))
 const preload = brandUpdatePreload(asar.extractFile(source, normalize('lib/preload-app.cjs')).toString('utf8'), appVersion)
 add('lib/preload-app.cjs', one(preload,
@@ -177,7 +181,7 @@ adaptClient('cordis', [
     const current=panel===null?general:project?.panelId===panel?project.sessionId:void 0;`],
   ['function CordisPanel({','function subscribeProject(listener){globalThis.addEventListener("yeehe:project-sidebar",listener);return()=>globalThis.removeEventListener("yeehe:project-sidebar",listener)}function CordisPanel({']
 ])
-let main = asar.extractFile(source, normalize('lib/main.js')).toString('utf8')
+let main = patchCompanyWelcome(asar.extractFile(source, normalize('lib/main.js')).toString('utf8'),one)
 // Both Excel controls use the parented DSH shell dialog, including its existing
 // window ownership, top-frame checks, cancellation and duplicate-dialog handling.
 main = one(main, 'ipcMain.handle(DESKTOP_IPC.directoryPick, async (event) => {',

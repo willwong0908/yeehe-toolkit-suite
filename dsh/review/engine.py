@@ -217,7 +217,13 @@ class AgentPackets:
         if packet["taskId"] in self.cancelled:
             raise ValueError("该审校批次已中断。")
         original = self.agent_identity.get(packet["taskId"]) or {}
-        if original.get("key") != self.identity.get("key"):
+        # A password reset or a new device login rotates the company token.
+        # Older tasks and other providers retain their original key comparison.
+        if original.get("accountId"):
+            same = original["accountId"] == self.identity.get("accountId")
+        else:
+            same = original.get("key") == self.identity.get("key")
+        if not same:
             raise ValueError("该批次使用的账号已变更。请切回启动时的账号后继续。")
 
     def next(self, task_ids=None):
