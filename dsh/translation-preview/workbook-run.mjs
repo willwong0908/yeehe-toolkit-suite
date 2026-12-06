@@ -1,7 +1,7 @@
 const automatic = value => ['', 'auto', '自动检测'].includes(String(value || '').toLowerCase())
 const charsPerBatch = 6000
 const rowsPerBatch = 32
-const parallelBatches = 4
+export const parallelBatches = 4
 
 // The workbook and its evidence stay in the plugin. Only the current batch goes to the translator.
 export async function runWorkbook({scan, lookup, generate, deliver, selected, languages, languageCode, options, signal,

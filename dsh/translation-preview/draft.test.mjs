@@ -22,11 +22,13 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   writeFileSync(join(dir,ref.name),'中文,英语\n打开,Open\n')
   let stream, endpoint, service, sessionEvent, mode='workspace-write'
   const modelRequests=[]
+  let holdModel
   const jobs=new Map()
   apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
     executionJson:async (_route,_id,messages)=>{
       const request=JSON.parse(messages.at(-1).content)
       modelRequests.push(request)
+      if(holdModel)await holdModel()
       return {items:request.rows.map(({id})=>({id,translation:'Open'}))}
     }},
     provide:(_,value)=>{service=value},tools:{register:t=>tools[t.name]=t},get:()=>({fileHostPath:()=>join(dir,ref.name)}),
@@ -108,8 +110,18 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   assert.equal(mapping.state,'needs_mapping')
   const contents=await tools.yeehe_translation_context.execute({fileId:larger,offset:0,limit:2},exec)
   assert.deepEqual(contents.sheets[0].rows[0],['Key','Text','en','jp'])
-  const completed=await workbook({layouts:[{sheet:'Sheet',headerRow:1,dataStartRow:2,sourceCol:2,
-    sourceLanguage:'中文',targets:[{column:3,language:'英语'}]}]})
+  const fullScope={layouts:[{sheet:'Sheet',headerRow:1,dataStartRow:2,sourceCol:2,
+    sourceLanguage:'中文',targets:[{column:3,language:'英语'}]}]}
+  const entered=Promise.withResolvers(), release=Promise.withResolvers()
+  holdModel=()=>{entered.resolve();return release.promise}
+  const inProgress=workbook(fullScope)
+  try {
+    await Promise.race([entered.promise,inProgress.then(()=>{throw Error('workbook finished before dispatch')})])
+    const repeated=await workbook(fullScope)
+    assert.equal(repeated.state,'running')
+    await assert.rejects(tools.yeehe_translation_export.execute({...fullScope,generationIds:['premature']},exec),/等待后台通知/)
+  } finally {holdModel=undefined;release.resolve()}
+  const completed=await inProgress
   assert.equal(completed.state,'completed',JSON.stringify(completed))
   assert.equal(completed.written,210)
   assert.equal((await workbook({resume:true})).file,completed.file)

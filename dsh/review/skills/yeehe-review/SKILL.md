@@ -8,7 +8,7 @@ description: 对当前译禾项目的多语言文件或直接输入进行审校�
 
 普通待审附件先用 attached 取得列表，再传入 fileId 识别。识别结果 files 中的 attachmentId 用于 readRows、prepare 的 attachments 和 mappings 的 attachment_id。readRows 也接受列表 id 并返回识别后的 attachmentId。工作区文件使用 inspect。直接读取本次文件的实际内容，表格可用 readRows 按工作表、offset 和 limit 继续查看任意位置。结合用户要求判断每张待审表的原译文和参考列。通过 mappings 提交 attachment_id、scope、language、从零开始的列索引、header_row 和 data_start_row。无表头填 0，正文从第一行开始就填 1。非表格继续使用原生段落或指针。用户所选语向限定本轮范围。只有查看文件后仍有实质歧义才向用户询问。prepare 返回各语向实际条数，用户仅要预览时到此为止。
 
-常规交付用 start({runId,exportFiles:true}) 直接执行并导出。用户仅要统计时传 false。需要单独控制启动和推进时，保留 start 和 next 分步调用。两种模型设置都按冻结的语向、要求、规范和证据执行。background 表示审校已转入后台，此时结束本轮等通知。收到停止或中断通知时只说明状态，不能自动准备方案、重跑或续跑。用户新消息明确要求继续时，先从 status 取得原 runId，调用 start({runId,resume:true,exportFiles:true}) 继续交付。
+把本次要审的附件和语向一起交给 prepare。用返回的 runId 调用一次 start({runId,exportFiles:true}) 执行并导出，用户仅要统计时传 false。跟随对话模型和指定模型都由插件并发处理独立批次，需要查证的条目会接续初审结果。若只启动了任务（省略 exportFiles），用同一 runId 调用一次 next 推进。background 表示任务已在后台执行，此时结束本轮等通知。收到停止或中断通知时只说明状态。用户新消息明确要求继续时，从 status 取得原 runId，用 start({runId,resume:true,exportFiles:true}) 接续。
 
 finished.reports 给出通过、不通过的条数和文件。模型请求失败属于执行结果，单独说明未覆盖的条数。正式结论只有通过和不通过，有确凿证据的错译即使缺少项目术语也必须报不通过。常规交付直接使用回执。需要解释具体问题时调用 report 或 evidence。
 

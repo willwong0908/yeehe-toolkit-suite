@@ -1,7 +1,7 @@
 import {setTimeout as delay} from 'node:timers/promises'
 
 // One driver per run owns all these packet IDs, across languages and review stages.
-const parallelBatches = 4
+export const parallelBatches = 4
 
 export async function advanceReview(initial, {runId, judge, next, signal}) {
   let current=initial
