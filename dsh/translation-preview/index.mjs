@@ -604,7 +604,7 @@ export function apply(ctx) {
       return run.receipt||{state:'running',jobId}
     } finally {exec.signal?.removeEventListener('abort',abort)}
   })
-  register('yeehe_translation_batch',`试译或自行筛选的条目用此工具。每批最多 32 条，传语向、原文、同行上下文及已查到的 batchId/row。独立批次可同时调用，最多并发 ${parallelBatches} 批；用生成编号统一回填。整表翻译直接调用 yeehe_translation_workbook。`,batchParameters,async(id,args,exec)=>{
+  register('yeehe_translation_batch',`试译或自行筛选的条目用此工具。每批最多 32 条，传语向、原文、同行上下文及已查到的 batchId/row。手动发起独立批次时，建议同时不超过 ${parallelBatches} 批；用生成编号统一回填。整表翻译直接调用 yeehe_translation_workbook。`,batchParameters,async(id,args,exec)=>{
     const turn=exec.snapshot?.turn||executionTurns.get(id)
     turn?.controller.signal.throwIfAborted()
     if(!turn)throw Error('请在本次翻译对话中发起任务。')
