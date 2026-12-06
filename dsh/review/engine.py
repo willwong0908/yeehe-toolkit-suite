@@ -138,7 +138,7 @@ class AgentPackets:
         def settings():
             value = original_settings()
             if getattr(self.context, "agent_task", "") or getattr(self.context, "creating_agent", False):
-                value.update(max_concurrency=1, max_items_per_request=8, max_chars_per_request=6000)
+                value.update(max_concurrency=4, max_items_per_request=8, max_chars_per_request=6000)
             return value
         review_service.get_shared_ai_settings = settings
 
@@ -202,7 +202,6 @@ class AgentPackets:
                 if not task:
                     return original_provider(name, provider)
                 provider.timeout_seconds = 1800
-                provider.max_concurrency = 1
                 return AgentAdapter(pool, task, provider)
         review_service.ProviderRegistry = Registry
 
@@ -226,9 +225,11 @@ class AgentPackets:
         if not same:
             raise ValueError("该批次使用的账号已变更。请切回启动时的账号后继续。")
 
-    def next(self, task_ids=None):
+    def next(self, task_ids=None, in_flight=()):
         with self.lock:
             for packet in self.pending.values():
+                if packet["packetId"] in in_flight:
+                    continue
                 if task_ids is not None and packet["taskId"] not in task_ids:
                     continue
                 if packet["response"] is None and not packet.get("failure"):

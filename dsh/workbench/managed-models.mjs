@@ -156,7 +156,16 @@ export function createManagedModels({origin=managedModelOrigin, readKey, readSes
       // one-shot calls keep a fresh id so a later identical body is not a 409.
       const idempotencyKey=typeof logicalId==='string'&&logicalId?logicalBatchKey(logicalId,body):undefined
       const data=await call('/v1/chat/completions',body,signal?AbortSignal.any([signal,timeout]):timeout,idempotencyKey)
-      const choice=data.choices?.[0], text=choice?.message?.content, reason=choice?.finish_reason
+      const choice=data.choices?.[0], reason=choice?.finish_reason
+      let text=choice?.message?.content
+      // Some compatible providers put the batch JSON in a single function
+      // argument. Read it only as result data; the batch still validates every ID.
+      const toolCalls=choice?.message?.tool_calls
+      if(reason==='tool_calls' && (text==null || (typeof text==='string' && !text.trim())) && toolCalls?.length===1){
+        const args=toolCalls[0]?.function?.arguments
+        const payload=typeof args==='string' && parsedObject(args)
+        if(Array.isArray(payload?.items) || (purpose==='review' && Array.isArray(payload?.tm_queries)))text=args
+      }
       const usable=typeof text==='string'?parsedObject(text):null
       if(reason==='stop'){
         if(usable)return usable

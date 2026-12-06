@@ -1,7 +1,7 @@
 const automatic = value => ['', 'auto', '自动检测'].includes(String(value || '').toLowerCase())
 const charsPerBatch = 6000
 const rowsPerBatch = 32
-const parallelBatches = 2
+const parallelBatches = 4
 
 // The workbook and its evidence stay in the plugin. Only the current batch goes to the translator.
 export async function runWorkbook({scan, lookup, generate, deliver, selected, languages, languageCode, options, signal,
@@ -102,6 +102,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
           evidence = await timed('lookupMs', () => lookup(rows.map(r => r.source), sourceLanguage,targetLanguage))
           for (const item of evidence.errors || []) warnings.add(String(item.library || item.kind) + '：' + item.error)
         }
+        if (failure) return
         const batch = await timed('modelMs', () => generate({sourceLanguage,targetLanguage,
           rows:rows.map((r,j) => evidence ? {...r,batchId:evidence.batchId,row:j+1} : r),requirements:options.requirements}))
         if(!batch.generationId)throw Error('翻译批次没有可交付的译文编号。')

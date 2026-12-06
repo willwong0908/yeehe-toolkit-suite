@@ -15,7 +15,7 @@ const str = {type:'string'}, req = {type:'string',required:true}, integer = {typ
 const strings = {type:'array',items:str}
 const object = {type:'object',additionalProperties:true}
 const mapping = {type:'object',additionalProperties:false,properties:{attachment_id:req,language:req,
-  scope:str,header_row:integer,data_start_row:integer,source_language:str,source_column_index:integer,target_column_index:integer,reference_column_indexes:{type:'array',items:integer},
+  scope:{type:'string',description:'Excel 填实际工作表名（例如 UI），CSV 或 TSV 填 table。'},header_row:integer,data_start_row:integer,source_language:str,source_column_index:integer,target_column_index:integer,reference_column_indexes:{type:'array',items:integer},
   source_pointer:str,target_pointer:str}}
 const ops = {
   status:['查看当前审校项目的任务和语言、进度、待确认学习问题。',{}],
@@ -246,8 +246,8 @@ export function apply(ctx) {
         runSignal.throwIfAborted()
         const response=await pool.call(project,op,args,model)
         const finished=await advanceReview(response,{
-          signal:runSignal,runId,next:runId=>pool.call(project,'next',{runId}),
-          judge:packet=>judgePacket(project,packet,runSignal)
+          signal:runSignal,runId,next:(runId,inFlight)=>pool.call(project,'next',{runId,inFlight}),
+          judge:(packet,signal)=>judgePacket(project,packet,signal)
         })
         runSignal.throwIfAborted()
         if(finished.tasks)publish(sessionId,finished.tasks)

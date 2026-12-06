@@ -41,7 +41,7 @@ test('scope and unknown/ambiguous mapping are decided before any model request',
   assert.equal((await b.run()).written,4)
   assert.deepEqual(b.events.batches[0].rows.map(r=>r.excelRow),[4,5,6,7])
 })
-test('large runs have at most two in flight, share one scan and one output',async()=>{
+test('large runs keep four batches in flight, share one scan and one output',async()=>{
   let busy=0,maxBusy=0,rows=0,calls=0
   const {run,events}=fixture([sheet('UI',12000)],{generate:async batch=>{
     assert(batch.rows.length<=32)
@@ -52,17 +52,59 @@ test('large runs have at most two in flight, share one scan and one output',asyn
     return {generationId:String(++calls)}
   }})
   await run()
-  assert.equal(maxBusy,2)
+  assert.equal(maxBusy,4)
   assert.equal(calls,375)
   assert.equal(rows,12000)
   assert.equal(events.scans,1)
   assert.equal(events.exports.length,1)
+})
+
+test('out-of-order translations are exported once in workbook order',async()=>{
+  const pending=[],saved=new Map()
+  const {run,events}=fixture([sheet('UI',160)],{
+    checkpoint:{plan(){},get:i=>saved.get(i),save:(i,id)=>saved.set(i,id)},
+    generate:({rows})=>new Promise(resolve=>{
+      const first=rows[0].excelRow
+      pending.push(()=>resolve({generationId:String(first)}))
+    })
+  })
+  const done=run()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(pending.length,4)
+  pending[2]()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(pending.length,5)
+  for(const i of [4,3,1,0]) pending[i]()
+  assert.equal((await done).written,160)
+  assert.deepEqual(events.exports,[['2','34','66','98','130']])
+  assert.deepEqual([...saved.keys()],[2,4,3,1,0])
 })
 test('cancelled work does not export an incomplete workbook',async()=>{
   const controller=new AbortController()
   const f=fixture([sheet('UI',100)],{signal:controller.signal,
     generate:()=>{controller.abort();return {generationId:'skip'}}})
   await assert.rejects(f.run(),{name:'AbortError'})
+  assert.equal(f.events.exports.length,0)
+})
+
+test('a failed lookup stops further model calls while already completed batches remain resumable',async()=>{
+  const lookups=[],saved=new Map()
+  let calls=0
+  const f=fixture([sheet('UI',160)],{
+    lookup:()=>new Promise((resolve,reject)=>lookups.push({resolve,reject})),
+    generate:()=>({generationId:'translated-'+(++calls)}),
+    checkpoint:{plan(){},get:i=>saved.get(i),save:(i,id)=>saved.set(i,id)}
+  })
+  const done=f.run(),tick=()=>new Promise(resolve=>setImmediate(resolve))
+  await tick()
+  assert.equal(lookups.length,4)
+  lookups[0].resolve({batchId:'first'});await tick()
+  assert.equal(lookups.length,5)
+  lookups[1].reject(Error('lookup unavailable'));await tick()
+  for (const item of lookups.slice(2)) item.resolve({batchId:'remaining'})
+  await assert.rejects(done,/lookup unavailable/)
+  assert.equal(calls,1)
+  assert.deepEqual([...saved],[[0,'translated-1']])
   assert.equal(f.events.exports.length,0)
 })
 

@@ -118,6 +118,22 @@ test('a settled length reply keeps its JSON or its raw text for recovery', async
     error => error.message === '托管模型未完整返回结果。' && error.code === undefined && !gatewayHoldCodes.has(error.code))
 })
 
+test('a tool-call finish exposes an unambiguous batch as settled data without executing commands', async () => {
+  let args={items:[{id:1,translation:'Open'}]}
+  let calls=1
+  const client=createManagedModels({readKey:async()=>'fake-demo-key', request:relay(async()=>({
+    ok:true,json:async()=>({choices:[{finish_reason:'tool_calls',message:{content:null,
+      tool_calls:Array.from({length:calls},()=>({function:{name:'reply',arguments:JSON.stringify(args)}}))}}]})
+  }))})
+  const attempt=()=>client.generate('sample','translation',[{role:'user',content:'开'}])
+  await assert.rejects(attempt, e=>e.settled && e.parsed?.items[0].translation==='Open')
+  calls=2
+  await assert.rejects(attempt, e=>e.settled && !e.parsed && !e.modelReply)
+  calls=1
+  args={command:'echo 1'}
+  await assert.rejects(attempt, e=>e.settled && !e.parsed && !e.modelReply)
+})
+
 test('calls without a logical batch id do not share an Idempotency-Key', async () => {
   const keys = []
   const client = createManagedModels({readKey:async () => 'fake-demo-key', request:relay(async (_url, options) => {

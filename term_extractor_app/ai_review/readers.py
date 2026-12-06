@@ -75,6 +75,11 @@ class ExcelReader(TabularReader):
         except ExcelCompatibilityError as exc:
             raise ReaderError(str(exc)) from exc
         with workbook:
+            if self.layouts:
+                titles = [s.title for s in workbook.worksheets]
+                missing = [name for name in self.layouts if name not in titles]
+                if missing:
+                    raise ReaderError(f"scope 需要填写工作表原名。找不到 {'、'.join(missing)}，此文件的工作表为 {'、'.join(titles)}。")
             for sheet in workbook.worksheets:
                 if self.layouts is not None and sheet.title not in self.layouts:
                     continue
