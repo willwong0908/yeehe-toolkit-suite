@@ -64,7 +64,7 @@ class Accounts:
         with self.ledger.db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute("SELECT * FROM staff_accounts WHERE login=?", (login,)).fetchone()
-            if not current["enabled"] or (current["failures"] >= 8 and now-current["since"] < 300):
+            if not current or not current["enabled"] or (current["failures"] >= 8 and now-current["since"] < 300):
                 return None
             if not secrets.compare_digest(hashed, current["hash"]):
                 fresh = now-current["since"] >= 300

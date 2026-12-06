@@ -35,6 +35,14 @@
     [role=switch][aria-checked=true]{background:var(--green)}[role=switch][aria-checked=true]:before{margin-left:auto}
     button:disabled{opacity:.55;cursor:default}[hidden]{display:none!important}
     @media(max-width:600px){main{padding:18px 12px}header{padding:12px 16px}.summary,article{padding:15px 12px}.summary{gap:26px}.summary strong,.summary div:first-child strong{font-size:23px}.bar{gap:4px}th,td{font-size:12px;padding:10px 5px}h1{font-size:24px}}
+    nav{overflow-x:auto}nav button{white-space:nowrap}
+    .route-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:16px;margin:14px 0 0}
+    .route-list>div{border-left:3px solid var(--edge);padding-left:12px}.route-list .current{border-color:var(--green)}
+    .route-list small,.route-list strong{display:block}.route-list small,dialog small{color:var(--muted)}
+    dialog{width:min(550px,94vw);max-height:88vh;border:1px solid var(--edge);padding:22px;border-radius:12px;color:var(--ink);background:white}
+    dialog::backdrop{background:#1a211b66}dialog h3{margin:14px 0 0}dialog .fields{margin:12px 0}dialog textarea{font:inherit;width:100%;min-height:95px}
+    .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}.primary{background:var(--green);color:white;border-color:var(--green)}
+    .danger{color:#962e28}#staff-sheet{color:var(--green)}td button+button{margin-left:7px}
   </style>
 </head>
 <body>
@@ -44,7 +52,8 @@
   <nav aria-label="管理视图">
     <button aria-controls="monitor" id="monitor-tab" aria-pressed="false">服务器监控</button>
     <button aria-controls="usage" id="usage-tab" aria-pressed="true">用量与费用</button>
-    <button aria-controls="models" id="models-tab" aria-pressed="false">模型开放</button>
+    <button aria-controls="models" id="models-tab" aria-pressed="false">模型管理</button>
+    <button aria-controls="staff" id="staff-tab" aria-pressed="false">用户管理</button>
   </nav>
   <section id="monitor" hidden><iframe title="服务器监控" id="monitor-frame"></iframe></section>
   <section id="usage">
@@ -58,7 +67,15 @@
       <p id="pending" class="note" hidden></p>
     </article>
   </section>
+  <section id="staff" hidden>
+    <article><div class="bar"><h2>公司账号</h2><div class="feedback"><a id="staff-sheet" target="_blank" rel="noreferrer" hidden>打开飞书账号表</a><button id="staff-new" class="reload primary">新增账号</button></div></div>
+    <div class="scroll"><table><thead><tr><th>姓名</th><th>登录账号</th><th>飞书同步</th><th>操作</th></tr></thead><tbody id="staff-body"></tbody></table></div>
+    <small id="sync-count" role="status"></small></article>
+  </section>
   <section id="models" hidden>
+    <article><div class="bar"><h2>Agent Auto 路由</h2><button id="auto-edit" disabled class="reload">配置路由</button></div>
+    <div id="route-list" class="route-list"></div>
+    <small>按北京时间切换。翻译和审校选择「跟随对话模型」时沿用 Agent 的选择。</small></article>
     <article><div class="bar"><h2>模型来源</h2><button id="add-key" class="reload">配置来源 / 添加 Key</button></div>
     <div id="editor" hidden><div class="fields"><label>来源<select id="source"></select></label><label>兼容接口基站<input type="url" id="base"></label><label>API Key<input type="password" autocomplete="off" id="source-key"></label></div>
     <button id="pull" class="reload">拉取模型</button><p class="note" id="source-info" role="status"></p>
@@ -71,6 +88,22 @@
   </section>
   <div class="feedback" id="model-status"><span class="stamp" role="status" id="status">正在读取…</span><button class="reload" id="reload">刷新</button></div>
 </main>
+<dialog id="staff-dialog" aria-labelledby="staff-heading"><form id="staff-form">
+  <h2 id="staff-heading">新增账号</h2>
+  <div class="fields"><label>姓名<input id="staff-name" required maxlength="100"></label><label>登录账号<input id="staff-login" required maxlength="100"></label></div>
+  <label>密码 <input id="staff-password" type="password" autocomplete="new-password" minlength="10" maxlength="256"></label>
+  <p><small id="password-hint"></small></p><p class="error" role="alert" id="staff-error"></p>
+  <div class="actions"><button type="button" class="reload" data-dismiss>取消</button><button type="submit" class="reload primary">保存</button></div>
+</form></dialog>
+<dialog id="delete-dialog" aria-labelledby="delete-heading"><form id="delete-form"><h2 id="delete-heading">删除账号</h2><p id="delete-note"></p><p role="alert" class="error"></p>
+  <div class="actions"><button type="button" class="reload" data-dismiss>取消</button><button type="submit" class="reload danger">确认删除</button></div></form></dialog>
+<dialog id="route-dialog" aria-labelledby="route-heading"><form id="route-form">
+  <h2 id="route-heading">配置 Auto 路由</h2>
+  <div class="fields"><label>高峰时段<select id="r-peak"></select></label><label>空闲时段<select id="r-offpeak"></select></label></div>
+  <div id="route-credentials"></div>
+  <details><summary>节假日安排（北京时间）</summary><label>每项填写日期或日期范围，以空格或换行分隔<textarea id="r-holidays" required></textarea></label></details>
+  <p role="alert" class="error"></p><div class="actions"><button type="button" class="reload" data-dismiss>取消</button><button type="submit" class="reload primary">保存路由</button></div>
+</form></dialog>
 <script>
 'use strict';
 const el = id => document.getElementById(id);
@@ -229,9 +262,97 @@ function makeSwitch(row,model,key,label) {
   };
   row.insertCell().append(button);
 }
+let autoConfig, editingStaff, deletingStaff;
+function showAuto(cfg){
+  autoConfig=cfg; el('auto-edit').disabled=!cfg;
+  const list=el('route-list');list.replaceChildren();
+  if(!cfg)return;
+  for(const slot of ['peak','offpeak']){
+    const provider=cfg.providers[cfg[slot]], active=cfg.period===slot;
+    const box=document.createElement('div'), title=document.createElement('small'), model=document.createElement('strong'), desc=document.createElement('small');
+    box.classList.toggle('current',active);
+    title.textContent=(slot==='peak'?'高峰':'空闲')+(active?' · 当前时段':'');
+    model.textContent=provider.label+' / '+cfg[cfg[slot]]+(provider.configured?'':' · 待配置 Key');
+    desc.textContent=slot==='peak'?'周一至周五 09:00–12:00、14:00–18:00':'其余时段、周末及节假日';
+    box.append(title,model,desc);list.append(box);
+  }
+}
+function labelField(text,input){
+  const label=document.createElement('label');label.textContent=text;label.append(input);return label;
+}
+el('auto-edit').onclick=()=>{
+  const cfg=autoConfig;
+  for(const slot of ['peak','offpeak']){
+    const select=el('r-'+slot);select.replaceChildren();
+    for(const [id,p] of Object.entries(cfg.providers))select.add(new Option(p.label,id));
+    select.value=cfg[slot];
+  }
+  const fields=el('route-credentials');fields.replaceChildren();
+  for(const [id,p] of Object.entries(cfg.providers)){
+    const title=document.createElement('h3'), row=document.createElement('div'),model=document.createElement('select'),key=document.createElement('input');
+    title.textContent=p.label;const base=document.createElement('small');base.textContent=p.base;
+    row.className='fields';model.id='r-model-'+id;key.id='r-key-'+id;
+    for(const m of p.models)model.add(new Option(m,m));model.value=cfg[id];
+    key.type='password';key.autocomplete='new-password';key.placeholder=p.configured?'已配置，留空保留':'待配置';
+    row.append(labelField('模型',model),labelField('共享 API Key',key));fields.append(title,base,row);
+  }
+  el('r-holidays').value=cfg.holidays;openForm('route-dialog');
+};
+function openForm(id){const dialog=el(id);dialog.querySelector('[role=alert]').textContent='';dialog.showModal()}
+for(const b of document.querySelectorAll('[data-dismiss]'))b.onclick=()=>b.closest('dialog').close();
+for(const dialog of document.querySelectorAll('dialog'))dialog.addEventListener('close',()=>{
+  for(const field of dialog.querySelectorAll('input[type=password]'))field.value='';
+});
+function handleForm(id,operation){
+  const form=el(id),dialog=form.closest('dialog');
+  form.onsubmit=async e=>{
+    e.preventDefault();const action=form.querySelector('[type=submit]');action.disabled=true;
+    try{await operation();dialog.close();await refresh()}
+    catch(error){form.querySelector('[role=alert]').textContent=error.message}
+    finally{action.disabled=false}
+  };
+}
+handleForm('route-form',async()=>{
+  const data={peak:el('r-peak').value,offpeak:el('r-offpeak').value,holidays:el('r-holidays').value,keys:{}};
+  for(const id of Object.keys(autoConfig.providers)){
+    data[id]=el('r-model-'+id).value;const key=el('r-key-'+id).value.trim();if(key)data.keys[id]=key;
+  }
+  await api('/admin/auto',{...jsonPost(data),method:'PUT'});
+});
+function editStaff(user){
+  editingStaff=user;el('staff-name').value=user?.name||'';el('staff-login').value=user?.login||'';
+  el('staff-password').value='';el('staff-heading').textContent=user?'编辑账号':'新增账号';
+  el('password-hint').textContent=user?'留空保留密码。修改后该账号需重新登录。':'留空自动生成随机密码，保存后同步至飞书账号表。';
+  openForm('staff-dialog');
+}
+el('staff-new').onclick=()=>editStaff(null);
+el('staff-name').oninput=()=>{if(!editingStaff&&!el('staff-login').dataset.manual)el('staff-login').value=el('staff-name').value};
+el('staff-login').oninput=()=>{el('staff-login').dataset.manual='1'};
+el('staff-dialog').addEventListener('close',()=>delete el('staff-login').dataset.manual);
+handleForm('staff-form',async()=>{
+  const body={login:el('staff-login').value,name:el('staff-name').value};
+  if(el('staff-password').value)body.password=el('staff-password').value;
+  await api('/admin/staff'+(editingStaff?'/'+encodeURIComponent(editingStaff.uid):''),
+            {...jsonPost(body),method:editingStaff?'PUT':'POST'});
+});
+handleForm('delete-form',async()=>api('/admin/staff/'+encodeURIComponent(deletingStaff.uid),{...jsonPost({}),method:'DELETE'}));
+function showStaff(data){
+  const body=el('staff-body');body.replaceChildren();
+  for(const user of data.users){
+    const row=body.insertRow();textCell(row,user.name);textCell(row,user.login);textCell(row,user.sync);
+    const edit=document.createElement('button'),remove=document.createElement('button');edit.textContent='编辑';remove.textContent='删除';
+    edit.className='reload';remove.className='reload danger';edit.onclick=()=>editStaff(user);
+    remove.onclick=()=>{deletingStaff=user;el('delete-note').textContent='删除「'+user.name+'」后，现有登录立即失效，飞书账号表中的对应记录也将移除。';openForm('delete-dialog')};
+    row.insertCell().append(edit,remove);
+  }
+  if(!body.rows.length)messageRow(body,'暂无公司账号');
+  el('sync-count').textContent=data.pending?data.pending+' 项变更等待飞书同步':'';
+  const link=el('staff-sheet');link.hidden=!data.sheet_url;if(data.sheet_url)link.href=data.sheet_url;
+}
 function showModels(data) {
   if(!Array.isArray(data.data))throw Error('模型列表回执格式异常。');
   sources=data.sources||[];
+  showAuto(data.auto);
   const tbody=el('catalog');tbody.replaceChildren();
   for(const model of data.data) {
     const row=tbody.insertRow();
@@ -244,22 +365,22 @@ async function refresh() {
   if(saving || view==='monitor')return;
   const ticket=++generation;
   try {
-    const result=await api(view==='usage'?'/admin/usage?day='+encodeURIComponent(dateField.value):'/admin/models');
+    const result=await api(view==='usage'?'/admin/usage?day='+encodeURIComponent(dateField.value):view==='staff'?'/admin/staff':'/admin/models');
     if(ticket!==generation)return;
-    if(view==='usage')showUsage(result);else showModels(result);
+    if(view==='usage')showUsage(result);else if(view==='staff')showStaff(result);else showModels(result);
     authFailed=false;status('更新于 '+clock.format(new Date())+' · 每 30 秒刷新');
   } catch(error) {if(ticket===generation)status('刷新失败。'+error.message,true);}
 }
 function selectView(name) {
   view=name;
   generation++;
-  for(const id of ['monitor','usage','models']) {
+  for(const id of ['monitor','usage','models','staff']) {
     el(id).hidden=id!==name;
     el(id+'-tab').setAttribute('aria-pressed',String(id===name));
   }
   el('date-label').hidden=name!=='usage';
   el('model-status').hidden=name==='monitor';
-  el('view-title').textContent={usage:'用量与费用',models:'模型开放',monitor:'服务器监控'}[name];
+  el('view-title').textContent={usage:'用量与费用',models:'模型管理',staff:'用户管理',monitor:'服务器监控'}[name];
   const frame=el('monitor-frame');
   if(name==='monitor'){if(!frame.hasAttribute('src'))frame.src='/index.html';return;}
   if(frame.hasAttribute('src'))frame.removeAttribute('src');
@@ -273,6 +394,7 @@ dateField.onchange=()=>{if(!dateField.value || !dateField.validity.valid)dateFie
 el('monitor-tab').onclick=()=>selectView('monitor');
 el('usage-tab').onclick=()=>selectView('usage');
 el('models-tab').onclick=()=>selectView('models');
+el('staff-tab').onclick=()=>selectView('staff');
 el('reload').onclick=refresh;
 function poll() {
   if(document.hidden || authFailed || saving)return;

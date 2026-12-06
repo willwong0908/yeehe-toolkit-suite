@@ -20,6 +20,9 @@ from fastapi.responses import FileResponse
 from .ledger import Ledger, price, today
 from .catalog import Catalog
 from .agent import install_company_routes
+from .auto_routing import Routing
+from .staff_admin import StaffAdmin
+from .staff_sheet import StaffSheet
 
 PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI",
              "gpt-6.1-terra":"GPT","gpt-6.2-sol":"GPT","claude-sonnet-5-5":"CLAUDE"}
@@ -109,6 +112,15 @@ def create_app():
     registry = Catalog(db, PROVIDERS, cfg["rates"])
     locks = {u["id"]:asyncio.Lock() for u in cfg["users"].values()}
 
+    routing = Routing(db, master)
+    directory = StaffAdmin(db, master, cfg["users"])
+    sheet = StaffSheet(os.environ.get("RELAY_STAFF_SHEET"), feishu)
+
+    async def sync_staff(client):
+        while True:
+            worked = await directory.sync_one(client, sheet)
+            await asyncio.sleep(0.2 if worked else 3)
+
     async def alerts(client):
         while True:
             a = db.next_alert()
@@ -124,11 +136,13 @@ def create_app():
             app.state.monitor = monitor
             app.state.http=client
             worker=asyncio.create_task(alerts(client))
+            sync=asyncio.create_task(sync_staff(client))
             try:
                 yield
             finally:
                 worker.cancel()
-                await asyncio.gather(worker,return_exceptions=True)
+                sync.cancel()
+                await asyncio.gather(worker,sync,return_exceptions=True)
 
     app=FastAPI(lifespan=life,docs_url=None,redoc_url=None,openapi_url=None)
 
@@ -138,7 +152,7 @@ def create_app():
 
     async def administrator(req):
         # Validate against the monitor itself so its password rotation takes effect immediately.
-        if req.method in {"PUT","POST"} and req.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":
+        if req.method in {"PUT","POST","DELETE"} and req.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":
             raise HTTPException(415,"管理写操作需要 JSON")
         auth=req.headers.get("authorization","")
         if auth.lower().startswith("basic "):
@@ -154,7 +168,41 @@ def create_app():
             return
         raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe Monitor"'})
 
-    accounts = install_company_routes(app, db, credential)
+    accounts = install_company_routes(app, db, credential, routing, locks)
+
+    @app.get("/admin/auto")
+    async def get_auto(req:Request):
+        await administrator(req)
+        return routing.describe()
+
+    @app.put("/admin/auto")
+    async def save_auto(req:Request):
+        await administrator(req)
+        return routing.save(await req.json())
+
+    @app.get("/admin/staff")
+    async def staff_list(req:Request):
+        await administrator(req)
+        result = directory.listing()
+        result["sheet_url"] = sheet.url()
+        return result
+
+    @app.post("/admin/staff")
+    async def staff_create(req:Request):
+        await administrator(req)
+        body = await req.json()
+        return await asyncio.to_thread(directory.write,None,body)
+
+    @app.put("/admin/staff/{uid}")
+    async def staff_edit(uid:str,req:Request):
+        await administrator(req)
+        return await asyncio.to_thread(directory.write,uid,await req.json())
+
+    @app.delete("/admin/staff/{uid}")
+    async def staff_delete(uid:str,req:Request):
+        await administrator(req)
+        return directory.write(uid,None,delete=True)
+
 
     def user(req):
         token = credential(req)
@@ -167,7 +215,8 @@ def create_app():
         if len(parts)==3:
             fp,exp,signature=parts
             if (len(exp)<13 and exp.isascii() and exp.isdigit() and int(exp)>time.time()
-                and fp in cfg["users"] and hmac.compare_digest(signature.encode(),digest(master,"session:"+fp+"."+exp).encode())):
+                and fp in cfg["users"] and not directory.managed(cfg["users"][fp]["id"])
+                and hmac.compare_digest(signature.encode(),digest(master,"session:"+fp+"."+exp).encode())):
                 return cfg["users"][fp]
         raise HTTPException(401,"网关会话无效")
 
@@ -190,7 +239,7 @@ def create_app():
     @app.post("/v1/session")
     async def session(req:Request):
         fp=digest(master,"identity:"+credential(req))
-        if fp not in cfg["users"]:
+        if fp not in cfg["users"] or directory.managed(cfg["users"][fp]["id"]):
             raise HTTPException(401,"此账号未登记使用托管模型")
         value=fp+"."+str(int(time.time())+900)
         return {"access_token":value+"."+digest(master,"session:"+value),"expires_in":900}
@@ -212,7 +261,7 @@ def create_app():
     @app.get("/admin/models")
     async def catalog(req:Request):
         await administrator(req)
-        return {"data":registry.models(),"sources":registry.sources()}
+        return {"data":registry.models(),"sources":registry.sources(),"auto":routing.describe()}
 
     @app.put("/admin/models/{model:path}")
     async def update(model:str,req:Request):
@@ -232,7 +281,11 @@ def create_app():
     @app.get("/admin/usage")
     async def usage(req:Request,day:date=None):
         await administrator(req)
-        return db.summary(day.isoformat() if day else today())
+        result = db.summary(day.isoformat() if day else today())
+        names = {row["uid"]:row["name"] for row in directory.listing()["users"]}
+        for row in result["users"]:
+            row["name"] = names.get(row["id"],row["name"])
+        return result
 
     @app.post("/v1/chat/completions")
     async def complete(req:Request):

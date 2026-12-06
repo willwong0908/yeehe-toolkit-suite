@@ -9,7 +9,9 @@ from fastapi import FastAPI
 
 from .accounts import Accounts
 from .ark_key import store_key
-from .agent import ARK_CHAT, install_company_routes
+from .agent import install_company_routes
+from .auto_routing import DEFAULTS, PROVIDERS, Routing
+ARK_CHAT = PROVIDERS["ark"][1]+"/chat/completions"
 from .ledger import Ledger
 from .server import credential
 
@@ -30,7 +32,9 @@ class CompanyTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app=FastAPI()
             ledger=Ledger(str(Path(tmp)/"test.db"))
-            accounts=install_company_routes(app,ledger,credential)
+            routing=Routing(ledger,"test-fixture")
+            routing.save({**DEFAULTS,"offpeak":"ark"})
+            accounts=install_company_routes(app,ledger,credential,routing,{})
             accounts.configure("alice","fixture-password")
             seen=[]
             def handler(request):
@@ -65,7 +69,7 @@ class CompanyTest(unittest.IsolatedAsyncioTestCase):
                     tools=[{"type":"function","function":{"name":"test","parameters":{"type":"object"}}}]
                     response=await client.post(path,headers=auth,json={**body,"stream":True,"tools":tools})
                     self.assertIn("[DONE]",response.text)
-                    self.assertEqual(seen[-1],{**body,"model":"ark-code-latest","stream":True,"tools":tools})
+                    self.assertEqual(seen[-1],{**body,"model":"ark-code-latest","stream":True,"tools":tools,"stream_options":{"include_usage":True}})
                     accounts.configure("alice","replacement-password")
                     self.assertEqual((await client.post(path,headers=auth,json=body)).status_code,401)
                     self.assertEqual((await login("fixture-password")).status_code,401)

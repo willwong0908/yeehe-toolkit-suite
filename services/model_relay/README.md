@@ -4,7 +4,7 @@
 
 ## 公司账号与 Agent Auto
 
-在广州服务器的网关部署目录运行以下命令。首次设置账号时可用 `--uid` 沿用该员工在用量表中的人员 ID。重设密码或停用账号会撤销其所有设备的登录会话。
+日常账号分发与密码修改请使用管理台「用户管理」，飞书会同步变更。以下是独立本地账号工具与服务器方舟 Key 文件的维护命令。首次设置本地账号时可用 `--uid` 沿用该员工在用量表中的人员 ID。重设密码或停用账号会撤销其所有设备的登录会话。
 
 ```sh
 export RELAY_DB="$HOME/.config/yeehe/model-relay/production.sqlite3"
@@ -15,7 +15,15 @@ venv/bin/python -m services.model_relay.ark_key
 
 最后一条命令在终端隐藏输入方舟共享套餐 Key，原子替换服务账号专用文件；下一次 Auto 请求即生效。服务的 `YEEHE_ARK_TEAM_KEY_FILE` 指向同一个文件，默认路径为 `~/.config/yeehe/model-relay/ark-team.key`。部署侧可以通过该变量指定其他路径。
 
-新版桌面从 `POST /v1/account/login` 取得公司会话，用它访问具名模型和 `POST /agent/v1/chat/completions`。Auto 映射到方舟 Agent Plan 的 `ark-code-latest`。缺少上游密钥时该路由返回 503，会话失效时返回 401。具名翻译和审校模型继续沿用原有路由、计量和限额。
+新版桌面从 `POST /v1/account/login` 取得公司会话，用它访问具名模型和 `POST /agent/v1/chat/completions`。Auto 按北京时间选择对应上游。当前时段缺少上游密钥时该路由返回 503，会话失效时返回 401。具名翻译和审校模型继续沿用原有路由、计量和限额。
+
+## Auto 峰谷路由和人员管理
+
+管理台「模型管理 → 配置路由」可设置两个时段的上游、共享 Key、模型和年度节假日。Key 留空会保留现值。工作日高峰为北京时间 09:00–12:00 和 14:00–18:00，周末和节假日全天走闲时。内置 2026 和 2027 年假期安排。官方费率或节假日更新时同步核对 [DeepSeek 计费说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)。Auto 的用量按实际模型和公司账号登记，方舟按套餐的单次增量费用 0 元计。DeepSeek 用量回执缺失的批次沿用网关的待核对流程。
+
+「用户管理」提供开户、改名、改密码、删除与飞书同步状态。新账号留空密码会生成随机密码。账号变更和待同步数据在同一数据库事务中保存，待发送密码加密，飞书确认后清除。服务使用 `RELAY_STAFF_SHEET` 指向账号表的私有 JSON 配置，字段为 `app_token`、`table_id`、`url`、`allowed_members`。账号表必须关闭外部与链接共享，仅允许指定协作者，字段为「账号」「姓名」「登录密码」「人员 ID」。管理操作以广州服务为准。
+
+首次导入使用 `python -m services.model_relay.seed_staff`，指定与遥测服务一致的 `FEISHU_BASE_APP_TOKEN` 和 `FEISHU_PM_MAPPING_TABLE_ID`。它仅读「人员」列，可重复运行；手动删除的已导入账号保持删除状态。
 
 ## 具名翻译与审校模型
 
@@ -26,7 +34,7 @@ Sonnet 费率取自 Kiro 企业组实际使用记录，缓存写入沿用该组�
 服务仅接收翻译与审校批次。使用 HTTPS 反向代理、一个 uvicorn worker 和持久磁盘上的 SQLite 数据库。反代关闭对 Authorization 和正文的日志记录，为上传大小设限。在仓库根目录运行以下命令。
 
 ```shell
-python -m pip install fastapi uvicorn httpx
+python -m pip install fastapi uvicorn httpx cryptography
 python -m services.model_relay.server fingerprint
 python -m uvicorn services.model_relay.server:create_app --factory --host 127.0.0.1 --port 8210 --workers 1
 ```
