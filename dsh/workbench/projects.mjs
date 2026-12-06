@@ -55,7 +55,7 @@ export function getProject(id) { return withDatabase(db => project(db,id)) }
 export function moduleModel(module) {
   return withDatabase(db => {
     const row=db.prepare('SELECT selection FROM module_models WHERE module=?').get(module)
-    return row ? JSON.parse(row.selection) : {provider:'deepseek-official',model:'deepseek-flash'}
+    return row ? JSON.parse(row.selection) : {provider:'yeehe-auto',model:'auto'}
   })
 }
 export function saveModuleModel(module,selection) {

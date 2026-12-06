@@ -10,7 +10,7 @@ import {defineTool} from '@deepseek-ai/dsh-tools'
 import {learnChatStyle} from './chat-learning.mjs'
 import {styleInventory,compactStyle,expandStyleGroup} from './style-compaction.mjs'
 import {selectAttachment} from './attachments.mjs'
-import {runWorkbook} from './workbook-run.mjs'
+import {parallelBatches,runWorkbook} from './workbook-run.mjs'
 import {workbookResources} from './workbook-resources.mjs'
 import {exportedDrafts,unambiguousDrafts,findStyleChanges} from './live-style.mjs'
 import {styleSchema,sampleDrafts,queueDrafts,migrateStyleHistory,cancelStyleJobs,claimStyleJob,currentDrafts,postponeStyleJob,yieldStyleJob,saveObservation,takeEdits,finishLearning,addLearnedStyles,queueStyleCompaction,finishStyleCompaction} from './style-jobs.mjs'
@@ -105,10 +105,10 @@ export function apply(ctx) {
     for(const id of executionTurns.keys())stopTranslation(id)
   })
   ctx.systemPrompt?.section({name:'yeehe-translation-model',order:222,text:({agent})=>
-    isPreview(agent?.session?.id)?'翻译 Excel 时自己读取用户实际上传的工作簿。可用 yeehe_translation_context 按物理行浏览各表，按需继续读取。结合内容、已有译文和用户要求判断每张待译表的原文、目标列、语种和正文起始行；第一行可能就是正文。把判断通过 layouts 一次传给 yeehe_translation_workbook。已有指定语种优先。有明确依据时自行处理；仍无法区分用途的列才询问用户。仅续跑中断任务时传 resume:true。running 时结束本轮等待通知，completed 后直接交付文件。':''})
+    isPreview(agent?.session?.id)?`翻译 Excel 时用 yeehe_translation_context 按需浏览实际工作表。结合内容、已有译文和用户指定的语种判断原文列、目标列和正文首行；第一行也可能是正文。仍有实质歧义才询问。回填同一文件时，把本次范围内所有工作表和语向的 layouts 一次传给 yeehe_translation_workbook。插件按所选模型自动查库、最多并发 ${parallelBatches} 批并统一导出。返回 running 就结束本轮等通知，completed 直接交付回执文件。仅续跑中断任务时传 resume:true。`:''})
   function resourcesForTurn(id){return turnResources.get(id)?.resources || selected(read(id))}
   ctx.systemPrompt?.section({name:'yeehe-translation-export',order:221,text:({agent})=>
-    isPreview(agent?.session?.id)?'按交付目标选择工具。整表回填优先 workbook。试译、按条件筛选或聊天翻译可组合 context、references、batch 和 export，仅取本轮需要的数据。指定翻译模型时用 batch；跟随对话模型时也可自行翻译。需要文件时一次导出已核对的范围。附件找不到时用 @ 指明或补传。':''})
+    isPreview(agent?.session?.id)?'试译、聊天翻译或需要自行筛选离散行时，可组合 context、references 和 batch。指定翻译模型的试译交给 batch，跟随对话模型时也可直接回答。手动筛选的结果需要文件时，收齐译文后调用一次 export。附件找不到时用 @ 指明或补传。':''})
   ctx.systemPrompt?.section({name:'yeehe-translation-memoq',order:220,text:({agent})=>
     isPreview(agent?.session?.id)?'整表工具内部按语向合批并查库。仅在逐步流程中手动查 references。聊天交付默认只给译文数量、必要异常和文件链接。无需列举术语、TM 采用情况或逐条译文。':''})
   function projectLanguages(id) {
@@ -491,7 +491,7 @@ export function apply(ctx) {
     lookups.set(id,batches)
     return {batchId,...evidence}
   })
-  register('yeehe_translation_workbook','按 Agent 读取实际 Excel 后给出的 layouts 翻译并交付副本。无目标列时可选紧邻已有列的新列。firstRow/lastRow 仅限制本次任务范围。运行中请等待后台通知。',{
+  register('yeehe_translation_workbook',`每份 Excel 一次提交本次范围及全部 layouts。插件按所选模型自动分批、最多并发 ${parallelBatches} 批并交付副本。无目标列时可选紧邻已有列的新列。firstRow/lastRow 限定用户要求的行范围。running 时结束本轮等通知，completed 直接交付。`,{
     layouts:layoutParameter,
     fileId:{type:'string'},sheet:{type:'string'},firstRow:{type:'integer'},lastRow:{type:'integer'},
     sourceLanguage:{type:'string'},targetLanguage:{type:'string'},requirements:{type:'string'},
@@ -604,7 +604,7 @@ export function apply(ctx) {
       return run.receipt||{state:'running',jobId}
     } finally {exec.signal?.removeEventListener('abort',abort)}
   })
-  register('yeehe_translation_batch','使用本任务指定的翻译模型输出译文。每批最多 32 条，提供实际语向、原文、同一行上下文和已查到的 batchId/row。生成后可直接展示或用生成编号回填文件。',batchParameters,async(id,args,exec)=>{
+  register('yeehe_translation_batch',`试译或自行筛选的条目用此工具。每批最多 32 条，传语向、原文、同行上下文及已查到的 batchId/row。独立批次可同时调用，最多并发 ${parallelBatches} 批；用生成编号统一回填。整表翻译直接调用 yeehe_translation_workbook。`,batchParameters,async(id,args,exec)=>{
     const turn=exec.snapshot?.turn||executionTurns.get(id)
     turn?.controller.signal.throwIfAborted()
     if(!turn)throw Error('请在本次翻译对话中发起任务。')
@@ -631,7 +631,7 @@ export function apply(ctx) {
         {index:1,field:'rows',idempotencyKey:meta?.idempotencyKey}),
       save:(batch,value)=>store(db=>db.prepare('INSERT INTO generated_batches VALUES(?,?,?)').run(id,batch,JSON.stringify(value)))})
   })
-  register('yeehe_translation_export','把各工作表的译文一次写入附件副本。batch 输入带坐标时直接传 generationIds。直接导出须附各工作表的 layouts。直接填写 rows 时提供 sheet、excelRow、sourceCol、targetCol、source、translation 或生成编号，以及已查库的 batchId 和 row。已有译文跳过。',{
+  register('yeehe_translation_export','手动翻译的结果收齐后，一次写入附件副本。workbook 已自动导出整表。手动导出须附各表 layouts；batch 输入带坐标时传 generationIds。直接填写 rows 时提供 sheet、excelRow、sourceCol、targetCol、source、translation 或生成编号，以及已查库的 batchId 和 row。已有译文跳过。',{
     layouts:layoutParameter,
     fileId:{type:'string',description:'单附件自动选取；多个附件时指定文件名或 ID。'},
     generationIds:{type:'array',items:{type:'string'}},
@@ -654,9 +654,11 @@ export function apply(ctx) {
     const key=exec.snapshot?.stableFileKey??mappingKey(ref)
     if(!exec.expected){
       const hash=await workbookFileKey(input,exec.signal)
+      if([...activeWorkbooks].some(task=>task.session===id&&task.fileKey===hash))
+        throw Error('这份附件正在整表翻译。请结束本轮等待后台通知，完成回执会带上交付文件。')
       const progress=readProgress(id,hash)
-      if((progress&&!progress.receipt)||[...activeWorkbooks].some(task=>task.session===id&&task.fileKey===hash))
-        throw Error('这份附件有未完成的整表任务。请调用 yeehe_translation_workbook 续跑，不能导出部分译文作为整表。')
+      if(progress&&!progress.receipt)
+        throw Error('这份附件有未完成的整表任务。用户要求继续时，以原附件调用 yeehe_translation_workbook 并传 resume:true。')
     }
     const generated=store(db=>{
       const get=db.prepare('SELECT data FROM generated_batches WHERE session_id=? AND id=?')

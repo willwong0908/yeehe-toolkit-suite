@@ -2,6 +2,31 @@
 
 复用广州业务网关 `https://biz.iyeely.com:28480`，在同一反向代理内单独加载本目录的 `nginx.location.conf`。上线后统一管理台入口为 `/`，旧书签 `/model-relay/admin` 跳转到首页，健康检查为 `/model-relay/health`。健康检查须返回服务名 `yeehe-model-relay` 和版本号 1。管理台使用服务器监控的同一份 HTTP Basic 登录，网关将凭据仅交给本机监控服务校验；翻译与审校接口验证网关令牌。
 
+## 公司账号与 Agent Auto
+
+日常账号分发与密码修改请使用管理台「用户管理」，飞书会同步变更。以下是独立本地账号工具与服务器方舟 Key 文件的维护命令。首次设置本地账号时可用 `--uid` 沿用该员工在用量表中的人员 ID。重设密码或停用账号会撤销其所有设备的登录会话。
+
+```sh
+export RELAY_DB="$HOME/.config/yeehe/model-relay/production.sqlite3"
+venv/bin/python -m services.model_relay.accounts set staff01 --name '员工姓名'
+venv/bin/python -m services.model_relay.accounts disable staff01
+venv/bin/python -m services.model_relay.ark_key
+```
+
+最后一条命令在终端隐藏输入方舟共享套餐 Key，原子替换服务账号专用文件；下一次 Auto 请求即生效。服务的 `YEEHE_ARK_TEAM_KEY_FILE` 指向同一个文件，默认路径为 `~/.config/yeehe/model-relay/ark-team.key`。部署侧可以通过该变量指定其他路径。
+
+新版桌面从 `POST /v1/account/login` 取得公司会话，用它访问具名模型和 `POST /agent/v1/chat/completions`。Auto 按北京时间选择对应上游。当前时段缺少上游密钥时该路由返回 503，会话失效时返回 401。具名翻译和审校模型继续沿用原有路由、计量和限额。
+
+## Auto 峰谷路由和人员管理
+
+管理台「模型管理 → 配置路由」可设置两个时段的上游、共享 Key、模型和年度节假日。Key 留空会保留现值。工作日高峰为北京时间 09:00–12:00 和 14:00–18:00，周末和节假日全天走闲时。内置 2026 和 2027 年假期安排。官方费率或节假日更新时同步核对 [DeepSeek 计费说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)。Auto 的用量按实际模型和公司账号登记，方舟按套餐的单次增量费用 0 元计。DeepSeek 用量回执缺失的批次沿用网关的待核对流程。
+
+「用户管理」提供开户、改名、改密码、删除与飞书同步状态。新账号留空密码会生成随机密码。账号变更和待同步数据在同一数据库事务中保存，待发送密码加密，飞书确认后清除。服务使用 `RELAY_STAFF_SHEET` 指向账号表的私有 JSON 配置，字段为 `app_token`、`table_id`、`url`、`allowed_members`。账号表必须关闭外部与链接共享，仅允许指定协作者，字段为「账号」「姓名」「登录密码」「人员 ID」。管理操作以广州服务为准。
+
+首次导入使用 `python -m services.model_relay.seed_staff`，指定与遥测服务一致的 `FEISHU_BASE_APP_TOKEN` 和 `FEISHU_PM_MAPPING_TABLE_ID`。它仅读「人员」列，可重复运行；手动删除的已导入账号保持删除状态。
+
+## 具名翻译与审校模型
+
 同目录的 `rayin.rates.example.json` 是 2026-12-04 核对的渠道估价，可复制到仓库外作为初始配置。Gemini、Codex Pro 满血组和 Claude Kiro 企业组分别对应三条线路，单价已经含分组倍率。基础充值档 ¥10 到账 10 个账户余额单位，示例按该档折算人民币，不计大额充值赠额。切换上游分组时请重新核价。
 
 Sonnet 费率取自 Kiro 企业组实际使用记录，缓存写入沿用该组观测到的单价。Hydrogen 的价目未列缓存写入价，若出现独立写入计数则暂按普通输入估算。Claude 线路仅提供 Sonnet。模板不含用户映射，所有模型开关须由管理员显式启用。可在「模型开放 → 配置来源 / 添加 Key」修改 HTTPS 基站，拉取其 OpenAI 兼容模型目录，并分别选择翻译、审校用途。切换基站须重新填 Key。来源密钥保存在网关私有 SQLite 文件中，部署时使用 0700 数据目录、0077 umask 并限制备份访问。新增模型填写人民币/百万 token 的输入和输出价格，未提供缓存价时按普通输入估算。统计按北京时间汇总，成功请求计时从发出到完整返回，排队单列，升级之前的请求只计用量。
@@ -9,7 +34,7 @@ Sonnet 费率取自 Kiro 企业组实际使用记录，缓存写入沿用该组�
 服务仅接收翻译与审校批次。使用 HTTPS 反向代理、一个 uvicorn worker 和持久磁盘上的 SQLite 数据库。反代关闭对 Authorization 和正文的日志记录，为上传大小设限。在仓库根目录运行以下命令。
 
 ```shell
-python -m pip install fastapi uvicorn httpx
+python -m pip install fastapi uvicorn httpx cryptography
 python -m services.model_relay.server fingerprint
 python -m uvicorn services.model_relay.server:create_app --factory --host 127.0.0.1 --port 8210 --workers 1
 ```
@@ -24,7 +49,9 @@ python -m uvicorn services.model_relay.server:create_app --factory --host 127.0.
 
 每个 rates 条目使用完整模型 ID 作为键，包含 `input`、`output`、`cache_read` 和 `cache_write` 四个非负数字。input/output 须大于零。使用阶梯价时增加 long_context 对象，填写 above 和该档全部四个价格；输入 token 数大于 above 时，整个请求按该档计价。任一档均可附加 cache_write_1h，cache_write 表示普通或五分钟写入价。确认写入且回执未区分有效期的 token 按较高写入价估算，其他未上报缓存的输入按普通输入价估算。此口径适用于 prompt_tokens 已包含缓存数量的 OpenAI 兼容用量。未核准费率请保留关闭。更改名单或费率后重启服务，历史预估保留。模型开放开关通过 /admin/models 实时生效。客户端可对每个逻辑批次使用 Idempotency-Key 标头，重试沿用同一个值。相同账号重复请求返回 409，防止重复计量；服务不保存译文供重放。客户端只允许构建时受信任的 HTTPS 网关，勿从项目文件中接受会接收用户密钥的地址。
 
-北京时间每日 ¥100 额度，逐个用户串行放行批次。单次完成可能越过额度，之后阻止下一批。计量按批次开始日归属。未收到完整用量或进程在请求中断开时，该用户当日下一批暂停等待核对。管理员可在服务器运行以下命令，核对 Rayin 记录后填写实际用量与费用（确认未收费才能填零）：
+同一公司账号可以并发执行对话、标题、翻译和审校。每笔请求分别登记、结算，归入开始时的北京时间日期。已确认费用加预留额度达到 ¥100 后停止接收当日新请求，已发出的请求仍可完成并计费，所以最终金额可能超过 ¥100。
+
+桌面主动停止 Auto 生成时，网关立即关闭上游连接。已经收到用量的请求按回执结算。尚无回执时，网关保留待核账记录，按模型上下文上限和本次输出上限预留额度，用户在剩余额度内可立即发送下一条消息。仪表盘将预留额度与已确认的费用分开显示。上游异常断流或服务重启遗留的请求仍按原有待核对流程处理，暂停该账号当日的新请求。管理员核对上游账单后填写实际用量与费用，结算时自动释放预留额度（确认未收费才能填零）。
 
 ```shell
 python -m services.model_relay.server pending

@@ -19,6 +19,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from .ledger import Ledger, price, today
 from .catalog import Catalog
+from .agent import install_company_routes
+from .auto_routing import Routing
+from .staff_admin import StaffAdmin
+from .staff_sheet import StaffSheet
 
 PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI",
              "gpt-6.1-terra":"GPT","gpt-6.2-sol":"GPT","claude-sonnet-5-5":"CLAUDE"}
@@ -106,7 +110,15 @@ def create_app():
         raise ValueError("需要配置负责人的飞书 open_id")
     db = Ledger(os.environ["RELAY_DB"])
     registry = Catalog(db, PROVIDERS, cfg["rates"])
-    locks = {u["id"]:asyncio.Lock() for u in cfg["users"].values()}
+
+    routing = Routing(db, master)
+    directory = StaffAdmin(db, master, cfg["users"])
+    sheet = StaffSheet(os.environ.get("RELAY_STAFF_SHEET"), feishu)
+
+    async def sync_staff(client):
+        while True:
+            worked = await directory.sync_one(client, sheet)
+            await asyncio.sleep(0.2 if worked else 3)
 
     async def alerts(client):
         while True:
@@ -117,17 +129,20 @@ def create_app():
 
     @asynccontextmanager
     async def life(app):
+        db.recover_inflight()
         async with httpx.AsyncClient(timeout=150,follow_redirects=False) as client, httpx.AsyncClient(
             base_url="http://127.0.0.1:28481", trust_env=False, timeout=3, follow_redirects=False
         ) as monitor:
             app.state.monitor = monitor
             app.state.http=client
             worker=asyncio.create_task(alerts(client))
+            sync=asyncio.create_task(sync_staff(client))
             try:
                 yield
             finally:
                 worker.cancel()
-                await asyncio.gather(worker,return_exceptions=True)
+                sync.cancel()
+                await asyncio.gather(worker,sync,return_exceptions=True)
 
     app=FastAPI(lifespan=life,docs_url=None,redoc_url=None,openapi_url=None)
 
@@ -137,7 +152,7 @@ def create_app():
 
     async def administrator(req):
         # Validate against the monitor itself so its password rotation takes effect immediately.
-        if req.method in {"PUT","POST"} and req.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":
+        if req.method in {"PUT","POST","DELETE"} and req.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":
             raise HTTPException(415,"管理写操作需要 JSON")
         auth=req.headers.get("authorization","")
         if auth.lower().startswith("basic "):
@@ -153,12 +168,55 @@ def create_app():
             return
         raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe Monitor"'})
 
+    accounts = install_company_routes(app, db, credential, routing)
+
+    @app.get("/admin/auto")
+    async def get_auto(req:Request):
+        await administrator(req)
+        return routing.describe()
+
+    @app.put("/admin/auto")
+    async def save_auto(req:Request):
+        await administrator(req)
+        return routing.save(await req.json())
+
+    @app.get("/admin/staff")
+    async def staff_list(req:Request):
+        await administrator(req)
+        result = directory.listing()
+        result["sheet_url"] = sheet.url()
+        return result
+
+    @app.post("/admin/staff")
+    async def staff_create(req:Request):
+        await administrator(req)
+        body = await req.json()
+        return await asyncio.to_thread(directory.write,None,body)
+
+    @app.put("/admin/staff/{uid}")
+    async def staff_edit(uid:str,req:Request):
+        await administrator(req)
+        return await asyncio.to_thread(directory.write,uid,await req.json())
+
+    @app.delete("/admin/staff/{uid}")
+    async def staff_delete(uid:str,req:Request):
+        await administrator(req)
+        return directory.write(uid,None,delete=True)
+
+
     def user(req):
-        parts=credential(req).split(".")
+        token = credential(req)
+        if token.startswith("yh1_"):
+            account = accounts.user(token)
+            if account:
+                return account
+            raise HTTPException(401, "公司会话已失效，请重新登录")
+        parts=token.split(".")
         if len(parts)==3:
             fp,exp,signature=parts
             if (len(exp)<13 and exp.isascii() and exp.isdigit() and int(exp)>time.time()
-                and fp in cfg["users"] and hmac.compare_digest(signature.encode(),digest(master,"session:"+fp+"."+exp).encode())):
+                and fp in cfg["users"] and not directory.managed(cfg["users"][fp]["id"])
+                and hmac.compare_digest(signature.encode(),digest(master,"session:"+fp+"."+exp).encode())):
                 return cfg["users"][fp]
         raise HTTPException(401,"网关会话无效")
 
@@ -181,7 +239,7 @@ def create_app():
     @app.post("/v1/session")
     async def session(req:Request):
         fp=digest(master,"identity:"+credential(req))
-        if fp not in cfg["users"]:
+        if fp not in cfg["users"] or directory.managed(cfg["users"][fp]["id"]):
             raise HTTPException(401,"此账号未登记使用托管模型")
         value=fp+"."+str(int(time.time())+900)
         return {"access_token":value+"."+digest(master,"session:"+value),"expires_in":900}
@@ -203,7 +261,7 @@ def create_app():
     @app.get("/admin/models")
     async def catalog(req:Request):
         await administrator(req)
-        return {"data":registry.models(),"sources":registry.sources()}
+        return {"data":registry.models(),"sources":registry.sources(),"auto":routing.describe()}
 
     @app.put("/admin/models/{model:path}")
     async def update(model:str,req:Request):
@@ -223,7 +281,11 @@ def create_app():
     @app.get("/admin/usage")
     async def usage(req:Request,day:date=None):
         await administrator(req)
-        return db.summary(day.isoformat() if day else today())
+        result = db.summary(day.isoformat() if day else today())
+        names = {row["uid"]:row["name"] for row in directory.listing()["users"]}
+        for row in result["users"]:
+            row["name"] = names.get(row["id"],row["name"])
+        return result
 
     @app.post("/v1/chat/completions")
     async def complete(req:Request):
@@ -245,20 +307,18 @@ def create_app():
         if key is not None and not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}",key):
             raise HTTPException(400,"请求编号无效")
         rid=digest(master,"request:"+account["id"]+"\x00"+key) if key else None
-        queued=time.monotonic()
-        async with locks[account["id"]]:
-            queue_ms=round((time.monotonic()-queued)*1000)
-            route=registry.get(model)
-            if not route or not route[purpose] or not route["rate"] or not route["key"]:
-                raise HTTPException(403,"该模型已停用或未配置费率")
-            try:
-                rid=db.begin(account["id"],account["name"],model,purpose,today(),rid)
-            except FileExistsError as exc:
-                raise HTTPException(409,str(exc))
-            except OverflowError as exc:
-                raise HTTPException(429,str(exc))
-            except RuntimeError as exc:
-                raise HTTPException(503,str(exc))
+        route=registry.get(model)
+        if not route or not route[purpose] or not route["rate"] or not route["key"]:
+            raise HTTPException(403,"该模型已停用或未配置费率")
+        try:
+            rid=db.begin(account["id"],account["name"],model,purpose,today(),rid)
+        except FileExistsError as exc:
+            raise HTTPException(409,str(exc))
+        except OverflowError as exc:
+            raise HTTPException(429,str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(503,str(exc))
+        try:
             try:
                 started=time.monotonic()
                 resp=await app.state.http.post(route["base"]+"/chat/completions",json=data,headers={
@@ -276,8 +336,11 @@ def create_app():
                 n,cost=price(result["usage"],route["rate"])
             except (ValueError,KeyError,TypeError):
                 raise HTTPException(502,"上游未返回可计量用量，须核对 "+rid)
-            db.settle(rid,n,cost,latency_ms=latency_ms,queue_ms=queue_ms)
-            return result
+            db.settle(rid,n,cost,latency_ms=latency_ms,queue_ms=0)
+        except BaseException:
+            db.await_receipt(rid)
+            raise
+        return result
 
     return app
 
@@ -295,7 +358,7 @@ if __name__=="__main__":
         db=Ledger(os.environ["RELAY_DB"])
         if args.action=="pending":
             with db.db() as c:
-                for row in c.execute("SELECT id,day,uid,model FROM calls WHERE state='pending'"):
+                for row in c.execute("SELECT id,day,uid,model,state,upstream_id FROM calls WHERE state IN ('pending','cancelled_pending')"):
                     print(*row)
         elif args.id and args.tokens is not None and args.tokens>=0 and args.cny is not None and args.cny.is_finite() and args.cny>=0:
             db.settle(args.id,args.tokens,int(args.cny*1000000))

@@ -457,6 +457,67 @@ def test_selective_legacy_rules(tmp_path,monkeypatch):
     finally:w.close()
 
 
+def test_routed_packets_overlap_and_commit_each_excel_row_once(tmp_path):
+    workspace = tmp_path / "parallel"
+    workspace.mkdir()
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "UI"
+    sheet.append(["简体中文", "English"])
+    for i in range(40):
+        sheet.append([f"菜单 {i}", f"Menu {i}"])
+    book.save(workspace / "menus.xlsx")
+    worker = Worker(tmp_path, workspace, "parallel")
+    route = {"provider":"yeehe-managed", "model":"fixture-model"}
+    identity = {"key":"fixture-unused", "model":"fixture-model", "route":route, "dedicated":True}
+    try:
+        aid = worker.call("inspect",files=["menus.xlsx"])["files"][0]["attachmentId"]
+        with pytest.raises(ValueError,match="scope.*UI!B2:C41.*工作表为 UI"):
+            worker.call("prepare",attachments=[aid],sourceLanguage="简体中文",mappings=[
+                {"attachment_id":aid,"language":"英语","scope":"UI!B2:C41","header_row":1,
+                 "data_start_row":2,"source_column_index":0,"target_column_index":1}])
+        plan = worker.call("prepare",attachments=[aid],sourceLanguage="简体中文",mappings=[
+            {"attachment_id":aid,"language":"英语","scope":"UI","source_column_index":0,"target_column_index":1}])
+        run = plan["runId"]
+        task = worker.call("start",runId=run,mode="agent",_identity=identity)["tasks"][0]["task_id"]
+        pending, judged = {}, set()
+        def claim():
+            return worker.call("next",runId=run,inFlight=list(pending),_identity=identity)
+        def submit(packet):
+            assert packet["route"] == route and packet["taskId"] == task
+            ids = re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',packet["messages"][-1]["content"])
+            assert ids and judged.isdisjoint(ids)
+            judged.update(ids)
+            result = {"items":[{"id":i,"has_issue":False,"issue":"","issue_type":"","suggestion":""} for i in ids]}
+            assert worker.call("submitExecution",packetId=packet["packetId"],response=result)["accepted"]
+        for _ in range(120):
+            packet = claim()
+            if packet["state"] == "packet":
+                assert packet["packetId"] not in pending
+                pending[packet["packetId"]] = packet
+                if len(pending) == 4:
+                    break
+            else:
+                time.sleep(.05)
+        assert len(pending) == 4
+        assert claim()["state"] == "waiting"
+        for key in reversed(list(pending)):
+            submit(pending.pop(key))
+        for _ in range(160):
+            packet = claim()
+            if packet["state"] == "packet":
+                submit(packet)
+            elif packet["tasks"][0]["status"] == "completed":
+                break
+            else:
+                time.sleep(.05)
+        assert len(judged) == 40
+        report = worker.call("report",taskId=task,limit=100)
+        assert report["counts"] == {"clean":40}
+    finally:
+        worker.close()
+
+
 def test_agent_cache_uses_frozen_execution_route_and_effort(tmp_path):
     work=tmp_path/"routes";work.mkdir()
     (work/"ui.csv").write_text("中文,English\n菜单,Menu\n",encoding="utf-8")

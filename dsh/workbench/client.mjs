@@ -216,7 +216,7 @@ window.__ModuleLoader__.load({
           const id=await openPreviewProject(folder);
           return {id,projects:await action("translationPreviewProjects")};
         },
-        saveKey:async(ref,key)=>unwrap(await ctx.remote.credentials.set(ref,key.trim())),
+        login:(username,password)=>action("login",{username,password}),
         async create(module,name="",groupId,folder) {
           const selected = module==="feishu"?await action("groupFolder",{groupId,name}):
             folder||await (globalThis.__DSH_DIRECTORY_PICKER__?.pick() ?? ctx.uiWorkspace.pickDirectory());
@@ -318,19 +318,19 @@ window.__ModuleLoader__.load({
     function ProjectSurface({api,module,...props}) {
       const snapshot=React.useSyncExternalStore(api.subscribeOverview,api.overview);
       const auth=snapshot?.auth;
-      const [key,setKey]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState("");
+      const [username,setUsername]=useState(""),[password,setPassword]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState("");
       useEffect(()=>{api.refreshOverview()},[api,module]);
       async function save(e) {
-        e.preventDefault();if(!key.trim()||busy)return;setBusy(true);setError("");
-        try{await api.saveKey(auth.ref,key);setKey("");await api.refreshOverview()}catch(e){setError(e.message)}finally{setBusy(false)}
+        e.preventDefault();if(!username.trim()||!password||busy)return;setBusy(true);setError("");
+        try{await api.login(username.trim(),password);setPassword("");await api.refreshOverview()}catch(e){setError(e.message)}finally{setBusy(false)}
       }
       if(!snapshot||auth?.configured)return h(NativeProjects,{...props,api,module,key:module,overview:snapshot});
       return h("div",{className:"yw"},h("style",null,styles),h("div",{className:"yw-inner"},h("div",{className:"yw-empty"},
         h("h1",null,"译禾小助手"),
-        auth&&h("form",{className:"yw-block",onSubmit:save},h("h2",null,"绑定个人 DeepSeek API Key"),
-          note("凭据保存在本机 DSH 设置中，所有项目使用同一份个人凭据。"),
-          field("DeepSeek API Key",h("input",{type:"password",autoComplete:"off",value:key,onChange:e=>setKey(e.target.value)})),
-          row(h("button",{className:"yw-primary",disabled:busy||!key.trim(),type:"submit"},busy?"正在绑定…":"绑定并进入"))),
+        auth&&h("form",{className:"yw-block",onSubmit:save},h("h2",null,"登录公司账号"),
+          field("账号",h("input",{autoComplete:"username",value:username,onChange:e=>setUsername(e.target.value)})),
+          field("密码",h("input",{type:"password",autoComplete:"current-password",value:password,onChange:e=>setPassword(e.target.value)})),
+          row(h("button",{className:"yw-primary",disabled:busy||!username.trim()||!password,type:"submit"},busy?"正在登录…":"登录"))),
         (error||snapshot.error)&&h("p",{role:"alert",className:"yw-notice"},error||snapshot.error),
         (error||snapshot.error)&&btn("重新检查",()=>{setError("");api.refreshOverview()}))));
     }

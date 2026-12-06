@@ -158,7 +158,9 @@ class ReviewProject:
                 for m in mapped:
                     sheet = m.get("scope")
                     layout = {k: m.get(k) for k in ("header_row", "data_start_row")}
-                    if not sheet or (sheet in layouts and layouts[sheet] != layout):
+                    if not sheet:
+                        raise ValueError("映射缺少 scope。Excel 请填写实际工作表名，CSV 或 TSV 填 table。")
+                    if sheet in layouts and layouts[sheet] != layout:
                         raise ValueError("请为每张表指定一致的正文起始行和表头行")
                     dest = m.get("target_column_index")
                     origin = m.get("source_column_index")
@@ -328,7 +330,7 @@ class ReviewProject:
         if mode not in ("agent","traditional"):
             raise ValueError("审校模式无效")
         if not self.engine.identity.get("key"):
-            raise ValueError("请先在 DSH 设置中配置个人 DeepSeek Key")
+            raise ValueError("当前模型缺少调用凭据，请检查公司登录或所选模型配置")
         with get_connection() as db:
             row=db.execute("""SELECT plan_json,status FROM workspace_runs WHERE session_id=?
                 AND id=? AND id=(SELECT id FROM workspace_runs WHERE session_id=? ORDER BY rowid DESC LIMIT 1)""",(self.sid,run_id,self.sid)).fetchone()
@@ -621,7 +623,7 @@ class ReviewProject:
             if not rows:
                 return {"state":"not_started","runId":run_id}
             active_tasks = [dict(r) for r in rows]
-            result = self.engine.next({t["id"] for t in active_tasks})
+            result = self.engine.next({t["id"] for t in active_tasks}, a.get("inFlight", ()))
             result["runId"] = run_id
             if result["state"] == "waiting":
                 result["tasks"] = active_tasks

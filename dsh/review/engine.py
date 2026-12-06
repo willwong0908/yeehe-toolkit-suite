@@ -138,7 +138,7 @@ class AgentPackets:
         def settings():
             value = original_settings()
             if getattr(self.context, "agent_task", "") or getattr(self.context, "creating_agent", False):
-                value.update(max_concurrency=1, max_items_per_request=8, max_chars_per_request=6000)
+                value.update(max_concurrency=4, max_items_per_request=8, max_chars_per_request=6000)
             return value
         review_service.get_shared_ai_settings = settings
 
@@ -202,7 +202,6 @@ class AgentPackets:
                 if not task:
                     return original_provider(name, provider)
                 provider.timeout_seconds = 1800
-                provider.max_concurrency = 1
                 return AgentAdapter(pool, task, provider)
         review_service.ProviderRegistry = Registry
 
@@ -217,12 +216,20 @@ class AgentPackets:
         if packet["taskId"] in self.cancelled:
             raise ValueError("该审校批次已中断。")
         original = self.agent_identity.get(packet["taskId"]) or {}
-        if original.get("key") != self.identity.get("key"):
+        # A password reset or a new device login rotates the company token.
+        # Older tasks and other providers retain their original key comparison.
+        if original.get("accountId"):
+            same = original["accountId"] == self.identity.get("accountId")
+        else:
+            same = original.get("key") == self.identity.get("key")
+        if not same:
             raise ValueError("该批次使用的账号已变更。请切回启动时的账号后继续。")
 
-    def next(self, task_ids=None):
+    def next(self, task_ids=None, in_flight=()):
         with self.lock:
             for packet in self.pending.values():
+                if packet["packetId"] in in_flight:
+                    continue
                 if task_ids is not None and packet["taskId"] not in task_ids:
                     continue
                 if packet["response"] is None and not packet.get("failure"):
@@ -249,7 +256,7 @@ class AgentPackets:
                 raise ValueError("当前会话没有此待处理批次")
             self.ensure_same_identity(packet)
             if self.agent_identity[packet["taskId"]].get("dedicated") and not from_execution_model:
-                raise ValueError("该批次由指定审校模型处理，请继续领取审校结果。")
+                raise ValueError("该批次由指定审校模型自动提交。任务转入后台后请等待完成通知。")
             packet["response"] = encoded
         return {"accepted":True}
 

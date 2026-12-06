@@ -39,4 +39,10 @@ app.on('browser-window-created', (_event, window) => {
     }
   })
 })
+if(process.env.YEEHE_TRANSLATION_PREVIEW!=='1'){
+  const {startCompanyBridge}=await import('./company-bridge.mjs')
+  const bridge=await startCompanyBridge(new URL('./yeehe-gateway-ca.pem', import.meta.url))
+  process.env.YEEHE_AGENT_BRIDGE=bridge.baseURL
+  app.once('will-quit',bridge.close)
+}
 await import('./main.js')

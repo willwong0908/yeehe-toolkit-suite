@@ -411,7 +411,7 @@ def dispatch(request,workspace,root):
         return read_status(root)
     if op not in ("classic_start","classic_resume"):raise ValueError("未知批处理操作")
     identity=request.get("_identity")
-    if not identity or not identity.get("key"):raise ValueError("请先绑定个人 DeepSeek Key")
+    if not identity or not identity.get("key"):raise ValueError("当前模型缺少调用凭据，请检查公司登录或所选模型配置")
     route=hashlib.sha256(json.dumps([identity.get(k) for k in ("provider","model","protocol","baseURL")]).encode()).hexdigest()
     candidate=mapped_input(workspace,request,root).to_dict() if op=="classic_start" else None
     read_status(root)

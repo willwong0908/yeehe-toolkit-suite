@@ -26,7 +26,7 @@ export function logicalBatchKey(logicalId, body) {
   return createHash('sha256').update(JSON.stringify([String(logicalId ?? ''), body])).digest('hex')
 }
 
-function gatewayRequest(url, {method,headers,body,signal}) {
+export function gatewayRequest(url, {method,headers,body,signal}) {
   const dest=new URL(url)
   if(dest.origin!==new URL(managedModelOrigin).origin || !dest.pathname.startsWith('/model-relay/'))
     throw Error('托管模型地址不属于公司网关。')
@@ -59,7 +59,7 @@ function parsedObject(text) {
   }
 }
 
-export function createManagedModels({origin=managedModelOrigin, readKey, request=gatewayRequest}) {
+export function createManagedModels({origin=managedModelOrigin, readKey, readSession, request=gatewayRequest}) {
   let session
   async function send(path, bearer, body, signal, requestId) {
     return request(origin+path,{method:body===undefined?'GET':'POST',redirect:'error',signal,
@@ -91,7 +91,7 @@ export function createManagedModels({origin=managedModelOrigin, readKey, request
       throw Object.assign(Error('模型服务拒绝了这次请求（'+upstream[1]+'），没有记入待核对。同一批次编号不能重放；请修正后再作为新批次提交。'),
         {code:'managed_model_502'})
     }
-    const message={401:'当前 DeepSeek Key 未获公司模型授权，或登录已失效。',403:'当前账号或模型未获授权。',429:'当前账号已达到调用额度或频率限制。'}
+    const message={401:'当前账号未获公司模型授权，或登录已失效。',403:'当前账号或模型未获授权。',429:'当前账号已达到调用额度或频率限制。'}
     throw Object.assign(Error(message[status]||'托管模型服务调用失败（'+status+'）。'),{code:'managed_model_'+status})
   }
   async function authorize(key,fingerprint,signal) {
@@ -120,6 +120,13 @@ export function createManagedModels({origin=managedModelOrigin, readKey, request
   async function call(path,body,signal,idempotencyKey) {
     if(!origin)throw Error('托管模型服务尚未配置。')
     await checkService(signal)
+    if(readSession){
+      const token=await readSession()
+      if(!token)throw Error('请先登录公司账号。')
+      const res=await send(path,token,body,signal,body===undefined?undefined:(idempotencyKey||randomUUID()))
+      if(!res.ok)await reject(res)
+      return res.json()
+    }
     const key=await readKey()
     if(!key)throw Error('请先绑定个人 DeepSeek API Key。')
     const fp=createHash('sha256').update(key).digest('hex')
@@ -149,7 +156,16 @@ export function createManagedModels({origin=managedModelOrigin, readKey, request
       // one-shot calls keep a fresh id so a later identical body is not a 409.
       const idempotencyKey=typeof logicalId==='string'&&logicalId?logicalBatchKey(logicalId,body):undefined
       const data=await call('/v1/chat/completions',body,signal?AbortSignal.any([signal,timeout]):timeout,idempotencyKey)
-      const choice=data.choices?.[0], text=choice?.message?.content, reason=choice?.finish_reason
+      const choice=data.choices?.[0], reason=choice?.finish_reason
+      let text=choice?.message?.content
+      // Some compatible providers put the batch JSON in a single function
+      // argument. Read it only as result data; the batch still validates every ID.
+      const toolCalls=choice?.message?.tool_calls
+      if(reason==='tool_calls' && (text==null || (typeof text==='string' && !text.trim())) && toolCalls?.length===1){
+        const args=toolCalls[0]?.function?.arguments
+        const payload=typeof args==='string' && parsedObject(args)
+        if(Array.isArray(payload?.items) || (purpose==='review' && Array.isArray(payload?.tm_queries)))text=args
+      }
       const usable=typeof text==='string'?parsedObject(text):null
       if(reason==='stop'){
         if(usable)return usable

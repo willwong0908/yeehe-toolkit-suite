@@ -28,6 +28,7 @@
     "execution-model.mjs",
     "batch-recovery.mjs",
     "managed-models.mjs",
+    "company-account.mjs",
     "legacy-route.mjs"
   ],
   "engines": {
