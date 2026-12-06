@@ -256,7 +256,7 @@ class AgentPackets:
                 raise ValueError("当前会话没有此待处理批次")
             self.ensure_same_identity(packet)
             if self.agent_identity[packet["taskId"]].get("dedicated") and not from_execution_model:
-                raise ValueError("该批次由指定审校模型处理，请继续领取审校结果。")
+                raise ValueError("该批次由指定审校模型自动提交。任务转入后台后请等待完成通知。")
             packet["response"] = encoded
         return {"accepted":True}
 
