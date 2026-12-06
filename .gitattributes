@@ -1,0 +1,3 @@
+# Keep the immutable patch bootstrap byte-compatible with installed clients.
+dsh/packaging/assistant_patch.py -text
+dsh/packaging/LICENSE-DeepSeek.txt text eol=lf
