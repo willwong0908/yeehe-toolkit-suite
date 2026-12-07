@@ -18,7 +18,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from .ledger import Ledger, price, today
-from .catalog import Catalog
+from .catalog import Catalog, DEFAULT_BASE
 from .agent import install_company_routes
 from .auto_routing import Routing
 from .staff_admin import StaffAdmin
@@ -32,6 +32,16 @@ PURPOSES = {"translation","review"}
 
 def digest(key, text):
     return hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest()
+
+
+def specialist_payload(body, route):
+    data = {k: body[k] for k in ("messages", "max_tokens", "response_format", "temperature", "reasoning_effort")
+            if k in body}
+    data["model"] = route.get("upstream_model", body["model"])
+    if route["base"] == DEFAULT_BASE and data["model"] == "gemini-3.8-flash" and data.get("max_tokens") is None:
+        requested = body.get("max_completion_tokens")
+        data["max_tokens"] = 32768 if requested is None else requested
+    return data
 
 
 def credential(req):
@@ -301,8 +311,6 @@ def create_app():
         messages=body.get("messages")
         if not isinstance(messages,list) or not messages:
             raise HTTPException(400,"缺少消息")
-        data={k:v for k,v in body.items() if k in
-              {"model","messages","max_tokens","response_format","temperature","reasoning_effort"}}
         if not all(isinstance(m,dict) and m.get("role") in ("system","user","assistant") and isinstance(m.get("content"),str) for m in messages):
             raise HTTPException(400,"托管模型只接受文本消息")
         key=req.headers.get("idempotency-key")
@@ -312,7 +320,7 @@ def create_app():
         route=registry.get(model)
         if not route or not route[purpose] or not route["rate"] or not route["key"]:
             raise HTTPException(403,"该模型已停用或未配置费率")
-        data["model"] = route.get("upstream_model", model)
+        data = specialist_payload(body, route)
         try:
             rid=db.begin(account["id"],account["name"],data["model"],purpose,today(),rid)
         except FileExistsError as exc:
