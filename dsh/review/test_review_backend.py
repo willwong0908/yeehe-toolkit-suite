@@ -14,6 +14,19 @@ from openpyxl import Workbook, load_workbook
 HERE = Path(__file__).resolve().parent
 
 
+
+def input_rows(prompt):
+    for offset in re.finditer(r'\{\s*"items"\s*:',prompt):
+        try:
+            payload,_ = json.JSONDecoder().raw_decode(prompt[offset.start():])
+        except ValueError:
+            continue
+        rows = payload.get("items")
+        if rows and isinstance(rows[0],dict) and "source" in rows[0]:
+            return rows
+    raise AssertionError("审校请求缺少可读取的输入批次")
+
+
 class Worker:
     def __init__(self,tmp,workspace,sid,release=False,local=None):
         self.ws,self.sid = workspace,sid
@@ -29,7 +42,7 @@ class Fixture:
     async def close(self):
         pass
     async def send_prompt(self, request, attempt=1):
-        ids = dict.fromkeys(re.findall(r'"id"\\s*:\\s*"([0-9a-f]{{32}})"',request.prompt))
+        ids = request.metadata.get("wire_ids", [])
         items = [dict(id=i,has_issue=False,issue_type='',issue='',suggestion='') for i in ids]
         response = dict(items=items)
         if request.task_type == "ai_review_memory":
@@ -122,7 +135,7 @@ def test_stopping_and_replacing_a_run_never_drains_old_packets(tmp_path):
         last,choices=prepare("英语,葡萄牙语（巴西）")
         last_links=w.call("start",runId=last,mode="agent",_resources=choices)["tasks"]
         first_packet=wait_packet(last)
-        item_ids=re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',first_packet["messages"][-1]["content"])
+        item_ids=[row["id"] for row in input_rows(first_packet["messages"][-1]["content"])]
         w.call("submit",packetId=first_packet["packetId"],response={"items":[dict(id=i,has_issue=False,issue_type="",issue="",suggestion="") for i in item_ids]})
         for _ in range(100):
             if any(t["id"]==first_packet["taskId"] and t["status"]=="completed" for t in w.call("status")["tasks"]):
@@ -194,8 +207,8 @@ def test_selected_languages_constrain_mapping_and_model_requests(tmp_path):
             if packet["state"]=="packet":
                 prompt=packet["messages"][-1]["content"]
                 assert "測試 " in prompt and "Test " in prompt and "Teste " not in prompt
-                ids=set(re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',prompt))
-                checked.update(ids)
+                ids=[row["id"] for row in input_rows(prompt)]
+                checked.update(row["source"] for row in input_rows(prompt))
                 worker.call("submit",packetId=packet["packetId"],response={"items":[
                     dict(id=i,has_issue=False,issue="",suggestion="",issue_type="") for i in ids]})
             elif packet["tasks"][0]["status"]=="completed":
@@ -279,7 +292,7 @@ def test_agent_and_legacy_feedback(tmp_path):
                 key_switch_checked=True
             prompt=packet["messages"][-1]["content"]
             import re
-            ids=list(dict.fromkeys(re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',prompt)))
+            ids=[row["id"] for row in input_rows(prompt)]
             assert len(ids)==2, prompt[:400]
             items=[]
             for i,key in enumerate(ids):
@@ -464,7 +477,7 @@ def test_routed_packets_overlap_and_commit_each_excel_row_once(tmp_path):
     sheet = book.active
     sheet.title = "UI"
     sheet.append(["简体中文", "English"])
-    for i in range(40):
+    for i in range(125):
         sheet.append([f"菜单 {i}", f"Menu {i}"])
     book.save(workspace / "menus.xlsx")
     worker = Worker(tmp_path, workspace, "parallel")
@@ -485,10 +498,11 @@ def test_routed_packets_overlap_and_commit_each_excel_row_once(tmp_path):
             return worker.call("next",runId=run,inFlight=list(pending),_identity=identity)
         def submit(packet):
             assert packet["route"] == route and packet["taskId"] == task
-            ids = re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',packet["messages"][-1]["content"])
-            assert ids and judged.isdisjoint(ids)
-            judged.update(ids)
-            result = {"items":[{"id":i,"has_issue":False,"issue":"","issue_type":"","suggestion":""} for i in ids]}
+            ids = [row["id"] for row in input_rows(packet["messages"][-1]["content"])]
+            sources = [row["source"] for row in input_rows(packet["messages"][-1]["content"])]
+            assert sources and judged.isdisjoint(sources)
+            judged.update(sources)
+            result = {"items":ids}
             assert worker.call("submitExecution",packetId=packet["packetId"],response=result)["accepted"]
         for _ in range(120):
             packet = claim()
@@ -511,9 +525,9 @@ def test_routed_packets_overlap_and_commit_each_excel_row_once(tmp_path):
                 break
             else:
                 time.sleep(.05)
-        assert len(judged) == 40
+        assert len(judged) == 125
         report = worker.call("report",taskId=task,limit=100)
-        assert report["counts"] == {"clean":40}
+        assert report["counts"] == {"clean":125}
     finally:
         worker.close()
 
@@ -536,7 +550,7 @@ def test_agent_cache_uses_frozen_execution_route_and_effort(tmp_path):
                 if result["state"]=="packet":
                     assert result["dedicated"] and result["route"]==identity["route"]
                     import re
-                    item=re.search(r'"id"\s*:\s*"([0-9a-f]{32})"',result["messages"][-1]["content"]).group(1)
+                    item=input_rows(result["messages"][-1]["content"])[0]["id"]
                     args={"packetId":result["packetId"],"response":{"items":[{"id":item,"has_issue":False,"issue":"","issue_type":"","suggestion":""}]}}
                     with pytest.raises(ValueError,match="指定审校模型"):
                         worker.call("submit",**args)
@@ -582,7 +596,7 @@ def test_multiple_source_languages_and_project_cleanup(tmp_path):
                 lang=next((l for l in ("中文","德语") if re.search(r'"source"\s*:\s*"'+l+'"',prompt)),None)
                 assert lang is not None
                 checked.add(lang)
-                ids=set(re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',prompt))
+                ids=[row["id"] for row in input_rows(prompt)]
                 a.call("submit",packetId=packet["packetId"],response={"items":[dict(id=i,has_issue=False,issue="",suggestion="",issue_type="") for i in ids]})
             elif all(t["status"]=="completed" for t in packet["tasks"]):
                 break
@@ -648,7 +662,7 @@ def seed_report(workspace,sid,local):
             for _ in range(120):
                 value=w.call("next")
                 if value["state"]=="packet":
-                    ids=dict.fromkeys(re.findall(r'"id"\s*:\s*"([0-9a-f]{32})"',value["messages"][-1]["content"]))
+                    ids=[row["id"] for row in input_rows(value["messages"][-1]["content"])]
                     rows=[dict(id=i,has_issue=n==0,issue_type="错译" if n==0 else "",issue="开门译成了关门" if n==0 else "",
                         suggestion="Open the door" if n==0 else "") for n,i in enumerate(ids)]
                     w.call("submit",packetId=value["packetId"],response={"items":rows})

@@ -140,7 +140,7 @@ async function main(){
       await send(review,'QA_REVIEW_BACKGROUND 审校 review-large.xlsx 并导出','QA background started')
       await completed.nth(previous).waitFor({timeout:45000})
       const calls=requests().slice(offset), batches=calls.filter(r=>r.model==='reviewer')
-      assert.equal(new Set(batches.flatMap(r=>r.reviewIds)).size,79)
+      assert.equal(new Set(batches.flatMap(r=>r.reviewSources)).size,79)
       assert.equal(batches.flatMap(r=>r.reviewIds).length,79)
       assert(batches.length>1)
       const coordinator=calls.filter(r=>r.model==='chat'&&r.runCode)
@@ -162,9 +162,9 @@ async function main(){
       const requests=fs.readFileSync(path.join(directory,'requests.jsonl'),'utf8').trim().split(/\r?\n/).map(JSON.parse)
       assert.equal(requests.filter(r=>r.model==='reviewer').length,1)
       const batches=requests.filter(r=>r.model==='chat'&&r.reviewIds.length)
-      assert.equal(new Set(batches.flatMap(r=>r.reviewIds)).size,79)
+      assert.equal(new Set(batches.flatMap(r=>r.reviewSources)).size,79)
       assert(requests.some(r=>r.toolResult.includes('outputFile')&&r.toolResult.includes('processed: 79')))
-      console.log('Follow mode covered 79 unique IDs in '+batches.length+' direct chat-model batches, with zero further specialist requests; returned counts and Excel in the same tool call.')
+      console.log('Follow mode covered 79 unique sources in '+batches.length+' direct chat-model batches, with zero further specialist requests; returned counts and Excel in the same tool call.')
       return
     }
     if(process.argv[3]==='plugin-repair'){

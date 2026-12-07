@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import httpx
 
+from ..logging_utils import LOGGER_NAME
 from ..models import LLMRequest, ProviderSettings
-from ..providers import ProviderRegistry
+from ..providers import ProviderRegistry, stream_usage_options
 from ..storage import SettingsStore, get_app_paths
 
 
@@ -33,7 +35,7 @@ def get_shared_ai_settings() -> dict[str, Any]:
     ai_review_stage = dict(settings.input_defaults.get("ai_review_stage_settings", {}) or {})
     configured_limit = int(ai_review_stage.get("batch_request_char_limit") or 0)
     if configured_limit <= 0:
-        configured_limit = 1500
+        configured_limit = 3000
     reasoning_effort = str(ai_review_stage.get("reasoning_effort") or "low").strip().lower()
     if reasoning_effort == "max":
         reasoning_effort = "high"
@@ -47,7 +49,7 @@ def get_shared_ai_settings() -> dict[str, Any]:
         "max_concurrency": int(provider.max_concurrency or 6),
         "max_chars_per_request": configured_limit,
         "enable_thinking": True,
-        "max_items_per_request": max(1, int(ai_review_stage.get("max_items_per_request") or 20)),
+        "max_items_per_request": max(1, int(ai_review_stage.get("max_items_per_request") or 30)),
         "workspace_enable_thinking": True,
         "reasoning_effort": reasoning_effort,
         "auto_start_after_inspection": bool(ai_review_stage.get("auto_start_after_inspection", False)),
@@ -82,6 +84,7 @@ def workspace_chat(messages: list[dict[str, str]], on_delta: Any | None = None) 
             await adapter.close()
         if not response.success:
             raise SharedProviderError(response.error or "Workspace Agent 请求失败")
+        _log_workspace_usage(response.response_metadata)
         return str(response.content or "")
 
     return asyncio.run(_run())
@@ -101,6 +104,7 @@ def _workspace_chat_stream(messages: list[dict[str, str]], on_delta: Any) -> str
         "messages": messages,
         "temperature": 0.0,
         "stream": True,
+        **stream_usage_options(provider.base_url),
     }
     payload.update(_thinking_metadata(provider_name, provider, str(settings.get("reasoning_effort") or "low")))
     url = provider.base_url.rstrip("/") + "/chat/completions"
@@ -122,6 +126,7 @@ def _workspace_chat_stream(messages: list[dict[str, str]], on_delta: Any) -> str
                 if "text/event-stream" not in content_type:
                     response.read()
                     data = response.json()
+                    _log_workspace_usage(data)
                     content = _stream_response_content(data)
                     if content:
                         on_delta(content)
@@ -137,6 +142,7 @@ def _workspace_chat_stream(messages: list[dict[str, str]], on_delta: Any) -> str
                         data = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
+                    _log_workspace_usage(data)
                     reasoning = _stream_reasoning_content(data)
                     if reasoning:
                         prefix = "正在思考…\n" if not reasoning_started else ""
@@ -156,6 +162,12 @@ def _workspace_chat_stream(messages: list[dict[str, str]], on_delta: Any) -> str
     if not content.strip():
         raise SharedProviderError("Workspace Agent 返回内容为空")
     return content
+
+
+def _log_workspace_usage(payload: dict) -> None:
+    usage = payload.get("usage")
+    if isinstance(usage, dict) and usage:
+        logging.getLogger(LOGGER_NAME).info("模型用量｜文件识别｜%s", json.dumps(usage))
 
 
 def _stream_delta_content(payload: dict[str, Any]) -> str:

@@ -3232,8 +3232,8 @@ INDEX_HTML = """<!doctype html>
             </div>
             <div class="grid two">
               <label>思考强度<select id="reviewReasoningEffort"><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
-              <label>单包正文预算<input id="reviewAiLimit" type="number" min="200" value="1500" /></label>
-              <label>单包条目上限<input id="reviewMaxItems" type="number" min="1" max="500" value="20" /></label>
+              <label>单包正文预算<input id="reviewAiLimit" type="number" min="200" value="3000" /></label>
+              <label>单包条目上限<input id="reviewMaxItems" type="number" min="1" max="500" value="30" /></label>
               <label class="check-line"><input id="reviewCacheEnabled" type="checkbox" checked /><span>审校缓存</span></label>
               <label class="check-line"><input id="reviewLearningEnabled" type="checkbox" checked /><span>自主学习</span></label>
             </div>
@@ -7670,9 +7670,9 @@ async function loadSettings() {
   $("termReviewReasoningEffort").value = normalizeReasoningEffort(review.reasoning_effort);
   if ($("reviewAiLimit")) {
     const configuredLimit = Number(aiReview.batch_request_char_limit || 0);
-    $("reviewAiLimit").value = configuredLimit > 0 ? configuredLimit : 1500;
+    $("reviewAiLimit").value = configuredLimit > 0 ? configuredLimit : 3000;
   }
-  $("reviewMaxItems").value = aiReview.max_items_per_request || 20;
+  $("reviewMaxItems").value = aiReview.max_items_per_request || 30;
   $("reviewReasoningEffort").value = normalizeReasoningEffort(aiReview.reasoning_effort === "max" ? "high" : aiReview.reasoning_effort);
   $("builtinRegex").checked = nontrans.builtin_regex_enabled !== false;
   $("aiDiscovery").checked = nontrans.ai_discovery_enabled !== false;
@@ -7748,8 +7748,8 @@ async function saveSettings() {
 
 function reviewSettingsPayload() {
   return {
-    ai_review_batch_char_limit: Number($("reviewAiLimit").value || 1500),
-    ai_review_max_items_per_request: Number($("reviewMaxItems").value || 20),
+    ai_review_batch_char_limit: Number($("reviewAiLimit").value || 3000),
+    ai_review_max_items_per_request: Number($("reviewMaxItems").value || 30),
     ai_review_reasoning_effort: $("reviewReasoningEffort").value || "low",
   };
 }

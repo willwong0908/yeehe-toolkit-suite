@@ -41,10 +41,19 @@ if(progress.tasks&&progress.tasks.some(t=>t.status==="completed")){
  console.log(await tools.yeehe_review_export({taskId:id}));
 }
 """
-def review_batch_ids(data):
+def review_rows(data):
     if data.get("tools") or not data.get("messages"):
         return []
-    return list(dict.fromkeys(re.findall(r'"id"\s*:\s*"([a-f0-9]{32})"',str(data["messages"][-1]["content"]))))
+    prompt = str(data["messages"][-1]["content"])
+    for offset in re.finditer(r'\{\s*"items"\s*:', prompt):
+        try:
+            payload, _ = json.JSONDecoder().raw_decode(prompt[offset.start():])
+        except ValueError:
+            continue
+        rows = payload.get("items")
+        if rows and isinstance(rows[0], dict) and "source" in rows[0]:
+            return rows
+    return []
 
 
 def translation_batch_fixture(data):
@@ -132,8 +141,8 @@ console.log(JSON.stringify({task:preview.taskId,total:preview.total,job:job.job,
         return json.dumps({"checked":[r["id"] for r in rows],"decisions":decisions},ensure_ascii=False),None
     if model=="translator":
         return json.dumps({"items":[{"id":1,"translation":"Open from translator","used":[]}]}),None
-    if model=="reviewer" or model=="chat" and review_batch_ids(data):
-        ids = review_batch_ids(data)
+    if model=="reviewer" or model=="chat" and review_rows(data):
+        ids = [row["id"] for row in review_rows(data)]
         if "Open window " in str(messages[-1]["content"]):
             return json.dumps({"items":[{"id":i,"has_issue":False,"issue":"","issue_type":"","suggestion":""} for i in ids]}),None
         return json.dumps({"items":[{"id":i,"has_issue":True,"issue":"Open 和 Close 方向相反","issue_type":"错译","suggestion":"Open"} for i in ids]},ensure_ascii=False),None
@@ -184,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         messages=data.get("messages",[])
         last=next((m for m in reversed(messages) if m["role"]=="tool"),{})
         with (self.server.directory/"requests.jsonl").open("a",encoding="utf8") as events:
-            events.write(json.dumps({"model":data["model"],"path":self.path,"reasoning_effort":data.get("reasoning_effort"),"runCode":any(t.get("function",{}).get("name")=="run_code" for t in data.get("tools",[])),"reviewIds":review_batch_ids(data),"translationRows":len(translation_batch_fixture(data)),"toolResult":str(last.get("content",""))[:1600]},ensure_ascii=False)+"\n")
+            events.write(json.dumps({"model":data["model"],"path":self.path,"reasoning_effort":data.get("reasoning_effort"),"runCode":any(t.get("function",{}).get("name")=="run_code" for t in data.get("tools",[])),"reviewIds":[row["id"] for row in review_rows(data)],"reviewSources":[row["source"] for row in review_rows(data)],"translationRows":len(translation_batch_fixture(data)),"toolResult":str(last.get("content",""))[:1600]},ensure_ascii=False)+"\n")
         if data["model"]=="preprocessor" and self.headers.get("Authorization")!="Bearer local-preprocessor-only":
             self.send_error(403); return
         if data["model"]=="reviewer" and (self.server.directory/"delay-review").is_file():

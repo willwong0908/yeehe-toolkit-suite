@@ -49,7 +49,11 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
 
   function collect(response, allowed, raw) {
     const unique = new Map()
-    for (const row of Array.isArray(response?.items) ? response.items : []) {
+    for (const entry of Array.isArray(response?.items) ? response.items : []) {
+      // A bare integer is an explicit pass only in a compact initial review reply.
+      // Formatter recovery must still supply a verbatim quote for every verdict.
+      const row = raw === undefined && field === 'items' && payload.result_format === 'compact' && Number.isSafeInteger(entry)
+        ? {id:entry,has_issue:false,issue_type:'',issue:'',suggestion:''} : entry
       const key = batchIdKey(row?.id)
       if (row && allowed.has(key)) unique.set(key, unique.has(key) ? null : row)
     }

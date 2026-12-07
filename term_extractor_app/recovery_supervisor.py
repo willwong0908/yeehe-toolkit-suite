@@ -222,7 +222,7 @@ async def retry_llm_with_corrective_prompt(
 
     if not is_terminal_ai_recovery_allowed(failed_response.error_type, failed_response.error):
         return failed_response
-    expected_ids = [
+    expected_ids = request.metadata.get("wire_ids") or [
         str(item.get("id") or "")
         for item in list(request.metadata.get("package") or [])
         if isinstance(item, dict) and str(item.get("id") or "").strip()

@@ -46,6 +46,14 @@ LEGACY_DEFAULT_PROMPT_SIGNATURES = frozenset({
 })
 
 
+def uses_standard_receipt(template: str) -> bool:
+    normalized = template.replace("\r\n", "\n").replace("{term_review}\n\n", "")
+    # v2.2.9's built-in template is still present in projects with edited system prompts.
+    return normalized == DEFAULT_USER_PROMPT.replace("{term_review}\n\n", "") or hashlib.sha256(normalized.encode()).hexdigest() == (
+        "3a5be06ac7406fe2a1565da9ba85693a0485682717214a7f37b143bec159a293"
+    )
+
+
 def _prompt_pair_signature(system_prompt: str, user_prompt: str) -> str:
     # Browsers can save Windows line endings; other whitespace remains exact.
     normalized = [text.replace("\r\n", "\n").replace("\r", "\n") for text in (system_prompt, user_prompt)]

@@ -15,7 +15,7 @@ from .database import dumps_json, get_connection, init_db, loads_json, utc_now
 from .directional_service import enabled_review_types, get_directional_template
 from .forbidden_service import check_forbidden_words, get_forbidden_template, parse_forbidden_words
 from .output_service import generate_review_excel
-from .prompt_service import get_prompt_template
+from .prompt_service import get_prompt_template, uses_standard_receipt
 from .shared_provider import SharedProviderError, followup_chat, get_shared_ai_settings
 from .session_store import emit_event
 from .term_base_service import get_term_base, match_terms
@@ -201,11 +201,12 @@ def create_review_task(
             "prompt_template_name": prompt["name"],
             "system_prompt": prompt["system_prompt"],
             "user_prompt": prompt["user_prompt"],
+            "compact_receipt": uses_standard_receipt(prompt["user_prompt"]),
             "source_language": source_language.strip(),
             "target_language": target_language.strip(),
             "max_chars_per_request": int(settings.get("max_chars_per_request") or 3000),
             "max_concurrency": int(settings.get("max_concurrency") or 8),
-            "max_items_per_request": int(settings.get("max_items_per_request") or 80),
+            "max_items_per_request": int(settings.get("max_items_per_request") or 30),
             "enable_thinking": bool(settings.get("enable_thinking", False)),
             "reasoning_effort": str(settings.get("reasoning_effort") or "low"),
             "session_id": str(session_id or ""),
@@ -652,7 +653,8 @@ def _run_review_task_impl(task_id: str) -> None:
                         "remote_ids": sorted(memoq_ids),
                         "remote_revision": config.get('memoq_revision', ''),
                         "term_instruction": TERM_REVIEW_INSTRUCTION,
-                        "reasoning_effort": config.get("reasoning_effort", "low")}),
+                        "reasoning_effort": config.get("reasoning_effort", "low"),
+                        **({"receipt_protocol": "compact-v1"} if config.get("compact_receipt") else {})}),
         )
         directional_signature = _directional_signature(config)
         enable_thinking = bool(config.get("enable_thinking", False))
@@ -801,7 +803,7 @@ async def _run_review_packages(
     for index, package in enumerate(packages, start=1):
         payload = _build_request_payload(package, config)
         package_term_pairs = list(payload.get("term_pairs") or [])
-        batch_json = json.dumps(payload, ensure_ascii=False)
+        batch_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         user_prompt = _build_user_prompt(
             config,
             batch_json,
@@ -814,6 +816,7 @@ async def _run_review_packages(
             "package_index": index,
             "package": package,
             "batch_json": batch_json,
+            "wire_ids": [entry["id"] for entry in payload["items"]],
         }
         if "deepseek" in f"{provider_name} {provider_settings.base_url}".lower():
             metadata["stream_phase_callback"] = lambda phase, package_index=index: on_stream_phase(
@@ -986,15 +989,35 @@ async def _run_review_packages(
                 request=request,
             ),
         )
+        async def send_metered(call, attempt=1):
+            reply = await original_send_prompt(call, attempt=attempt)
+            usage = reply.response_metadata.get("usage")
+            if usage:
+                phase = "查证" if call is not request else ("重试" if attempt > 1 or request.metadata.get("terminal_ai_recovery") else "初审")
+                _add_log(task_id, "debug", f"模型用量｜{phase}｜包 {package_index}｜" + json.dumps(usage, ensure_ascii=False))
+            return reply
+
         try:
             try:
-                response = await asyncio.wait_for(original_send_prompt(request, attempt=attempt), call_timeout)
+                response = await asyncio.wait_for(send_metered(request, attempt=attempt), call_timeout)
             except asyncio.TimeoutError:
                 return LLMResponse(request.task_id, request.task_type, '', provider_name, model,
                                    call_timeout * 1000, attempt, False, '初审超时', 'timeout', True)
+            if response.success and config.get("compact_receipt"):
+                try:
+                    parsed = _parse_json_object(response.content)
+                    expanded = _expand_compact_receipt(parsed, request.metadata["package"])
+                    _validate_response_items(expanded, request.metadata["package"], config)
+                except (ValueError, ReviewTaskError) as exc:
+                    response.success = False
+                    response.error_type = "response_validation"
+                    response.error = str(exc)
+                    response.retryable = True
+                else:
+                    response.content = json.dumps(expanded, ensure_ascii=False)
             if config.get('evidence_enabled') and response.success:
                 response = await verify_response(
-                    request, response, index=evidence_index, send=original_send_prompt,
+                    request, response, index=evidence_index, send=send_metered,
                     config=config, parse=_parse_json_object, validate=_validate_response_items,
                     log=lambda message: _add_log(task_id, 'info', message),
                     timeout_seconds=call_timeout,
@@ -1391,7 +1414,40 @@ def _build_request_payload(
     target_language = str(config.get("target_language") or "").strip()
     if source_language or target_language:
         payload["language"] = {"source": source_language, "target": target_language}
+    if config.get("compact_receipt"):
+        payload["result_format"] = "compact"
+        payload["language_instruction"] = "各行继承包级语向，行内 language 优先；auto 按实际文本判断。"
+        for index, entry in enumerate(payload["items"], 1):
+            entry["id"] = index
+            if entry.get("language") == payload.get("language"):
+                del entry["language"]
     return payload
+
+
+def _expand_compact_receipt(parsed: dict, package: list[dict]) -> dict:
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+        raise ReviewTaskError("审校回执缺少 items 数组")
+
+    def original_id(value):
+        if type(value) not in (str, int) or str(value) not in ids:
+            raise ReviewTaskError("审校回执含未知批内编号")
+        return ids[str(value)]
+
+    ids = {str(i): item["id"] for i, item in enumerate(package, 1)}
+    expanded = []
+    for row in parsed["items"]:
+        if type(row) is int:
+            expanded.append({"id": original_id(row), "has_issue": False, "issue_type": "", "issue": "", "suggestion": ""})
+        elif isinstance(row, dict):
+            expanded.append({**row, "id": original_id(row.get("id"))})
+        else:
+            raise ReviewTaskError("每项必须是通过编号或完整审校判定")
+    questions = parsed.get("context_requests", [])
+    if not isinstance(questions, list) or any(not isinstance(q, dict) for q in questions):
+        raise ReviewTaskError("context_requests 必须为查证请求数组")
+    return {**parsed, "items": expanded, "context_requests": [
+        {**q, "item_id": original_id(q.get("item_id"))} for q in questions
+    ]}
 
 
 def _item_language(item: dict[str, Any], config: dict[str, Any], side: str) -> str:
@@ -1439,23 +1495,36 @@ def _build_user_prompt(
         source_language = ""
     if target_language.lower() == "auto":
         target_language = ""
-    if not source_language and target_language:
+    if config.get("compact_receipt") and str(config.get("source_language") or "").lower() == "auto":
+        prefixes.append("原文语种按实际文本判断。")
+    elif not source_language and target_language:
         prefixes.append(f"以下是{target_language}译文；本次没有原文，请仅检查译文本身的语言、格式、术语和表达问题。")
     elif source_language or target_language:
         prefixes.append(f"以下是 {source_language or '未指定语种'} 原文和 {target_language or '未指定语种'} 译文。")
-    if has_info:
+    if has_info and not config.get("compact_receipt"):
         prefixes.append(
             "如果 item 包含 info 字段，请把 info 作为参考信息。"
             "info 中 category 是信息类别，value 是信息内容；没有 info 的条目不要假设存在参考信息。"
         )
     term_instruction = TERM_REVIEW_INSTRUCTION if has_term_pairs else ""
     template = str(config["user_prompt"])
+    if config.get("compact_receipt"):
+        # The two shipped templates share these wire-format clauses. Preserve all review criteria.
+        start = template.index("1. 返回格式")
+        end = template.index("4. 如果有问题", start)
+        template = template[:start] + (
+            '返回 {"items":[...]}，每个输入编号必须恰好出现一次。通过项直接写数字编号；'
+            '不通过项返回含 id、has_issue:true、issue_type、issue、suggestion 的对象。'
+            '通过项需附 rule_refs 时返回完整对象，has_issue:false，三个文本字段为空。\n'
+        ) + template[end:]
     had_placeholder = TERM_REVIEW_PLACEHOLDER in template
     template = template.replace(TERM_REVIEW_PLACEHOLDER, term_instruction)
     prompt = template.replace("{text}", text)
     if term_instruction and not had_placeholder:
         prefixes.append(term_instruction)
-    if config.get('evidence_enabled'):
+    if config.get('evidence_enabled') and config.get("compact_receipt"):
+        prompt += '\n疑点按系统约定返回 context_requests，item_id 使用同一批的编号。'
+    elif config.get('evidence_enabled'):
         prompt += ('\n\n本工具的返回协议：保留上面的完整 items，同时在顶层返回 context_requests 数组；'
                    '无疑点时为 []。有需要核实的用途、项目惯例或标签展开时，按系统定义填写具体请求，'
                    '这属于JSON结构字段，不是额外解释。返回结构为 {"items":[...],"context_requests":[...]}。')
