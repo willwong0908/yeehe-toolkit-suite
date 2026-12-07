@@ -11,11 +11,26 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-from .server import create_app,digest,send_alert
+from .server import create_app,digest,send_alert,specialist_payload
+from .catalog import DEFAULT_BASE
 from .ledger import Ledger,price,today
 
 
 class RelayTests(unittest.IsolatedAsyncioTestCase):
+    def test_gemini_specialist_output_budget(self):
+        route = {"base": DEFAULT_BASE}
+        for purpose in ("translation", "review"):
+            body = {"model": "gemini-3.8-flash", "purpose": purpose, "messages": []}
+            with self.subTest(purpose=purpose):
+                payload = specialist_payload(body, route)
+                self.assertEqual(payload, {"model": body["model"], "messages": [], "max_tokens": 32768})
+                self.assertEqual(specialist_payload({**body, "max_tokens": 512}, route)["max_tokens"], 512)
+                alias = specialist_payload({**body, "max_completion_tokens": 16384}, route)
+                self.assertEqual(alias["max_tokens"], 16384)
+                self.assertNotIn("max_completion_tokens", alias)
+                self.assertNotIn("max_tokens", specialist_payload(body, {"base": "https://other.example/v1"}))
+                self.assertNotIn("max_tokens", specialist_payload({**body, "model": "other"}, route))
+
     async def test_auth_dispatch_budget_and_outbox(self):
         with tempfile.TemporaryDirectory() as tmp:
             master="f"*40
