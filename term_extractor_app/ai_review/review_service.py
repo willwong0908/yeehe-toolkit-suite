@@ -653,7 +653,8 @@ def _run_review_task_impl(task_id: str) -> None:
                         "remote_ids": sorted(memoq_ids),
                         "remote_revision": config.get('memoq_revision', ''),
                         "term_instruction": TERM_REVIEW_INSTRUCTION,
-                        "reasoning_effort": config.get("reasoning_effort", "low")}),
+                        "reasoning_effort": config.get("reasoning_effort", "low"),
+                        **({"receipt_protocol": "compact-v1"} if config.get("compact_receipt") else {})}),
         )
         directional_signature = _directional_signature(config)
         enable_thinking = bool(config.get("enable_thinking", False))
@@ -1611,9 +1612,7 @@ def _effective_system_prompt(config: dict[str, Any]) -> str:
     prompt = memory_prompt(config.get("memory_snapshot", {})) + config["system_prompt"]
     if config.get('review_requirements'):
         prompt += '\n\n用户本次明确审校要求（优先于学习规范）：\n' + str(config['review_requirements'])
-    if config.get('evidence_enabled') and config.get("compact_receipt"):
-        prompt += '\n疑点按系统约定返回 context_requests，item_id 使用同一批的编号。'
-    elif config.get('evidence_enabled'):
+    if config.get('evidence_enabled'):
         prompt += '\n\n' + EVIDENCE_INSTRUCTION
     return prompt
 

@@ -6,7 +6,8 @@ import httpx
 import pytest
 
 from term_extractor_app.ai_review import review_service as review
-from term_extractor_app.ai_review.prompt_service import DEFAULT_USER_PROMPT, uses_standard_receipt
+from term_extractor_app.ai_review.evidence_service import EVIDENCE_INSTRUCTION
+from term_extractor_app.ai_review.prompt_service import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT, uses_standard_receipt
 from term_extractor_app.models import LLMRequest, ProviderSettings
 from term_extractor_app.providers import OpenAICompatibleAdapter, stream_usage_options
 
@@ -75,3 +76,14 @@ def test_settings_upgrade_preserves_individual_batch_limits(stage,expected):
     merged = SettingsStore._merge_missing_defaults(None,settings)
     actual = merged.input_defaults["ai_review_stage_settings"]
     assert (actual["batch_request_char_limit"],actual["max_items_per_request"]) == expected
+
+
+def test_compact_receipt_keeps_evidence_schema_and_review_boundaries():
+    config = {**cfg, "system_prompt": DEFAULT_SYSTEM_PROMPT}
+    system = review._effective_system_prompt(config)
+    request = review._build_user_prompt(config, json.dumps(review._build_request_payload(rows, config)),
+                                        has_info=False)
+    assert EVIDENCE_INSTRUCTION in system
+    assert 'requires_project_term=true' in system
+    assert '通过项直接写数字编号' in request
+    assert 'item_id 使用同一批的编号' in request
