@@ -91,6 +91,15 @@ async def forward_auto(body, account, client, ledger, routing, stopped=None):
             raise asyncio.CancelledError()
         if not routing.key("deepseek"):
             raise
+        # DeepSeek Pro cannot interpret images. Do not silently answer without
+        # the attachment or select a different paid model than configured.
+        if settings["deepseek"] != "deepseek-flash" and any(
+            isinstance(message, dict) and isinstance(message.get("content"), list)
+            and any(isinstance(part, dict) and part.get("type") == "image_url"
+                    for part in message["content"])
+            for message in body["messages"]
+        ):
+            raise HTTPException(503, "Auto 暂无法处理图片：方舟不可用，当前备用模型不支持图片。请稍后重试。")
     return await forward_provider("deepseek", settings, body, account, client, ledger, routing, stopped)
 
 

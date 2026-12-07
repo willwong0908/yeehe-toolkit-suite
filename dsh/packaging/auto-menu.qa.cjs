@@ -9,8 +9,9 @@ async function main() {
   const modules = path.resolve(process.argv[2], 'node_modules')
   const vendor = '@deepseek-ai/dsh-llm-pi-ai/lib/index.js'
   const bundled = path.join(process.resourcesPath, 'app.asar/dsh/node_modules', vendor)
-  const installed = path.join(modules, vendor)
-  assert.deepEqual(fs.readFileSync(installed), fs.readFileSync(bundled))
+  const installed = [path.join(modules, vendor), path.join(modules, '@yeehe/node_modules', vendor)].filter(file => fs.existsSync(file))
+  assert.ok(installed.length, 'Expected the desktop profile to have the native adapter')
+  for (const file of installed) assert.deepEqual(fs.readFileSync(file), fs.readFileSync(bundled))
   const {apply} = await import(pathToFileURL(bundled))
   let raw = {}
   let adapter, routes, directory
@@ -31,7 +32,9 @@ async function main() {
   delete process.env.YEEHE_COMPANY_SESSION
   apply(ctx, {providers: {get: () => raw}})
   assert.deepEqual(routes, ['yeehe-auto'])
-  assert.deepEqual((await adapter.listModels('yeehe-auto')).map(model => model.id), ['auto'])
+  const models = await adapter.listModels('yeehe-auto')
+  assert.deepEqual(models.map(model => model.id), ['auto'])
+  assert.deepEqual(models[0].inputModalities, ['text', 'image'])
   const credentials = {resolve: async () => undefined}
   ctx.get = name => name === 'credentials' ? credentials : undefined
   const selection = {provider: 'yeehe-auto', model: 'auto'}
@@ -47,7 +50,9 @@ async function main() {
   assert.deepEqual([...routes].sort(), ['qa-user', 'yeehe-auto'])
   assert.equal(directory.some(entry => entry.provider === 'yeehe-auto'), false)
   assert.equal((await adapter.prepareCall('qa-user', 'custom')).model.id, 'custom')
-  assert.equal((await adapter.prepareCall('yeehe-auto', 'auto')).model.id, 'auto')
+  const auto = (await adapter.prepareCall('yeehe-auto', 'auto')).model
+  assert.equal(auto.id, 'auto')
+  assert.deepEqual(auto.inputModalities, ['text', 'image'])
   // The standalone Electron process lacks the desktop's Cordis peer resolver.
   require('node:module').registerHooks({resolve(specifier, context, next) {
     if (specifier === '@deepseek-ai/dsh-credentials') {
