@@ -109,9 +109,8 @@ def create_app():
     if not feishu["FEISHU_OWNER_OPEN_ID"].startswith("ou_"):
         raise ValueError("需要配置负责人的飞书 open_id")
     db = Ledger(os.environ["RELAY_DB"])
-    registry = Catalog(db, PROVIDERS, cfg["rates"])
-
     routing = Routing(db, master)
+    registry = Catalog(db, PROVIDERS, cfg["rates"], routing=routing)
     directory = StaffAdmin(db, master, cfg["users"])
     sheet = StaffSheet(os.environ.get("RELAY_STAFF_SHEET"), feishu)
 
@@ -310,8 +309,9 @@ def create_app():
         route=registry.get(model)
         if not route or not route[purpose] or not route["rate"] or not route["key"]:
             raise HTTPException(403,"该模型已停用或未配置费率")
+        data["model"] = route.get("upstream_model", model)
         try:
-            rid=db.begin(account["id"],account["name"],model,purpose,today(),rid)
+            rid=db.begin(account["id"],account["name"],data["model"],purpose,today(),rid)
         except FileExistsError as exc:
             raise HTTPException(409,str(exc))
         except OverflowError as exc:
@@ -328,7 +328,7 @@ def create_app():
                 raise HTTPException(502,"上游请求状态待核对 "+rid)
             if not resp.is_success:
                 # A timeout or server failure can follow a billed completion.
-                if resp.status_code in (400,401,403,404,422,429):
+                if resp.status_code in (400,401,402,403,404,422,429):
                     db.settle(rid,0,0,"rejected")
                 raise HTTPException(502,f"模型服务返回 {resp.status_code}（{rid}）")
             try:
@@ -340,6 +340,8 @@ def create_app():
         except BaseException:
             db.await_receipt(rid)
             raise
+        if model != data["model"]:
+            result["model"] = model
         return result
 
     return app

@@ -1,11 +1,11 @@
-"""Beijing-time Auto routing and server-only provider configuration."""
+"""Primary/fallback Auto routing and server-only provider configuration."""
 import base64
 import hashlib
 import hmac
 import json
 import os
 import re
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -22,8 +22,11 @@ HOLIDAYS = """2026-01-01..2026-01-03 2026-02-15..2026-02-23 2026-04-04..2026-04-
 2026-05-01..2026-05-05 2026-06-19..2026-06-21 2026-09-25..2026-09-27 2026-10-01..2026-10-07
 2027-01-01..2027-01-03 2027-02-05..2027-02-13 2027-04-03..2027-04-05
 2027-05-01..2027-05-05 2027-06-09 2027-09-15 2027-10-01..2027-10-07"""
-DEFAULTS = {"peak":"ark", "offpeak":"deepseek", "ark":"ark-code-latest", "deepseek":"deepseek-v4-pro",
-            "holidays":HOLIDAYS}
+DEFAULTS = {"ark":"ark-code-latest", "deepseek":"deepseek-v4-pro"}
+SPECIALIST_MODELS = ("doubao-seed-2.0-mini", "deepseek", "kimi-k3.1-pro", "glm-5.3-flash")
+DEEPSEEK_PEAK_MODEL = "deepseek-v4.1-flash-economy"
+DEEPSEEK_OFFPEAK_MODEL = "deepseek-flash"
+PLAN_RATE = dict(input=0, output=0, cache_read=0, cache_write=0)
 # DeepSeek prices in CNY per million tokens in the off-peak window.
 RATES = {"deepseek-v4-pro":(0.15, 4.5, 13.5), "deepseek-flash":(0.02, 1, 4)}
 
@@ -49,9 +52,20 @@ def holiday_ranges(value):
 def period(at, holidays):
     local = at.astimezone(BEIJING)
     if local.weekday() < 5 and (9 <= local.hour < 12 or 14 <= local.hour < 18):
-        if not any(a <= local.date() <= b for a, b in holiday_ranges(holidays)):
+        try:
+            ranges = holiday_ranges(holidays)
+        except ValueError:
+            ranges = holiday_ranges(HOLIDAYS)
+        if not any(a <= local.date() <= b for a, b in ranges):
             return "peak"
     return "offpeak"
+
+
+def native_rate(model, slot):
+    read, normal, output = RATES[model]
+    multiplier = 2 if slot == "peak" else 1
+    return dict(input=normal*multiplier, output=output*multiplier,
+                cache_read=read*multiplier, cache_write=normal*multiplier)
 
 
 class Routing:
@@ -65,7 +79,9 @@ class Routing:
     def settings(self):
         with self.db() as c:
             row = c.execute("SELECT settings FROM auto_config WHERE id=1").fetchone()
-        return {**DEFAULTS, **(json.loads(row[0]) if row else {})}
+        stored = json.loads(row[0]) if row else {}
+        return {**{p:stored.get(p, model) for p,model in DEFAULTS.items()},
+                "holidays":stored.get("holidays", HOLIDAYS)}
 
     def key(self, provider):
         with self.db() as c:
@@ -83,8 +99,7 @@ class Routing:
 
     def describe(self):
         cfg = self.settings()
-        slot = period(datetime.now(BEIJING), cfg["holidays"])
-        return {**cfg, "period":slot, "active":cfg[slot], "providers":{
+        return {**cfg, "primary":"ark", "fallback":"deepseek", "providers":{
             p:{"label":v[0], "base":v[1], "models":v[2], "configured":bool(self.key(p))}
             for p,v in PROVIDERS.items()}}
 
@@ -92,16 +107,13 @@ class Routing:
         if not isinstance(body, dict) or any(not isinstance(body.get(k), str) for k in DEFAULTS):
             raise HTTPException(400, "缺少路由设置")
         cfg = {k:body[k] for k in DEFAULTS}
-        if any(cfg[s] not in PROVIDERS for s in ("peak", "offpeak")) or any(cfg[p] not in v[2] for p,v in PROVIDERS.items()):
-            raise HTTPException(400, "无效的时段或模型")
+        if any(cfg[p] not in v[2] for p,v in PROVIDERS.items()):
+            raise HTTPException(400, "无效的上游模型")
         keys = body.get("keys", {})
         if not isinstance(keys, dict) or any(p not in PROVIDERS or not isinstance(k,str)
                 or not re.fullmatch(r"[!-~]{8,512}", k) for p,k in keys.items()):
             raise HTTPException(400, "无效的上游 Key")
-        try:
-            holiday_ranges(cfg["holidays"])
-        except ValueError as e:
-            raise HTTPException(400, str(e)) from e
+        cfg["holidays"] = self.settings()["holidays"]
         with self.db() as c:
             c.execute("INSERT OR REPLACE INTO auto_config VALUES(1,?)", (json.dumps(cfg),))
             for p,k in keys.items():

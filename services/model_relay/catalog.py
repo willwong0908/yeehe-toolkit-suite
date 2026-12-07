@@ -4,11 +4,17 @@ import math
 import os
 import time
 import uuid
+from datetime import datetime
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
 
+from .auto_routing import (DEEPSEEK_OFFPEAK_MODEL, DEEPSEEK_PEAK_MODEL, PLAN_RATE,
+                           PROVIDERS, SPECIALIST_MODELS, native_rate, period)
+from .ledger import BEIJING
+
+ARK_SOURCE = "ARK_PLAN"
 DEFAULT_BASE = "https://api-slb.rayinai.com/v1"
 
 
@@ -26,8 +32,9 @@ def base_url(value):
 
 
 class Catalog:
-    def __init__(self, db, defaults, rates):
+    def __init__(self, db, defaults, rates, *, routing=None):
         self.db, self.defaults, self.rates = db, defaults, rates
+        self.routing = routing
         self.drafts = {}
         with db.db() as c:
             c.executescript("""
@@ -41,14 +48,33 @@ class Catalog:
                         if group == source:
                             c.execute("INSERT OR IGNORE INTO routes VALUES(?,?,?)",(m,source,None))
 
+            if routing is not None:
+                c.execute("INSERT OR IGNORE INTO sources(id,base) VALUES(?,?)",(ARK_SOURCE, PROVIDERS["ark"][1]))
+                for model in SPECIALIST_MODELS:
+                    added = c.execute("INSERT OR IGNORE INTO routes VALUES(?,?,NULL)",(model,ARK_SOURCE)).rowcount
+                    if added:
+                        c.execute("INSERT OR IGNORE INTO switches VALUES(?,1,1)",(model,))
+
     def sources(self):
         with self.db.db() as c:
             return [dict(id=r["id"],base=r["base"],label=r["id"] if r["id"] in self.defaults.values() else "Key · "+r["suffix"])
-                    for r in c.execute("SELECT id,base,substr(secret,-4) AS suffix FROM sources ORDER BY rowid")]
+                    for r in c.execute("SELECT id,base,substr(secret,-4) AS suffix FROM sources WHERE id<>? ORDER BY rowid",(ARK_SOURCE,))]
 
     def route(self, row):
         if row is None:
             return None
+        if row["source"] == ARK_SOURCE:
+            provider, upstream, rate = "ark", row["model"], PLAN_RATE
+            if upstream == "deepseek":
+                slot = period(datetime.now(BEIJING), self.routing.settings()["holidays"])
+                if slot == "peak":
+                    upstream = DEEPSEEK_PEAK_MODEL
+                else:
+                    provider, upstream = "deepseek", DEEPSEEK_OFFPEAK_MODEL
+                    rate = native_rate(upstream, slot)
+            return dict(id=row["model"], upstream_model=upstream, source=ARK_SOURCE,
+                        base=PROVIDERS[provider][1], key=self.routing.key(provider), rate=rate,
+                        translation=bool(row["translation"]), review=bool(row["review"]))
         key = row["secret"] or os.getenv("RAYIN_"+row["source"]+"_KEY","")
         rate = json.loads(row["rate"]) if row["rate"] else self.rates.get(row["model"]) if row["base"] == DEFAULT_BASE else None
         return dict(id=row["model"],source=row["source"],base=row["base"],key=key,rate=rate,
@@ -74,6 +100,8 @@ class Catalog:
         base = base_url(body.get("base",DEFAULT_BASE))
         with self.db.db() as c:
             old = c.execute("SELECT * FROM sources WHERE id=?",(sid,)).fetchone()
+        if sid == ARK_SOURCE:
+            raise HTTPException(400,"方舟套餐凭据在 Auto 路由中配置")
         if sid and not old:
             raise HTTPException(404,"模型来源不存在")
         key = body.get("key") or ""

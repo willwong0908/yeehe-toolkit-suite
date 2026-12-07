@@ -8,7 +8,7 @@ import httpx
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .auto_routing import PROVIDERS, RATES, period
+from .auto_routing import PLAN_RATE, PROVIDERS, native_rate, period
 from .ledger import BEIJING, price
 
 
@@ -69,13 +69,37 @@ class AutoStream(StreamingResponse):
         self.finish = finish
 
 
+class ProviderUnavailable(HTTPException):
+    """The primary could not serve this request before delivering output."""
+
+
+def unavailable(status, error):
+    code = error.get("code") if isinstance(error, dict) else None
+    return status in (401, 402, 429, 502, 503, 504) or code in (
+        "AccountOverdueError", "OperationDenied.ServiceOverdue", "QuotaExceeded",
+        "QuotaExceeded.AgentPlanQuotaExceeded", "SetLimitExceeded", "NoAvailableService",
+        "ServerOverloaded", "ModelLoading", "ServiceConnectionRefused", "InternalServiceError",
+    )
+
+
 async def forward_auto(body, account, client, ledger, routing, stopped=None):
+    settings = routing.settings()
+    try:
+        return await forward_provider("ark", settings, body, account, client, ledger, routing, stopped)
+    except ProviderUnavailable:
+        if stopped is not None and stopped.is_set():
+            raise asyncio.CancelledError()
+        if not routing.key("deepseek"):
+            raise
+    return await forward_provider("deepseek", settings, body, account, client, ledger, routing, stopped)
+
+
+async def forward_provider(provider, settings, body, account, client, ledger, routing, stopped):
     upstream = None
     handed_to_stream = False
     rid = None
     usage = None
     finished = False
-    provider = None
     upstream_id = None
 
     def receipt(data):
@@ -108,10 +132,7 @@ async def forward_auto(body, account, client, ledger, routing, stopped=None):
                 elif rid and (usage or provider == "ark"):
                     amount = tokens = 0
                     if usage:
-                        normalized = dict(usage)
-                        if "prompt_cache_hit_tokens" in usage:
-                            normalized["prompt_tokens_details"] = {"cached_tokens": usage["prompt_cache_hit_tokens"]}
-                        tokens, amount = price(normalized, rates)
+                        tokens, amount = price(usage, rates)
                     ledger.settle(rid, tokens, amount, "done" if finished else "interrupted",
                                   latency_ms=round((time.monotonic()-started)*1000) if finished else None,
                                   queue_ms=0)
@@ -124,23 +145,18 @@ async def forward_auto(body, account, client, ledger, routing, stopped=None):
 
     try:
         now = datetime.now(BEIJING)
-        settings = routing.settings()
-        slot = period(now, settings["holidays"])
-        provider = settings[slot]
         label, base, _, _ = PROVIDERS[provider]
         model = settings[provider]
         key = routing.key(provider)
         if not key:
-            raise HTTPException(503, f"公司 Auto 当前时段的{label}共享 Key 尚未配置")
-        read, normal, output = RATES[model] if provider == "deepseek" else (0, 0, 0)
-        mult = 2 if slot == "peak" else 1
-        rates = {"input":normal*mult, "output":output*mult, "cache_read":read*mult,"cache_write":normal*mult}
+            raise ProviderUnavailable(503, f"{label}共享 Key 尚未配置")
+        rates = native_rate(model, period(now, settings["holidays"])) if provider == "deepseek" else PLAN_RATE
         body = {**body, "model":model}
         if provider == "deepseek":
             if "max_completion_tokens" in body:
                 body.setdefault("max_tokens",body.pop("max_completion_tokens"))
             # An Ark turn or a native tool adapter may lack DeepSeek reasoning history.
-            # Preserve tool IDs and messages when crossing a tariff boundary.
+            # Preserve tool IDs and messages when falling back to DeepSeek.
             if body.get("tools") and any(isinstance(m,dict) and m.get("role")=="assistant"
                     and not isinstance(m.get("reasoning_content"),str) for m in body["messages"]):
                 body["thinking"] = {"type":"disabled"}
@@ -158,34 +174,81 @@ async def forward_auto(body, account, client, ledger, routing, stopped=None):
         request = client.build_request("POST",base+"/chat/completions",json=body,
                       headers={"Authorization":"Bearer "+key, "Accept-Encoding":"identity"})
         started = time.monotonic()
-        upstream = await client.send(request,stream=True,follow_redirects=False)
-        if not upstream.is_success:
-            code = upstream.status_code
-            if code in (400,401,403,404,422,429) or 300 <= code < 400:
+        try:
+            upstream = await client.send(request,stream=True,follow_redirects=False)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            ledger.settle(rid,0,0,"rejected")
+            rid = None
+            raise ProviderUnavailable(502, f"{label}连接失败") from exc
+
+        def upstream_error(status, error):
+            nonlocal rid
+            retryable = unavailable(status, error)
+            if status in (400,401,402,403,404,422,429) or 300 <= status < 400 or provider == "ark":
                 ledger.settle(rid,0,0,"rejected")
-            raise HTTPException(code if code in (400,422,429) else 502, f"Auto 上游请求失败（HTTP {code}）")
+                rid = None
+            exc = ProviderUnavailable if retryable else HTTPException
+            raise exc(status if status in (400,422,429) else 502, f"{label}请求失败（HTTP {status}）")
+
+        if not upstream.is_success:
+            error = None
+            # Some Ark account errors (e.g. overdue) share HTTP 403 with content rejection.
+            if upstream.status_code in (400,403,500):
+                try:
+                    doc = json.loads(await upstream.aread())
+                    error = doc.get("error") if isinstance(doc,dict) else None
+                except ValueError:
+                    pass
+            upstream_error(upstream.status_code, error)
         mime = upstream.headers.get("content-type","").partition(";")[0].strip().lower()
         if not body.get("stream"):
             if mime != "application/json":
                 raise HTTPException(502,"Auto 上游响应格式异常")
-            data = receipt(json.loads(await upstream.aread()))
+            doc = json.loads(await upstream.aread())
+            if isinstance(doc,dict) and doc.get("error"):
+                upstream_error(400, doc["error"])
+            data = receipt(doc)
             finished = True
             return JSONResponse(data,headers={"Cache-Control":"no-store"})
+        if mime == "application/json":
+            doc = json.loads(await upstream.aread())
+            if isinstance(doc,dict) and doc.get("error"):
+                upstream_error(400, doc["error"])
         if mime != "text/event-stream":
             raise HTTPException(502,"Auto 上游流式响应格式异常")
 
         async def events():
             nonlocal finished
+            emitted = False
             async for line in upstream.aiter_lines():
-                if line.startswith("data:"):
-                    payload = line[5:].strip()
+                if line.startswith("data:") and (payload := line[5:].strip()):
                     if payload == "[DONE]":
                         finished = True
-                    elif payload:
-                        line = "data: "+json.dumps(receipt(json.loads(payload)),ensure_ascii=False,separators=(",",":"))
-                yield line+"\n"
+                    else:
+                        doc = json.loads(payload)
+                        if isinstance(doc,dict) and doc.get("error"):
+                            if not emitted:
+                                upstream_error(400, doc["error"])
+                            yield 'data: {"error":{"message":"Auto 上游流中断"}}\n\n'
+                            return
+                        line = "data: "+json.dumps(receipt(doc),ensure_ascii=False,separators=(",",":"))
+                    emitted = True
+                if emitted:
+                    yield line+"\n"
 
-        response = AutoStream(events(), finish)
+        # Inspect the first model event before committing response headers.
+        # Tool calls and text already sent must never replay against a second provider.
+        chunks = events()
+        first = await anext(chunks, None)
+        if first is None:
+            raise HTTPException(502, "Auto 上游未返回流式数据")
+
+        async def with_first():
+            yield first
+            async for line in chunks:
+                yield line
+
+        response = AutoStream(with_first(), finish)
         handed_to_stream = True
         return response
     except httpx.RequestError as exc:
