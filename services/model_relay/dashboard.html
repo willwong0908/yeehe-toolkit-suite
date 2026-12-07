@@ -75,7 +75,7 @@
   <section id="models" hidden>
     <article><div class="bar"><h2>Agent Auto 路由</h2><button id="auto-edit" disabled class="reload">配置路由</button></div>
     <div id="route-list" class="route-list"></div>
-    <small>按北京时间切换。翻译和审校选择「跟随对话模型」时沿用 Agent 的选择。</small></article>
+    <small>翻译和审校选择「跟随对话模型」时使用同一路由。</small></article>
     <article><div class="bar"><h2>模型来源</h2><button id="add-key" class="reload">配置来源 / 添加 Key</button></div>
     <div id="editor" hidden><div class="fields"><label>来源<select id="source"></select></label><label>兼容接口基站<input type="url" id="base"></label><label>API Key<input type="password" autocomplete="off" id="source-key"></label></div>
     <button id="pull" class="reload">拉取模型</button><p class="note" id="source-info" role="status"></p>
@@ -99,9 +99,7 @@
   <div class="actions"><button type="button" class="reload" data-dismiss>取消</button><button type="submit" class="reload danger">确认删除</button></div></form></dialog>
 <dialog id="route-dialog" aria-labelledby="route-heading"><form id="route-form">
   <h2 id="route-heading">配置 Auto 路由</h2>
-  <div class="fields"><label>高峰时段<select id="r-peak"></select></label><label>空闲时段<select id="r-offpeak"></select></label></div>
   <div id="route-credentials"></div>
-  <details><summary>节假日安排（北京时间）</summary><label>每项填写日期或日期范围，以空格或换行分隔<textarea id="r-holidays" required></textarea></label></details>
   <p role="alert" class="error"></p><div class="actions"><button type="button" class="reload" data-dismiss>取消</button><button type="submit" class="reload primary">保存路由</button></div>
 </form></dialog>
 <script>
@@ -269,13 +267,13 @@ function showAuto(cfg){
   autoConfig=cfg; el('auto-edit').disabled=!cfg;
   const list=el('route-list');list.replaceChildren();
   if(!cfg)return;
-  for(const slot of ['peak','offpeak']){
-    const provider=cfg.providers[cfg[slot]], active=cfg.period===slot;
+  for(const [role,label] of [['primary','首选'],['fallback','故障回退']]){
+    const id=cfg[role], provider=cfg.providers[id];
     const box=document.createElement('div'), title=document.createElement('small'), model=document.createElement('strong'), desc=document.createElement('small');
-    box.classList.toggle('current',active);
-    title.textContent=(slot==='peak'?'高峰':'空闲')+(active?' · 当前时段':'');
-    model.textContent=provider.label+' / '+cfg[cfg[slot]]+(provider.configured?'':' · 待配置 Key');
-    desc.textContent=slot==='peak'?'周一至周五 09:00–12:00、14:00–18:00':'其余时段、周末及节假日';
+    box.classList.toggle('current',role==='primary');
+    title.textContent=label;
+    model.textContent=provider.label+' / '+cfg[id]+(provider.configured?'':' · 待配置 Key');
+    desc.textContent=role==='primary'?'每次请求优先使用方舟 Auto':'方舟额度耗尽、欠费或服务不可用时接手';
     box.append(title,model,desc);list.append(box);
   }
 }
@@ -284,21 +282,16 @@ function labelField(text,input){
 }
 el('auto-edit').onclick=()=>{
   const cfg=autoConfig;
-  for(const slot of ['peak','offpeak']){
-    const select=el('r-'+slot);select.replaceChildren();
-    for(const [id,p] of Object.entries(cfg.providers))select.add(new Option(p.label,id));
-    select.value=cfg[slot];
-  }
   const fields=el('route-credentials');fields.replaceChildren();
   for(const [id,p] of Object.entries(cfg.providers)){
     const title=document.createElement('h3'), row=document.createElement('div'),model=document.createElement('select'),key=document.createElement('input');
-    title.textContent=p.label;const base=document.createElement('small');base.textContent=p.base;
+    title.textContent=(id===cfg.primary?'首选 · ':'故障回退 · ')+p.label;const base=document.createElement('small');base.textContent=p.base;
     row.className='fields';model.id='r-model-'+id;key.id='r-key-'+id;
     for(const m of p.models)model.add(new Option(m,m));model.value=cfg[id];
     key.type='password';key.autocomplete='new-password';key.placeholder=p.configured?'已配置，留空保留':'待配置';
     row.append(labelField('模型',model),labelField('共享 API Key',key));fields.append(title,base,row);
   }
-  el('r-holidays').value=cfg.holidays;openForm('route-dialog');
+  openForm('route-dialog');
 };
 function openForm(id){const dialog=el(id);dialog.querySelector('[role=alert]').textContent='';dialog.showModal()}
 for(const b of document.querySelectorAll('[data-dismiss]'))b.onclick=()=>b.closest('dialog').close();
@@ -315,7 +308,7 @@ function handleForm(id,operation){
   };
 }
 handleForm('route-form',async()=>{
-  const data={peak:el('r-peak').value,offpeak:el('r-offpeak').value,holidays:el('r-holidays').value,keys:{}};
+  const data={keys:{}};
   for(const id of Object.keys(autoConfig.providers)){
     data[id]=el('r-model-'+id).value;const key=el('r-key-'+id).value.trim();if(key)data.keys[id]=key;
   }
@@ -358,7 +351,13 @@ function showModels(data) {
   const tbody=el('catalog');tbody.replaceChildren();
   for(const model of data.data) {
     const row=tbody.insertRow();
-    textCell(row,model.id);textCell(row,model.priced?'已配置':'待配置');
+    textCell(row,model.id);
+    if(model.source==='ARK_PLAN' && model.id==='deepseek'){
+      const cell=textCell(row,'峰时方舟 · 谷时 DeepSeek 官方');
+      cell.title='北京时间工作日 09:00–12:00、14:00–18:00 使用方舟 Economy，其余时间和节假日使用官方 Flash。';
+    }else{
+      textCell(row,model.source==='ARK_PLAN'?'方舟套餐':model.priced?'已配置':'待配置');
+    }
     makeSwitch(row,model,'translation','AI 翻译');makeSwitch(row,model,'review','AI 审校');
   }
   if(!data.data.length)messageRow(tbody,'还没有配置模型。');

@@ -23,7 +23,7 @@ class CompanyTest(unittest.IsolatedAsyncioTestCase):
             app = FastAPI()
             ledger = Ledger(Path(tmp) / "relay.db")
             routing = Routing(ledger, "fixture")
-            routing.save({**DEFAULTS, "peak":"ark", "offpeak":"ark", "keys":{"ark":"fixture-upstream"}})
+            routing.save({**DEFAULTS, "keys":{"ark":"fixture-upstream"}})
             accounts = install_company_routes(app, ledger, credential, routing)
             accounts.configure("tester", "fixture-password")
             headers = {"Authorization":"Bearer " + accounts.login("tester", "fixture-password")["access_token"]}
@@ -87,7 +87,7 @@ class CompanyTest(unittest.IsolatedAsyncioTestCase):
             app=FastAPI()
             ledger=Ledger(str(Path(tmp)/"test.db"))
             routing=Routing(ledger,"test-fixture")
-            routing.save({**DEFAULTS,"offpeak":"ark"})
+            routing.save(DEFAULTS)
             accounts=install_company_routes(app,ledger,credential,routing)
             accounts.configure("alice","fixture-password")
             seen=[]

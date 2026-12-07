@@ -25,7 +25,7 @@ def price(usage, rates):
     breakdown = details.get("cache_creation") or usage.get("cache_creation") or {}
     short = count(breakdown.get("ephemeral_5m_input_tokens", 0))
     hour = count(breakdown.get("ephemeral_1h_input_tokens", 0))
-    read = count(details.get("cached_tokens", 0))
+    read = count(details.get("cached_tokens", usage.get("prompt_cache_hit_tokens", 0)))
     write = count(details.get("cache_creation_tokens", short + hour))
     if short + hour > write or read + write > prompt:
         raise ValueError("inconsistent cache counters")

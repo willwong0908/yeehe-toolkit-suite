@@ -23,7 +23,7 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
         self.ledger = Ledger(str(Path(tmp.name)/"relay.db"))
         self.routing = Routing(self.ledger,"test-master")
 
-    def test_schedule(self):
+    def test_deepseek_billing_schedule(self):
         def slot(value):
             return period(datetime.fromisoformat(value).replace(tzinfo=BEIJING), HOLIDAYS)
         for clock, expected in [("08:59","offpeak"),("09:00","peak"),("11:59","peak"),
@@ -41,6 +41,8 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
         def reply(req):
             body=json.loads(req.content)
             calls.append((req.url.host,req.headers["authorization"],body["model"]))
+            if body.get("stream") and req.url.host=="ark.cn-beijing.volces.com":
+                return httpx.Response(403,json={"error":{"code":"OperationDenied.ServiceOverdue"}})
             data={"model":body["model"],"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100,"prompt_cache_hit_tokens":10}}
             if body.get("stream"):
                 self.assertEqual(body["thinking"],{"type":"disabled"})
@@ -64,14 +66,15 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
                         await out.finish()
                     else:
                         self.assertEqual(json.loads(out.body)["model"],"auto")
-        self.assertEqual(calls,[("api.deepseek.com","Bearer ds-fixture","deepseek-v4-pro"),
+        self.assertEqual(calls,[("ark.cn-beijing.volces.com","Bearer ark-fixture","ark-code-latest"),
+                                ("api.deepseek.com","Bearer ds-fixture","deepseek-v4-pro"),
                                 ("ark.cn-beijing.volces.com","Bearer ark-fixture","ark-code-latest")])
         with self.ledger.db() as c:
             rows=c.execute("SELECT uid,amount,tokens,state FROM calls ORDER BY rowid").fetchall()
-        self.assertEqual([tuple(r) for r in rows],[("staff01",5807,1100,"done"),("staff01",0,1100,"done")])
+        self.assertEqual([tuple(r) for r in rows],[("staff01",0,0,"rejected"),("staff01",5807,1100,"done"),("staff01",0,1100,"done")])
 
     async def test_desktop_abort_cancels_upstream_and_keeps_account_available(self):
-        self.routing.save({**DEFAULTS, "peak":"deepseek", "offpeak":"deepseek", "keys":{"deepseek":"fixture-upstream"}})
+        self.routing.save({**DEFAULTS, "keys":{"deepseek":"fixture-upstream"}})
         for phase in ("headers", "stream", "write"):
             with self.subTest(phase=phase):
                 started, closed = asyncio.Event(), asyncio.Event()
@@ -126,9 +129,11 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnect_after_usage_settles_only_reported_tokens(self):
         self.routing.save({**DEFAULTS,"keys":{"deepseek":"fixture-deepseek","ark":"fixture-ark"}})
-        for slot in ("peak", "offpeak"):
-            with self.subTest(slot=slot), patch("services.model_relay.auto_call.period", return_value=slot):
+        for slot in ("ark", "deepseek"):
+            with self.subTest(provider=slot):
                 async def handle(request):
+                    if slot == "deepseek" and request.url.host == "ark.cn-beijing.volces.com":
+                        return httpx.Response(429)
                     return httpx.Response(200, headers={"content-type":"text/event-stream"},
                         text='data: {"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\ndata: [DONE]\n\n')
                 async def receive():
@@ -142,9 +147,70 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
                                             client, self.ledger, self.routing, stopped))
                     await asyncio.wait_for(response({},receive,send), 3)
                 with self.ledger.db() as db:
-                    state,tokens,hold = db.execute("SELECT state,tokens,budget_hold FROM calls WHERE uid=?",
+                    state,tokens,hold = db.execute("SELECT state,tokens,budget_hold FROM calls WHERE uid=? AND state<>'rejected'",
                                                    (slot,)).fetchone()
                 self.assertEqual((state,tokens,hold), ("interrupted",9,0))
+
+    async def test_primary_failover_boundaries(self):
+        self.routing.save({**DEFAULTS, "keys":{"ark":"fixture-ark","deepseek":"fixture-ds"}})
+        staff = {"id":"fixture","name":"Fixture"}
+        success = {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}
+        for response, expected in [
+            (httpx.Response(402), True),
+            (httpx.Response(429,json={"error":{"code":"QuotaExceeded.AgentPlanQuotaExceeded"}}), True),
+            (httpx.Response(503), True),
+            (httpx.ConnectError("offline"), True),
+            (httpx.Response(403,json={"error":{"code":"InputTextSensitiveContentDetected"}}), False),
+            (httpx.Response(400,json={"error":{"code":"InvalidArgument"}}), False),
+            (httpx.ReadTimeout("outcome unknown"), False),
+        ]:
+            with self.subTest(response=response):
+                calls = []
+                def reply(request):
+                    calls.append(request.url.host)
+                    if len(calls)>1:
+                        return httpx.Response(200,json=success)
+                    if isinstance(response,Exception):
+                        raise response
+                    return response
+                async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+                    try:
+                        result = await forward_auto({"messages":[{"role":"user","content":"q"}]},staff,client,self.ledger,self.routing)
+                    except HTTPException:
+                        self.assertFalse(expected)
+                    else:
+                        self.assertTrue(expected)
+                        self.assertEqual(result.status_code,200)
+                self.assertEqual(calls,["ark.cn-beijing.volces.com"]+(["api.deepseek.com"] if expected else []))
+
+    async def test_quota_sse_fallback_only_before_first_model_event(self):
+        self.routing.save({**DEFAULTS, "keys":{"ark":"fixture-ark","deepseek":"fixture-ds"}})
+        quota = 'data: {"error":{"code":"QuotaExceeded.AgentPlanQuotaExceeded"}}\n\n'
+        token = 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+        for late in (False,True):
+            calls = []
+            def reply(request):
+                calls.append(request.url.host)
+                payload = ((token if late else ": heartbeat\n\n")+quota if len(calls)==1 else token+'data: [DONE]\n\n')
+                return httpx.Response(200,text=payload,headers={"content-type":"text/event-stream"})
+            async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+                out = await forward_auto({"messages":[],"stream":True},{"id":str(late),"name":"Fixture"},client,self.ledger,self.routing)
+                text = "".join([chunk async for chunk in out.body_iterator])
+                await out.finish()
+                self.assertEqual(text.count("hello"),1)
+                self.assertEqual(len(calls),1 if late else 2)
+                self.assertEqual("[DONE]" in text,not late)
+
+    def test_upgrade_preserves_keys_and_backup_model_and_ignores_old_slots(self):
+        self.routing.save({**DEFAULTS,"keys":{"ark":"fixture-ark","deepseek":"fixture-ds"}})
+        with self.ledger.db() as c:
+            c.execute("UPDATE auto_config SET settings=?", (json.dumps({**DEFAULTS,"peak":"deepseek",
+                      "offpeak":"deepseek","holidays":"bad old dates","deepseek":"deepseek-flash"}),))
+        cfg=self.routing.describe()
+        self.assertEqual((cfg["primary"],cfg["fallback"],cfg["deepseek"]),("ark","deepseek","deepseek-flash"))
+        self.assertNotIn("offpeak",cfg)
+        self.assertEqual(period(datetime(2026,12,7,10,tzinfo=BEIJING), self.routing.settings()["holidays"]), "peak")
+        self.assertEqual(self.routing.key("ark"),"fixture-ark")
 
     async def test_staff_rename_reset_sync_and_delete(self):
         accounts=Accounts(self.ledger)
