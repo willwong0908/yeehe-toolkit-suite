@@ -266,13 +266,16 @@ def create_app():
     async def update(model:str,req:Request):
         await administrator(req)
         opts=await req.json()
-        route=registry.get(model)
-        if not route or not isinstance(opts,dict) or set(opts)!=PURPOSES or any(type(b)!=bool for b in opts.values()):
+        if not isinstance(opts,dict) or set(opts)!=PURPOSES or any(type(b)!=bool for b in opts.values()):
             raise HTTPException(400,"模型或用途无效")
-        if any(opts.values()) and (not route["rate"] or not route["key"]):
-            raise HTTPException(409,"请先配置模型价格和服务端凭据")
         with db.db() as c:
             c.execute("BEGIN IMMEDIATE")
+            route=registry.get(model)
+            if not route:
+                raise HTTPException(400,"模型或用途无效")
+            # Turning off one purpose must work even when the active upstream is unavailable.
+            if any(enabled and not route[purpose] for purpose,enabled in opts.items()) and (not route["rate"] or not route["key"]):
+                raise HTTPException(409,"请先配置模型价格和服务端凭据")
             c.execute("INSERT OR REPLACE INTO switches VALUES(?,?,?)",(model,opts["translation"],opts["review"]))
             c.execute("UPDATE sources SET revision=revision+1 WHERE id=?",(route["source"],))
         return {"id":model,**opts}
