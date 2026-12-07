@@ -1,20 +1,6 @@
 - insert:
     - id: yeehe-workbench
       name: '@yeehe/dsh-workbench'
-- id: llm-pi-ai
-  config:
-    providers:
-      yeehe-auto:
-        displayName: 译禾
-        api: openai-completions
-        baseURL: !!js process.env.YEEHE_AGENT_BRIDGE || 'https://biz.iyeely.com:28480/model-relay/agent/v1'
-        apiKeyEnv: YEEHE_COMPANY_SESSION
-        models:
-          - id: auto
-            name: Auto
-            input: [text]
-            contextWindow: 65536
-            maxTokens: 8192
 - id: agent-default-model
   config:
     provider: yeehe-auto

@@ -180,14 +180,36 @@ def render_preset_limits(originals):
     return "\n".join(rows) + "\n"
 
 
-def prepare_preset_limits(profile, program):
-    # Desktop mounts compaction inside each preset. Derive the override from
-    # the shipped preset, retaining its other tools, permissions and JS tags.
-    folder = program.parent / "resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-web-app/presets"
-    reader = """const fs=require('fs'),p=require('path'),d=process.argv[1];
-    console.log(JSON.stringify(fs.readdirSync(d).filter(f=>f.endsWith('.patch.yml')).sort()
-        .map(f=>fs.readFileSync(p.join(d,f),'utf8'))));"""
-    raw = subprocess.check_output([str(program), "-e", reader, str(folder)],
+def prepare_desktop_profile(profile, program):
+    # A profile's hoisted npm dependencies take precedence over the shell.
+    # Keep product-owned adapter copies aligned even after pnpm reinstalls
+    # them. Use the preset reader's Electron process for both resources.
+    modules = program.parent / "resources/app.asar/dsh/node_modules/@deepseek-ai"
+    reader = """const fs = require('node:fs'), p = require('node:path');
+    const [modules, profile] = process.argv.slice(1);
+    const presets = p.join(modules, 'dsh-web-app/presets');
+    const adapter = 'dsh-llm-pi-ai/lib/index.js';
+    const source = fs.readFileSync(p.join(modules, adapter));
+    const readMeta = file => JSON.parse(fs.readFileSync(p.join(p.dirname(file), '../package.json'), 'utf8'));
+    const vendor = readMeta(p.join(modules, adapter));
+    const root = fs.realpathSync(profile);
+    for (const scope of ['node_modules', 'node_modules/@yeehe/node_modules']) {
+      const file = p.join(profile, scope, '@deepseek-ai', adapter);
+      if (!fs.existsSync(file)) continue;
+      const relative = p.relative(root, fs.realpathSync(file));
+      if (relative.startsWith('..' + p.sep) || p.isAbsolute(relative)) continue;
+      if (fs.readFileSync(file).equals(source)) continue;
+      const installed = readMeta(file);
+      if (installed.name !== vendor.name || installed.version !== vendor.version) continue;
+      const tmp = file + '.' + require('node:crypto').randomUUID() + '.tmp';
+      try {
+        fs.writeFileSync(tmp, source, {flag:'wx'});
+        fs.renameSync(tmp, file);
+      } finally { fs.rmSync(tmp, {force:true}); }
+    }
+    console.log(JSON.stringify(fs.readdirSync(presets).filter(f=>f.endsWith('.patch.yml')).sort()
+        .map(f=>fs.readFileSync(p.join(presets,f),'utf8'))));"""
+    raw = subprocess.check_output([str(program), "-e", reader, str(modules), str(profile)],
                                   env=dict(os.environ, ELECTRON_RUN_AS_NODE="1"))
     dest = profile / "node_modules/@yeehe/dsh-workbench/preset-context.patch.yml"
     data = render_preset_limits(json.loads(raw))
@@ -207,7 +229,7 @@ def prepare_source_plugins(profile, program, scoped=False):
             dest = dest / "@yeehe/node_modules"
         subprocess.run([str(program), "-e", INSTALL_DEPENDENCIES, str(vendor), str(dest), *dependencies],
                        env=dict(os.environ, ELECTRON_RUN_AS_NODE="1"), check=True)
-    prepare_preset_limits(profile, program)
+    prepare_desktop_profile(profile, program)
     return packages
 
 
@@ -400,7 +422,7 @@ def launch(prepare_only=False, reset_repairs=False):
         if packaged:
             env["YEEHE_PYTHON"] = str(prepare_engine(base, program.parent))
             installed_profile(profile, base)
-            prepare_preset_limits(profile, program)
+            prepare_desktop_profile(profile, program)
             build = json.loads((ROOT / "package-build.json").read_text(encoding="utf-8"))
             env["YEEHE_DSH_VERSION"] = build["version"]
             env["YEEHE_DSH_RELEASE"] = "1" if build["release"] else "0"

@@ -25,6 +25,7 @@ def shell_key(source, version):
     # Fingerprint the pinned runtime without reading its 200 MB ASAR on every launch.
     key = hashlib.sha256(f"{source.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{APP_VERSION}|{version}".encode())
     key.update(Path(__file__).read_bytes())
+    key.update((ROOT / "workbench/company-auto.mjs").read_bytes())
     key.update((ROOT.parent / 'feishu-transfer-ca.pem').read_bytes())
     for name in SHELL_FILES:
         key.update((PACKAGING / name).read_bytes())
