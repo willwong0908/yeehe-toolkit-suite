@@ -8,6 +8,23 @@ const messages = [{role:'system',content:'translate to English'},{role:'user',co
 const batch = {index:1,field:'rows'}
 const unexpected = () => assert.fail('unexpected model call')
 
+test('compact review keeps explicit passes, evidence and corrections; retries only unaccounted IDs', async()=>{
+  const initial = {result_format:'compact',items:rows}
+  let calls = 0
+  const problem = {id:2,has_issue:true,issue:'wrong meaning',issue_type:'meaning',suggestion:'Continue'}
+  const query = {item_id:1,kind:'rules',reason:'check the label'}
+  const result = await recoverBatch({messages:[{role:'user',content:JSON.stringify(initial)}],
+    batch:{index:0,field:'items'},format:unexpected,generate:async packet=>{
+      if (++calls === 1) return {items:[1,problem],context_requests:[query]}
+      assert.deepEqual(JSON.parse(packet[0].content).items,[rows[2]])
+      return {items:[3]}
+    }})
+  assert.equal(calls,2)
+  assert.deepEqual(result.items.map(i=>i.has_issue),[false,true,false])
+  assert.deepEqual(result.items[1],problem)
+  assert.deepEqual(result.context_requests,[query])
+})
+
 test('complete out-of-order response needs one execution call', async()=>{
   const result = await recoverBatch({batch,messages,format:unexpected,generate:async()=>({items:[...replies].reverse()})})
   assert.deepEqual(result,{items:replies})

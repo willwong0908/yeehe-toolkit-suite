@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -15,6 +16,11 @@ from .dsh_provider import DshBatchAdapter, DshProviderSettings
 
 def _join_url(base_url: str, suffix: str) -> str:
     return base_url.rstrip("/") + "/" + suffix.lstrip("/")
+
+
+def stream_usage_options(base_url: str) -> dict:
+    # Other OpenAI-compatible endpoints may reject this optional field.
+    return {"stream_options": {"include_usage": True}} if urlsplit(base_url).hostname == "api.deepseek.com" else {}
 
 
 class ProviderRegistry:
@@ -330,6 +336,7 @@ class OpenAICompatibleAdapter:
             "messages": messages,
             "temperature": 0.0 if self._is_json_batch_task(request) else 0.2,
             "stream": True,
+            **stream_usage_options(self.settings.base_url),
         }
         if "enable_thinking" in metadata:
             enabled = bool(metadata.get("enable_thinking"))
@@ -343,6 +350,7 @@ class OpenAICompatibleAdapter:
         if self._supports_json_response_format(request):
             payload["response_format"] = self._json_response_format()
 
+        response_metadata = {"json_mode": "stream"}
         content_chunks: List[str] = []
         current_phase = ""
 
@@ -363,7 +371,7 @@ class OpenAICompatibleAdapter:
                         task_id=request.task_id, task_type=request.task_type, content="", provider=self.provider_name,
                         model=self.settings.model, latency_ms=int((time.perf_counter() - start) * 1000), attempts=attempt,
                         success=False, error=normalized, error_type=f"http_{response.status_code}", retryable=retryable,
-                        response_metadata={"json_mode": "stream"},
+                        response_metadata=response_metadata,
                     )
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data:"):
@@ -375,6 +383,8 @@ class OpenAICompatibleAdapter:
                         data = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
+                    if isinstance(data.get("usage"), dict) and data["usage"]:
+                        response_metadata["usage"] = data["usage"]
                     choices = data.get("choices") or []
                     delta = choices[0].get("delta") if choices and isinstance(choices[0], dict) else {}
                     if not isinstance(delta, dict):
@@ -395,14 +405,14 @@ class OpenAICompatibleAdapter:
                 task_id=request.task_id, task_type=request.task_type, content="", provider=self.provider_name,
                 model=self.settings.model, latency_ms=int((time.perf_counter() - start) * 1000), attempts=attempt,
                 success=False, error=str(exc) or "请求超时", error_type="timeout", retryable=True,
-                response_metadata={"json_mode": "stream"},
+                response_metadata=response_metadata,
             )
         except httpx.HTTPError as exc:
             return LLMResponse(
                 task_id=request.task_id, task_type=request.task_type, content="", provider=self.provider_name,
                 model=self.settings.model, latency_ms=int((time.perf_counter() - start) * 1000), attempts=attempt,
                 success=False, error=self._describe_http_error(exc), error_type="network", retryable=True,
-                response_metadata={"json_mode": "stream"},
+                response_metadata=response_metadata,
             )
         content = "".join(content_chunks)
         if not content.strip():
@@ -410,12 +420,12 @@ class OpenAICompatibleAdapter:
                 task_id=request.task_id, task_type=request.task_type, content="", provider=self.provider_name,
                 model=self.settings.model, latency_ms=int((time.perf_counter() - start) * 1000), attempts=attempt,
                 success=False, error="模型返回空内容", error_type="empty_response", retryable=True,
-                response_metadata={"json_mode": "stream"},
+                response_metadata=response_metadata,
             )
         return LLMResponse(
             task_id=request.task_id, task_type=request.task_type, content=content, provider=self.provider_name,
             model=self.settings.model, latency_ms=int((time.perf_counter() - start) * 1000), attempts=attempt,
-            success=True, response_metadata={"json_mode": "stream"},
+            success=True, response_metadata=response_metadata,
         )
 
     async def _post_with_json_mode_fallback(

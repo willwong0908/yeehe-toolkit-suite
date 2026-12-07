@@ -138,7 +138,7 @@ class AgentPackets:
         def settings():
             value = original_settings()
             if getattr(self.context, "agent_task", "") or getattr(self.context, "creating_agent", False):
-                value.update(max_concurrency=4, max_items_per_request=8, max_chars_per_request=6000)
+                value.update(max_concurrency=4, max_items_per_request=30, max_chars_per_request=6000)
             return value
         review_service.get_shared_ai_settings = settings
 

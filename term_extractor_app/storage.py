@@ -208,9 +208,9 @@ def build_default_settings() -> AppSettings:
                 "reasoning_effort": "low",
             },
             "ai_review_stage_settings": {
-                "batch_request_char_limit": 1500,
-                "max_items_per_request": 20,
-                "packaging_defaults_version": 2,
+                "batch_request_char_limit": 3000,
+                "max_items_per_request": 30,
+                "packaging_defaults_version": 3,
                 "enable_thinking": True,
                 "workspace_enable_thinking": True,
                 "reasoning_effort": "low",
@@ -554,10 +554,7 @@ class SettingsStore:
                 "term_review_stage_settings",
             )
         }
-        legacy_ai_review_defaults = (
-            "packaging_defaults_version"
-            not in settings.input_defaults["ai_review_stage_settings"]
-        )
+        previous_review_settings = dict(settings.input_defaults["ai_review_stage_settings"])
         settings.input_defaults.setdefault("term_stage_settings", {})
 
         for key, value in defaults.input_defaults["nontrans_stage_settings"].items():
@@ -591,27 +588,24 @@ class SettingsStore:
             stage["reasoning_effort"] = effort if effort in {"low", "medium", "high"} else "low"
         ai_review_stage = settings.input_defaults["ai_review_stage_settings"]
         try:
-            configured_ai_review_limit = int(ai_review_stage.get("batch_request_char_limit") or 0)
+            configured_ai_review_limit = int(previous_review_settings.get("batch_request_char_limit") or 0)
         except (TypeError, ValueError):
             configured_ai_review_limit = 0
         try:
-            configured_ai_review_items = int(ai_review_stage.get("max_items_per_request") or 0)
+            configured_ai_review_items = int(previous_review_settings.get("max_items_per_request") or 0)
         except (TypeError, ValueError):
             configured_ai_review_items = 0
-        # One-time migration from the former 20,000-character / 80-item
-        # product default. Explicit choices made after this migration retain
-        # their configured values, including intentionally larger packages.
-        if legacy_ai_review_defaults and (
-            configured_ai_review_limit <= 0
-            or (configured_ai_review_limit == 20000 and configured_ai_review_items in {0, 80})
-        ):
-            ai_review_stage["batch_request_char_limit"] = 1500
-            ai_review_stage["max_items_per_request"] = 20
-        elif configured_ai_review_limit <= 0:
-            ai_review_stage["batch_request_char_limit"] = 1500
-        if configured_ai_review_items <= 0:
-            ai_review_stage["max_items_per_request"] = 20
-        ai_review_stage["packaging_defaults_version"] = 2
+        # Switch known old defaults once; retain other configured limits.
+        old_pair = (configured_ai_review_limit, configured_ai_review_items)
+        previous_version = previous_review_settings.get("packaging_defaults_version")
+        upgrade_defaults = previous_version == 2 and old_pair == (1500, 20)
+        if previous_version is None and configured_ai_review_limit == 20000 and configured_ai_review_items in {0, 80}:
+            upgrade_defaults = True
+        if configured_ai_review_limit <= 0 or upgrade_defaults:
+            ai_review_stage["batch_request_char_limit"] = 3000
+        if configured_ai_review_items <= 0 or upgrade_defaults:
+            ai_review_stage["max_items_per_request"] = 30
+        ai_review_stage["packaging_defaults_version"] = 3
         ai_review_stage["enable_thinking"] = True
         ai_review_stage["workspace_enable_thinking"] = True
         ai_review_effort = str(ai_review_stage.get("reasoning_effort") or "").strip().lower()
