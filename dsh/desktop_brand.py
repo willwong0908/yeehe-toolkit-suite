@@ -11,7 +11,7 @@ import _winapi
 ROOT = Path(__file__).resolve().parent
 PACKAGING = ROOT / "packaging"
 CACHE = ROOT.parent / "dist_clean/dsh-build/cache"
-APP_VERSION = "0.1.14"
+APP_VERSION = "0.1.15"
 BIRD_PNG = PACKAGING / "yeehe-bird.png"
 BIRD_ICO = PACKAGING / "yeehe-bird.ico"
 SHELL_FILES = (
