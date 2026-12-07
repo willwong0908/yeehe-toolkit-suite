@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join, normalize } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Readable } from 'node:stream'
+import { companyAutoProfile } from '../workbench/company-auto.mjs'
 import { patchCompanyWelcome, patchWelcomePreload } from './company-welcome.mjs'
 import { brandUpdates, brandUpdatePreload } from './update-patch.mjs'
 
@@ -77,14 +78,29 @@ rightbar = one(rightbar,
 rightbar = one(rightbar, 'show(layout.panelInfo.getSnapshot().activePanelId===null?selected?.sessionId:void 0)',
   'const panel=layout.panelInfo.getSnapshot().activePanelId;show(panel===null||yeeheProject(panel)===selected?.sessionId?selected?.sessionId:void 0)')
 add(rightbarPath, rightbar)
+const adaptedFiles = new Map([[rightbarPath, rightbar]])
+// Keep Auto in the native adapter so personal provider settings remain editable
+// and a profile saved by a previous release cannot remove the company route.
+const adapterPath = 'dsh/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js'
+let adapter = asar.extractFile(source, normalize(adapterPath)).toString('utf8')
+adapter = one(adapter, 'const next = resolveProfiles(structuredClone(raw), "deferred");',
+  'const next = resolveProfiles({...structuredClone(raw), "yeehe-auto":companyAutoProfile()}, "deferred");')
+adapter = one(adapter, 'for (const [provider, profile] of profiles) declare(provider, profile.displayName, profile.catalogError);',
+  'for (const [provider, profile] of profiles) if (provider !== "yeehe-auto") declare(provider, profile.displayName, profile.catalogError);')
+// Discoverable before sign-in. Inference still resolves the company credential.
+adapter = one(adapter, 'await this.config.resolveApiKey(provider, profile);',
+  'if (provider !== "yeehe-auto") await this.config.resolveApiKey(provider, profile);')
+adapter = companyAutoProfile.toString() + '\n' + adapter
+add(adapterPath, adapter)
+adaptedFiles.set(adapterPath, adapter)
+
 // DSH retains the general chat as mainView behind every plugin panel. Actions
 // that change the general chat must only resolve while that chat is visible.
-const clientChanges = new Map([[rightbarPath, rightbar]])
 function adaptClient(module, changes) {
   const path = 'dsh/node_modules/@deepseek-ai/dsh-client-ui-' + module + '/lib/client.js'
   let sourceText = asar.extractFile(source, normalize(path)).toString('utf8')
   for (const [before, after] of changes) sourceText = one(sourceText, before, after)
-  clientChanges.set(path, sourceText)
+  adaptedFiles.set(path, sourceText)
   add(path, sourceText)
 }
 adaptClient('workspace', [[
@@ -228,9 +244,9 @@ for (const full of asar.listPackage(source)) {
   if (!name.startsWith('dsh/')) continue
   const before = asar.statFile(source, normalize(name), false)
   const after = asar.statFile(output, normalize(name), false)
-  if (clientChanges.has(name)) {
-    if (!asar.extractFile(output,normalize(name)).equals(Buffer.from(clientChanges.get(name))) || after.unpacked !== before.unpacked)
-      throw Error('桌面控件适配资源校验失败：' + name)
+  if (adaptedFiles.has(name)) {
+    if (!asar.extractFile(output,normalize(name)).equals(Buffer.from(adaptedFiles.get(name))) || after.unpacked !== before.unpacked)
+      throw Error('桌面适配资源校验失败：' + name)
     continue
   }
   if (before.integrity?.hash !== after.integrity?.hash || before.size !== after.size ||
