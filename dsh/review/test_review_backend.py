@@ -332,16 +332,14 @@ def test_agent_and_legacy_feedback(tmp_path):
         assert a.call("inspectStaged",path=str(feedback),name="交回结果.xlsx",detectFeedback=True)["kind"]=="feedbackWorkbook"
         assert a.call("pendingFiles")==before
         saved=a.call("importFeedback",path=str(feedback))
-        assert saved["changed"]==1 and saved["learningSubmitted"] and saved["learningEnabled"]
+        assert saved["changed"]==1 and saved["caseOnly"]==1 and saved["learningEnabled"]
+        assert not saved["learningSubmitted"]
         repeated=a.call("importFeedback",path=str(feedback))
         assert repeated["changed"]==0 and not repeated["learningSubmitted"]
-        a.call("ignore",taskId=en,resultId=row["id"],reason="")
-        for _ in range(30):
-            if a.call("memory")["questions"]:break
-            time.sleep(.08)
-        assert a.call("memory")["questions"]
+        assert not a.call("ignore",taskId=en,resultId=row["id"],reason="")["changed"]
+        assert not a.call("memory")["questions"]
         activity=a.call("learningActivity",taskId=en)
-        assert activity["questions"] and activity["latest"]["status"]=="needs_input"
+        assert not activity["questions"] and activity["latest"] is None
         other=next(t["task_id"] for t in links if t["task_id"]!=en)
         assert not a.call("learningActivity",taskId=other)["questions"]
         ignored=a.call("report",taskId=en,kind="ignored")
@@ -354,15 +352,18 @@ def test_agent_and_legacy_feedback(tmp_path):
         book=load_workbook(feedback)
         sheet=book["审校结果"]
         reason=next(cell.column for cell in sheet[1] if cell.value=="reason")
-        sheet.cell(2,reason,"本项目反向开关按钮显示目标状态，此用法仅限这类按钮。")
+        explanation="本项目反向开关按钮显示目标状态，此用法仅限这类按钮。"
+        sheet.cell(2,reason,explanation)
         book.save(feedback);book.close()
-        assert a.call("importFeedback",path=str(feedback))["learningSubmitted"]
+        assert a.call("ignore",taskId=en,resultId=row["id"],reason=explanation)["learningSubmitted"]
+        assert not a.call("importFeedback",path=str(feedback))["changed"]
         for _ in range(60):
             learned=a.call("memory")
             if learned["rules"]:
                 break
             time.sleep(.1)
         assert [r["text"] for r in learned["rules"]]==["反向开关提示使用目标状态作标签。"],learned["events"]
+        assert not learned["questions"]
         report=a.call("report",taskId=en)
         assert sum(report["counts"].values())==2
         assert sum((r.get("feedback") or {}).get("decision")=="disagree" for r in report["rows"])==1

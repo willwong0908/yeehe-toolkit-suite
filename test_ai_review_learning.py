@@ -393,6 +393,162 @@ class ReviewLearningTests(unittest.TestCase):
         self.assertFalse(self.feedback()['event_id'])
         self.assertFalse(review.get_review_results('t')[0]['has_issue'])
 
+    def test_quiet_ignore_keeps_verdict_and_can_learn_a_reason_later(self):
+        entry = {'result_id': self.results[0]['id'], 'decision': 'disagree', 'reason': ''}
+        provider = 'term_extractor_app.ai_review.shared_provider.followup_chat'
+        with patch(provider) as model:
+            saved = learning.submit_feedback(self.session, 't', [entry], quiet=True)
+            self.assertEqual(saved['case_only'], 1)
+            self.assertFalse(saved['event_id'])
+            learning._learning_worker(self.session)
+            model.assert_not_called()
+        self.assertEqual(learning.learning_status(self.session)['questions'], [])
+        self.assertFalse(review.get_review_results('t')[0]['has_issue'])
+        self.assertFalse(learning.cached_results(self.session, ['k0'])['k0']['has_issue'])
+
+        entry['reason'] = '本项目的按钮标签允许省略句号'
+        with patch(provider, return_value=learning_reply(['按钮标签可省略句号'])) as model:
+            self.assertTrue(learning.submit_feedback(self.session, 't', [entry], quiet=True)['event_id'])
+            learning._learning_worker(self.session)
+            self.assertEqual(learning.submit_feedback(self.session, 't', [entry], quiet=True)['changed'], 0)
+            learning._learning_worker(self.session)
+            model.assert_called_once()
+        snapshot = learning.memory_snapshot(self.session)
+        self.assertEqual(snapshot['version'], 1)
+        self.assertEqual(snapshot['rules'][0]['feedback_sources'], [entry])
+
+    def test_quiet_placeholder_reasons_stay_local_without_model_calls(self):
+        reasons = ['误报。？', 'N/A', '—']
+        entries = [{'result_id': result['id'], 'decision': 'disagree', 'reason': reason}
+                   for result, reason in zip(self.results, reasons)]
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat') as model:
+            receipt = learning.submit_feedback(self.session, 't', entries, quiet=True)
+            learning._learning_worker(self.session)
+        self.assertEqual(receipt['case_only'], 3)
+        self.assertFalse(receipt['event_id'])
+        model.assert_not_called()
+        self.assertEqual(len(learning.cached_results(self.session, ['k0', 'k1', 'k2'])), 3)
+
+    def test_quiet_proposal_rejects_learning_or_examples_from_case_only_evidence(self):
+        entries = [{'result_id': result['id'], 'decision': 'disagree',
+                    'reason': '本条应使用活动定稿，不代表其他语境'}
+                   for result in self.results[:2]]
+        learning.submit_feedback(self.session, 't', entries, quiet=True)
+        reply = db.loads_json(learning_reply(['活动文字沿用定稿']), {})
+        reply['case_only_indexes'] = [0, 1]
+        provider = 'term_extractor_app.ai_review.shared_provider.followup_chat'
+        with patch(provider, return_value=db.dumps_json(reply)):
+            learning._learning_worker(self.session)
+        status = learning.learning_status(self.session)
+        self.assertEqual(status['events'][0]['status'], 'failed')
+        self.assertIn('仅保留个案', status['events'][0]['error'])
+        self.assertEqual(learning.memory_snapshot(self.session)['rules'], [])
+        self.assertFalse(status['questions'])
+        self.assertEqual(len(learning.cached_results(self.session, ['k0', 'k1'])), 2)
+
+        feedback = [{'quiet_learning': True, 'reason': entry['reason']} for entry in entries]
+        reply['case_only_indexes'] = [1]
+        reply['new_rules'][0]['few_shot'] = {'feedback_index': 1}
+        with self.assertRaisesRegex(ValueError, '仅保留个案'):
+            learning.validate_proposal(reply, {'rules': []}, feedback)
+
+    def test_quiet_batch_only_learns_from_resolved_evidence(self):
+        reasons = ['没问题', '这行应以客户活动口径为准', '按钮 Move 统一保留英文']
+        entries = [{'result_id': result['id'], 'decision': 'disagree', 'reason': reason}
+                   for result, reason in zip(self.results, reasons)]
+        self.assertEqual(learning.submit_feedback(self.session, 't', entries, quiet=True)['case_only'], 1)
+
+        model_inputs = []
+        def ask(*, messages, **kwargs):
+            evidence = db.loads_json(messages[-1]['content'], {})['feedback']
+            model_inputs.append([item['result_id'] for item in evidence])
+            for index, item in enumerate(evidence):
+                if item['result_id'] == entries[1]['result_id']:
+                    return db.dumps_json({'protocol': 2, 'questions': [{
+                        'feedback_indexes': [index], 'prompt': '哪些活动沿用此译法？',
+                        'options': [{'label': '本条', 'reason': '仅记录本次反馈', 'scope': 'case'},
+                                    {'label': '全部活动', 'reason': '适用于全部活动', 'scope': 'rule'}]}]})
+            return learning_reply(['按钮 Move 保留英文'])
+
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat', side_effect=ask):
+            learning._learning_worker(self.session)
+        clear = entries[2]['result_id']
+        self.assertTrue(model_inputs)
+        self.assertNotIn(entries[0]['result_id'], [rid for batch in model_inputs for rid in batch])
+        self.assertIn([clear], model_inputs)
+        status = learning.learning_status(self.session)
+        self.assertEqual(status['questions'], [])
+        self.assertEqual(status['events'][0]['status'], 'completed')
+        rules = learning.memory_snapshot(self.session)['rules']
+        self.assertEqual([rule['text'] for rule in rules], ['按钮 Move 保留英文'])
+        self.assertEqual(rules[0]['feedback_sources'], [entries[2]])
+        self.assertEqual(len(learning.cached_results(self.session, ['k0', 'k1', 'k2'])), 3)
+
+    def test_quiet_model_cannot_rewrite_a_manually_edited_rule(self):
+        manual = {'id': 'rule', 'text': '标题沿用原文大小写', 'active': True,
+                  'manual_edited': True, 'weight': 1}
+        with db.get_connection() as conn:
+            conn.execute("INSERT INTO review_memory VALUES (?,1,?,'now')",
+                         (self.session, db.dumps_json([manual])))
+        entry = {'result_id': self.results[0]['id'], 'decision': 'disagree',
+                 'reason': '该标题的写法来自已确认的正式名称'}
+        learning.submit_feedback(self.session, 't', [entry], quiet=True)
+        bad_update = db.loads_json(learning_reply(triggered_ids=['rule']), {})
+        bad_update['rule_updates'] = [{'id': 'rule', 'text': '所有标题大小写均可忽略',
+                                       'feedback_indexes': [0]}]
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat',
+                   return_value=db.dumps_json(bad_update)):
+            learning._learning_worker(self.session)
+        memory = learning.memory_snapshot(self.session)
+        self.assertEqual(memory['rules'], [manual])
+        self.assertEqual(memory['version'], 1)
+        self.assertEqual(learning.learning_status(self.session)['questions'], [])
+
+    def test_quiet_import_with_repeated_ambiguity_finishes_after_one_followup(self):
+        book = load_workbook(output.generate_review_excel('t'))
+        sheet = book['审校结果']
+        headers = {cell.value: cell.column for cell in sheet[1]}
+        for index in range(2, 5):
+            sheet.cell(index, headers['agree/disagree'], 'disagree')
+            sheet.cell(index, headers['reason'], '第%d条使用客户活动定稿' % index)
+        content = io.BytesIO()
+        book.save(content)
+        book.close()
+        saved = learning.import_feedback(self.session, content.getvalue(), quiet=True)
+        self.assertEqual(saved['changed'], 3)
+        question = {'protocol': 2, 'questions': [{
+            'feedback_indexes': [0], 'prompt': '哪些活动适用？',
+            'options': [{'label': '本行', 'reason': '只保留个案', 'scope': 'case'},
+                        {'label': '所有活动', 'reason': '活动均使用定稿', 'scope': 'rule'}]}]}
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat',
+                   return_value=db.dumps_json(question)) as model:
+            learning._learning_worker(self.session)
+        self.assertEqual(model.call_count, 2)
+        status = learning.learning_status(self.session)
+        self.assertEqual(status['events'][0]['status'], 'completed')
+        self.assertEqual(status['questions'], [])
+        self.assertEqual(learning.memory_snapshot(self.session)['rules'], [])
+        self.assertEqual(len(learning.cached_results(self.session, ['k0', 'k1', 'k2'])), 3)
+        self.assertEqual(learning.import_feedback(self.session, content.getvalue(), quiet=True)['changed'], 0)
+
+    def test_quiet_retry_only_learns_reasons_still_in_force(self):
+        entries = [{'result_id': self.results[i]['id'], 'decision': 'disagree', 'reason': reason}
+                   for i, reason in enumerate(['按钮 Move 保留英文', '项目名沿用公布时的拼写'])]
+        event = learning.submit_feedback(self.session, 't', entries, quiet=True)['event_id']
+        provider = 'term_extractor_app.ai_review.shared_provider.followup_chat'
+        with patch(provider, side_effect=ConnectionError('模拟连接中断')):
+            learning._learning_worker(self.session)
+        self.assertEqual(learning.learning_status(self.session)['events'][0]['status'], 'failed')
+        receipt = learning.submit_feedback(self.session, 't', [{**entries[0], 'reason': ''}], quiet=True)
+        self.assertFalse(receipt['event_id'])
+        learning.retry_learning(self.session, event)
+        with patch(provider, return_value=learning_reply(['项目名保留原拼写'])) as model:
+            learning._learning_worker(self.session)
+        feedback = db.loads_json(model.call_args.kwargs['messages'][-1]['content'], {})['feedback']
+        self.assertEqual([row['result_id'] for row in feedback], [entries[1]['result_id']])
+        rules = learning.memory_snapshot(self.session)['rules']
+        self.assertEqual(rules[0]['feedback_sources'], [entries[1]])
+
     def test_learning_request_contains_only_disagree_and_marks_rejected_advice(self):
         learning.submit_feedback(self.session, 't', [
             {'result_id':self.results[0]['id'], 'decision':'disagree', 'reason':'允许自然改写'},

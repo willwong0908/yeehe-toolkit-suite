@@ -22,7 +22,7 @@ const ops = {
   readRows:['按物理行读取当前对话附件或已识别的审校附件，可指定工作表及翻页。attachmentId 接受 attached 列表中的 id 或识别后返回的 attachmentId。',{attachmentId:req,sheet:str,offset:integer,limit:integer}],
   inspect:['读取当前工作区文件和附件 ID，表格从第一行开始。',{files:{...strings,required:true}}],
   attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或取得待审文件的 attachmentId 和实际内容。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
-  importFeedback:['导入本项目导出并由用户填写 agree/disagree 与理由的审校结果 Excel。用 attached 返回的 fileId；后端核验项目及条目，并按现有自动学习设置处理。',{fileId:req}],
+  importFeedback:['导入本项目已填写 agree/disagree 的审校结果 Excel，理由可选。使用 attached 返回的 fileId。caseOnly 是本次直接记为个案的条数，learningSubmitted 表示已提交后台学习。',{fileId:req}],
   prepare:['冻结并预览多语言审校映射和用户本轮要求。attachments 与 mappings 的 attachment_id 可使用本会话附件列表 id 或识别后的 attachmentId。表格列索引从 0 开始；非表格可用指针。',{attachments:strings,text:str,
     mappings:{type:'array',items:mapping},sourceLanguage:str,targetLanguages:strings,requirements:str,template:str,termBase:str,translationMemory:str,remoteBases:strings}],
   start:[`对 prepare 返回的 runId 调用一次。传 exportFiles:true 导出 Excel，false 仅要统计；两者都会自动推进整个任务，最多并发 ${parallelBatches} 批。background 时结束本轮等通知，finished 时读取 reports。仅需分步启动时省略 exportFiles。用户明确要求续跑才以原 runId 传 resume:true。`,{runId:req,resume:{type:'boolean'},exportFiles:{type:'boolean'}}],

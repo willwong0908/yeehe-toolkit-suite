@@ -651,17 +651,19 @@ class ReviewProject:
             return self.evidence(a)
         if op == "ignore":
             self.result(a["taskId"],a["resultId"])
-            res = learning.submit_feedback(self.sid,a["taskId"],[{"result_id":a["resultId"],"decision":"disagree","reason":str(a.get("reason") or "")}])
+            res = learning.submit_feedback(self.sid, a["taskId"], [
+                {"result_id": a["resultId"], "decision": "disagree", "reason": str(a.get("reason") or "")}
+            ], quiet=True)
             self.feedback_revision += res["changed"]
-            return {"changed":res["changed"],"learningSubmitted":bool(res["event_id"]),
+            return {"changed":res["changed"],"caseOnly":res["case_only"],"learningSubmitted":bool(res["event_id"]),
                     "learningEnabled":learning.options()["learning_enabled"],"exportWarning":res["export_error"],
                     "questions":learning_qa.questions(self.sid)}
         if op in ("feedbackFile", "importFeedback"):
             path = self.workspace_path(a["file"]) if op == "feedbackFile" else Path(a["path"])
             with path.open("rb") as stream:
-                res = learning.import_feedback(self.sid,stream)
+                res = learning.import_feedback(self.sid, stream, quiet=True)
             self.feedback_revision += res["changed"]
-            return {"changed":res["changed"], "learningSubmitted":bool(res["event_id"]),
+            return {"changed":res["changed"], "caseOnly":res["case_only"], "learningSubmitted":bool(res["event_id"]),
                     "learningEnabled":learning.options()["learning_enabled"], "exportWarning":res["export_error"]}
         if op == "memory":
             info = learning.learning_status(self.sid)

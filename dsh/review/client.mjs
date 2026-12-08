@@ -50,10 +50,21 @@ window.__ModuleLoader__.load({
       return h(R.Fragment,null,h("p",{className:"minus"},"− 原译文　",...change(left,"del")),h("p",{className:"plus"},"+ 修改建议　",...change(right,"ins")));
     }
     function ResultRow({row,taskId,call,sendAgent,onIgnored}) {
-      const [ignoring,setIgnoring]=useState(false),[asking,setAsking]=useState(false);
+      const [editingReason,setEditingReason]=useState(false),[asking,setAsking]=useState(false);
       const [reason,setReason]=useState(""),[question,setQuestion]=useState(""),{act,busy,error}=useAction();
       const location=[row.source_file,row.sheet_name,row.row_number?"第 "+row.row_number+" 行":row.segment_id].filter(Boolean).join(" · ");
       const ignored=row.feedback?.decision==="disagree";
+      function saveIgnore(value){
+        return act(async()=>{
+          const receipt=await call("ignore",{taskId,resultId:row.id,reason:value});
+          setEditingReason(false);
+          await onIgnored(receipt,location);
+        });
+      }
+      function toggleReason(){
+        if(!editingReason)setReason(ignored?row.feedback.reason||"":"");
+        setEditingReason(!editingReason);setAsking(false);
+      }
       return h("article",{"data-outcome":row.kind},h("small",null,location),h("h3",null,
         labels[row.kind]?h("span",{className:"outcome"},labels[row.kind]):"未生成结论",
         (row.issue_type?" · "+row.issue_type:""),ignored&&h("small",null," · 已忽略")),
@@ -63,13 +74,12 @@ window.__ModuleLoader__.load({
         ignored&&row.original_judgment&&h("details",null,h("summary",null,"查看 AI 原判定"),
           h("p",null,["不通过",row.original_judgment.issue_type,row.original_judgment.issue].filter(Boolean).join(" · ")),
           row.original_judgment.suggestion&&h(Difference,{before:row.target_text||"",after:row.original_judgment.suggestion})),
-        row.feedback?.reason&&h("small",null,"忽略原因 · "+row.feedback.reason),
-        h("div",{className:"actions"},row.has_issue&&!ignored&&button(ignoring?"收起忽略":"忽略",()=>{setIgnoring(!ignoring);setAsking(false)}),
-          button(asking?"收起追问":"追问",()=>{setAsking(!asking);setIgnoring(false)})),
-        ignoring&&h("div",null,field("忽略原因（可选）",area(reason,setReason)),button("确认忽略",()=>act(async()=>{
-          const receipt=await call("ignore",{taskId,resultId:row.id,reason});
-          setIgnoring(false);await onIgnored(receipt,location);
-        }),busy,true)),
+        row.feedback?.reason&&h("small",null,(ignored?"忽略原因":"反馈原因")+" · "+row.feedback.reason),
+        h("div",{className:"actions"},row.has_issue&&!ignored&&!editingReason&&button("忽略",()=>saveIgnore(""),busy),
+          (row.has_issue||ignored)&&button(editingReason?"取消填写":ignored?(row.feedback.reason?"修改原因":"补充原因"):"填写忽略原因",toggleReason,busy),
+          button(asking?"收起追问":"追问",()=>{setAsking(!asking);setEditingReason(false)},busy)),
+        editingReason&&h("div",null,field("忽略原因",area(reason,setReason,"例如：本项目的技能名保留英文")),
+          button(ignored?"保存原因":"忽略并保存原因",()=>saveIgnore(reason.trim()),busy||!reason.trim(),true)),
         asking&&h("div",null,field("关于这一条的问题",area(question,setQuestion,"例如：为什么这里需要改？")),
           button("发送到当前项目对话",()=>act(async()=>{
             await sendAgent("请用 yeehe_review_anchor 读取 taskId="+taskId+"、resultId="+row.id+"。问题："+question.trim());
@@ -100,8 +110,8 @@ window.__ModuleLoader__.load({
       },[id,offset,kind,props.sessionId]);
       function go(next){setOffset(next);heading.current?.scrollIntoView({block:"start"})}
       async function onIgnored(receipt,location){
-        const status=!receipt.changed?"此条反馈已保存":receipt.learningSubmitted?"已保存忽略反馈，已提交自动学习":
-          !receipt.learningEnabled?"已保存忽略反馈，自动学习已关闭":"已保存忽略反馈";
+        const status=!receipt.changed?"此条反馈已保存":receipt.learningSubmitted?"已保存反馈，已提交自动学习":
+          !receipt.learningEnabled?"已保存反馈，自动学习已关闭":receipt.caseOnly?"已忽略，仅记录本条":"已保存反馈";
         setNotice([location,status,receipt.exportWarning].filter(Boolean).join(" · "));
         notifyLearning(props.sessionId);await reload();
       }
@@ -209,7 +219,7 @@ window.__ModuleLoader__.load({
           clearTimeout(timer);
           try {
             if(!document.hidden){
-              const result=await call("learningActivity",taskId?{taskId}:{});
+              const result=await call("learningActivity",{taskId});
               if(active&&generation===request){
                 setActivity(result);setError("");
                 if(result.feedbackRevision!==feedbackRevision){
@@ -227,13 +237,12 @@ window.__ModuleLoader__.load({
         return ()=>{active=false;clearTimeout(timer);window.removeEventListener("yeehe-review:learning",onEvent);document.removeEventListener("visibilitychange",onVisible)};
       },[sessionId,taskId]);
       const latest=activity?.latest;
-      if(!activity?.questions.length&&!latest&&!error)return null;
+      if(!latest&&!error)return null;
       const status={queued:"已加入学习队列",running:"正在分析反馈",completed:"最近一次反馈已处理",failed:"学习失败"};
-      return h("section",{className:"yr yr-learning",style:taskId?undefined:{padding:"0 16px",maxHeight:"32vh",overflow:"auto"}},h("style",null,css),
+      return h("section",{className:"yr yr-learning"},h("style",null,css),
         error&&h("p",{role:"alert"},error),
         latest&&h("p",{role:"status"},(status[latest.status]||"反馈等待确认")+" · 当前审校规范 v"+activity.version),
-        latest?.status==="failed"&&h("p",{role:"alert"},latest.error," 可在「审校规范」中重试。"),
-        h(PendingQuestions,{questions:activity?.questions,enabled:activity?.enabled,call,completed:()=>notifyLearning(sessionId)}));
+        latest?.status==="failed"&&h("p",{role:"alert"},latest.error," 可在「审校规范」中重试。"));
     }
     function History({history,call,busy,restore}){
       const [version,setVersion]=useState(null),[data,setData]=useState(null),ref=useRef(0);
@@ -351,7 +360,7 @@ window.__ModuleLoader__.load({
         ...(tasks||[]).map(t=>h("article",{key:t.id},h("strong",null,t.target_language),h("p",null,t.completed_count+" / "+t.total_count+" 条 · "+({completed:"完成",completed_with_errors:"部分失败",failed:"失败",running:"审校中",pending:"等待开始",recovering:"重试中"})[t.status]),
           button("打开报告",()=>openReport({id:t.id}),!t.completed_count))),error&&h("p",{role:"alert"},error));
     }
-    function Panel(p){return p.view==="learning"?h(LearningActivity,p):p.view==="tasks"?h(TaskList,p):h(Manage,p)}
+    function Panel(p){return p.view==="learning"?null:p.view==="tasks"?h(TaskList,p):h(Manage,p)}
     return {inject:["slots","uiWorkspace"],apply(ctx) {
       const pickLegacyFolder=()=>globalThis.__DSH_DIRECTORY_PICKER__?.pick()??ctx.uiWorkspace.pickDirectory();
       for(const [slot,Component] of [["yeehe.workbench.tool",Panel],["yeehe.workbench.report",Report]]){

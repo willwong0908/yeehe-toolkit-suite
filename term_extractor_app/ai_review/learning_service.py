@@ -9,7 +9,10 @@ from typing import Any, BinaryIO
 
 from .database import get_connection, dumps_json, loads_json, utc_now
 from .settings_service import get_setting, set_setting
-from .learning_protocol import LEARNING_POLICY, validate_proposal, enrich_rules, missing_reason_questions
+from .learning_protocol import (
+    LEARNING_POLICY, QUIET_LEARNING_POLICY, validate_proposal, enrich_rules,
+    missing_reason_questions, is_generalizable,
+)
 from .learning_qa import save_questions, save_revision
 from . import rule_compaction
 
@@ -40,7 +43,10 @@ def build_learning_messages(old: dict, feedback: list[dict]) -> list[dict]:
             'rejected_ai_judgment': {key: item.get(key, '') for key in
                                      ('issue_type', 'issue', 'suggestion')},
         })
-    return [{'role': 'system', 'content': LEARNING_SYSTEM_PROMPT},
+    policy = LEARNING_SYSTEM_PROMPT
+    if feedback and all(item.get('quiet_learning') for item in feedback):
+        policy = QUIET_LEARNING_POLICY
+    return [{'role': 'system', 'content': policy},
             {'role': 'user', 'content': dumps_json({
                 'operation': 'update' if old['version'] else 'create',
                 'old_rules': [rule_compaction.model_rule(r) for r in old['rules']], 'feedback': evidence})}]
@@ -317,13 +323,14 @@ def apply_memory_update(old: list[dict], response: dict, feedback: list[dict] | 
     return rules
 
 
-def submit_feedback(session_id: str, task_id: str, entries: list[dict]) -> dict:
+def submit_feedback(session_id: str, task_id: str, entries: list[dict], *, quiet: bool = False) -> dict:
     if not entries:
-        return {'changed': 0, 'event_id': '', 'export_error': ''}
+        return {'changed': 0, 'case_only': 0, 'event_id': '', 'export_error': ''}
     event_id = uuid.uuid4().hex
     learning = []
     accepted_pairs = []
     changed = 0
+    requeued = False
     now = utc_now()
     with get_connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -361,25 +368,34 @@ def submit_feedback(session_id: str, task_id: str, entries: list[dict]) -> dict:
             # A later human correction supersedes earlier pending evidence, while
             # retaining the other feedback items from the same queued batch.
             if previous:
-                events=conn.execute("SELECT id,payload_json FROM review_learning_events WHERE session_id=? AND status IN ('queued','running','needs_input')",(session_id,)).fetchall()
+                events=conn.execute("SELECT id,status,payload_json FROM review_learning_events WHERE session_id=? AND "
+                                    "(status IN ('queued','running','needs_input') OR (? AND status='failed'))",
+                                    (session_id, quiet)).fetchall()
                 for event in events:
                     pending_feedback=loads_json(event['payload_json'],[])
                     remaining=[item for item in pending_feedback if item.get('result_id')!=result_id]
                     if len(remaining)==len(pending_feedback):
                         continue
                     conn.execute("UPDATE review_learning_questions SET status='superseded',updated_at=? WHERE event_id=? AND status='pending'",(now,event['id']))
+                    status = 'superseded'
+                    if remaining:
+                        status = 'failed' if event['status'] == 'failed' else 'queued'
+                        requeued = requeued or status == 'queued'
                     conn.execute('UPDATE review_learning_events SET payload_json=?,status=?,updated_at=? WHERE id=?',
-                                 (dumps_json(remaining),'queued' if remaining else 'superseded',now,event['id']))
+                                 (dumps_json(remaining),status,now,event['id']))
             changed += 1
             if decision == 'disagree':
                 if not original.get('has_issue'):
                     raise ValueError('只有 AI 判断有问题的条目可提交误报反馈')
                 accepted = {'id': row['item_id'], 'has_issue': False, 'issue_type': '', 'issue': '', 'suggestion': ''}
                 accepted_pairs.append((dict(row), accepted))
+            if quiet and not is_generalizable({'reason': reason, 'quiet_learning': True}):
+                continue
             if decision == 'disagree' or (decision == 'agree' and original.get('has_issue') and reason and reason not in {'确实有错','有错','同意'}):
                 learning.append({**{key: original.get(key, '') for key in
                                     ('source_text', 'target_text', 'issue_type', 'issue', 'suggestion')},
                                  'result_id': result_id,
+                                 **({'quiet_learning': True} if quiet else {}),
                                  'decision': decision,
                                  'reason': reason, 'info': loads_json(original.get('info_json'), []),
                                  'review_requirements': str(config.get('review_requirements') or config.get('system_prompt') or ''),
@@ -394,9 +410,10 @@ def submit_feedback(session_id: str, task_id: str, entries: list[dict]) -> dict:
         else:
             event_id = ''
     export = regenerate_output(session_id, task_id) if changed else {'output_path': '', 'export_error': ''}
-    if event_id:
+    if event_id or (requeued and enabled):
         start_learning(session_id)
-    return {'changed': changed, 'event_id': event_id, 'task_id': task_id, **export}
+    return {'changed': changed, 'case_only': changed - (len(learning) if event_id else 0),
+            'event_id': event_id, 'task_id': task_id, **export}
 
 
 def regenerate_output(session_id: str, task_id: str) -> dict:
@@ -413,7 +430,7 @@ def regenerate_output(session_id: str, task_id: str) -> dict:
         return {'output_path': '', 'export_error': '反馈已保存，Excel 输出失败，可重试：' + str(exc)}
 
 
-def import_feedback(session_id: str, content: bytes | BinaryIO) -> dict:
+def import_feedback(session_id: str, content: bytes | BinaryIO, *, quiet: bool = False) -> dict:
     from openpyxl import load_workbook
     book = load_workbook(io.BytesIO(content) if isinstance(content, (bytes, bytearray)) else content,
                          read_only=True, data_only=False)
@@ -438,7 +455,7 @@ def import_feedback(session_id: str, content: bytes | BinaryIO) -> dict:
             entries.append({'result_id': str(get('_result_id') or ''), 'decision': decision,
                             'reason': str(get('reason') or ''), 'source_text': str(get('原文') or ''),
                             'target_text': str(get('译文') or '')})
-        return submit_feedback(session_id, str(meta.get('task_id') or ''), entries)
+        return submit_feedback(session_id, str(meta.get('task_id') or ''), entries, quiet=quiet)
     finally:
         book.close()
 
@@ -488,6 +505,21 @@ def _learn_from_feedback(old, feedback, event):
         return proposal
     proposal = rule_compaction.reuse_identical(proposal,eligible,feedback)
     return rule_compaction.check_new_rules(proposal,eligible,lambda policy,payload: _ask_rules(event,'reuse',policy,payload))
+
+
+def _quiet_proposal(old, feedback, event):
+    # A validated question identifies the uncertain evidence. Rebuild the
+    # proposal from the remaining examples so references stay local and valid.
+    for _ in range(2):
+        proposal = _learn_from_feedback(old, feedback, event)
+        questions = proposal.get('questions')
+        if not questions:
+            return proposal, feedback
+        uncertain = {i for question in questions for i in question['feedback_indexes']}
+        feedback = [item for i, item in enumerate(feedback) if i not in uncertain]
+        if not feedback:
+            break
+    return {'protocol': 2, 'triggered_ids': [], 'new_rules': []}, []
 
 
 def _ask_rules(event, purpose, policy, payload):
@@ -541,8 +573,10 @@ def _learning_worker(session_id: str) -> None:
                     raise ValueError('自主学习已关闭，反馈保留；开启后可重试')
                 old = memory_snapshot(session_id)
                 feedback = loads_json(event['payload_json'], [])
-                preflight=missing_reason_questions(feedback)
-                if preflight:
+                quiet = bool(feedback) and all(item.get('quiet_learning') for item in feedback)
+                if quiet:
+                    proposal, feedback = _quiet_proposal(old, feedback, event)
+                elif preflight := missing_reason_questions(feedback):
                     proposal={'protocol':2,'questions':preflight}
                 elif feedback and all(item.get('learning_scope')=='case' for item in feedback):
                     proposal={'protocol':2,'triggered_ids':[],'new_rules':[],'associations':[],'case_only_indexes':list(range(len(feedback)))}
@@ -589,7 +623,7 @@ def _learning_worker(session_id: str) -> None:
                 from .session_store import add_message, emit_event
                 if pending:
                     add_message(session_id,'assistant','learning_notice','这次反馈的学习范围需要确认，请在下方选择解释；不影响审校继续执行。')
-                elif has_updates:
+                elif has_updates and not quiet:
                     add_message(session_id,'assistant','learning_confirmation',f"审校规范已更新至 v{next_version}。\n"+'\n'.join(rule['text'] for rule in compacted if rule['id'] not in {r['id'] for r in old['rules']}))
                 emit_event(session_id,'learning.updated',{'event_id':event['id'],'needs_input':pending})
                 _add_log(event['task_id'], 'info', '学习等待聊天确认' if pending else '自主学习完成')
