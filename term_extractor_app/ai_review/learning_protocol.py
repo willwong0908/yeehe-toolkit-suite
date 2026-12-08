@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
+from unicodedata import category
 
 _EVIDENCE_POLICY = """你负责根据人工审校反馈提炼最小且有依据的会话规范。
 feedback 包含用户 decision（disagree=否定原AI报错，agree=确认报错）、理由、原译文、上下文、当时审校要求及术语。
@@ -46,9 +47,15 @@ def is_generalizable(feedback: dict) -> bool:
     reason=str(feedback.get('reason') or '').strip().strip('。.!！')
     vague={'','忽略','可以','没问题','不报','ok','符合上下文','确实有错'}
     if feedback.get('quiet_learning'):
-        reason = reason.strip('，,；;？? ').strip()
+        start, end = 0, len(reason)
+        while start < end and (reason[start].isspace() or category(reason[start]).startswith('P')):
+            start += 1
+        while end > start and (reason[end - 1].isspace() or category(reason[end - 1]).startswith('P')):
+            end -= 1
+        reason = ' '.join(reason[start:end].split())
         vague.update({'同意', '不同意', '误报', '跳过', '本次忽略', '仅本条', '仅此条', '不采纳',
-                      '有错', '没有问题', '可以接受', 'ignore', 'skip', 'agree', 'disagree', 'false positive'})
+                      '有错', '没有问题', '可以接受', 'ignore', 'skip', 'agree', 'disagree', 'false positive',
+                      'n/a', '无', '无理由'})
     return feedback.get('learning_scope')!='case' and reason.casefold() not in vague
 
 
@@ -125,10 +132,17 @@ def validate_proposal(response: dict, old: dict, feedback: list[dict]) -> dict:
     covered={i for entry in associations for i in entry['feedback_indexes']}
     for entry in response.get('new_rules',[]):
         covered.update(entry['feedback_indexes'])
+    case_only = set()
     for i in response.get('case_only_indexes',[]):
-        indices([i],feedback)
-        covered.add(i)
-    if covered!=set(range(len(feedback))):
+        case_only.update(indices([i], feedback))
+    if case_only and all(item.get('quiet_learning') for item in feedback):
+        examples = [entry.get('few_shot') for field in ('new_rules', 'few_shot_updates')
+                    for entry in response.get(field, []) if isinstance(entry, dict)]
+        if case_only & covered or any(isinstance(example, dict)
+                                     and type(example.get('feedback_index')) is int
+                                     and example['feedback_index'] in case_only for example in examples):
+            raise ValueError('仅保留个案的反馈不能用于规范或规范案例')
+    if covered | case_only != set(range(len(feedback))):
         raise ValueError('部分反馈未说明是形成规范、复用规范还是仅保留个案')
     return response
 

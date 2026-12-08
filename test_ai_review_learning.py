@@ -417,6 +417,41 @@ class ReviewLearningTests(unittest.TestCase):
         self.assertEqual(snapshot['version'], 1)
         self.assertEqual(snapshot['rules'][0]['feedback_sources'], [entry])
 
+    def test_quiet_placeholder_reasons_stay_local_without_model_calls(self):
+        reasons = ['误报。？', 'N/A', '—']
+        entries = [{'result_id': result['id'], 'decision': 'disagree', 'reason': reason}
+                   for result, reason in zip(self.results, reasons)]
+        with patch('term_extractor_app.ai_review.shared_provider.followup_chat') as model:
+            receipt = learning.submit_feedback(self.session, 't', entries, quiet=True)
+            learning._learning_worker(self.session)
+        self.assertEqual(receipt['case_only'], 3)
+        self.assertFalse(receipt['event_id'])
+        model.assert_not_called()
+        self.assertEqual(len(learning.cached_results(self.session, ['k0', 'k1', 'k2'])), 3)
+
+    def test_quiet_proposal_rejects_learning_or_examples_from_case_only_evidence(self):
+        entries = [{'result_id': result['id'], 'decision': 'disagree',
+                    'reason': '本条应使用活动定稿，不代表其他语境'}
+                   for result in self.results[:2]]
+        learning.submit_feedback(self.session, 't', entries, quiet=True)
+        reply = db.loads_json(learning_reply(['活动文字沿用定稿']), {})
+        reply['case_only_indexes'] = [0, 1]
+        provider = 'term_extractor_app.ai_review.shared_provider.followup_chat'
+        with patch(provider, return_value=db.dumps_json(reply)):
+            learning._learning_worker(self.session)
+        status = learning.learning_status(self.session)
+        self.assertEqual(status['events'][0]['status'], 'failed')
+        self.assertIn('仅保留个案', status['events'][0]['error'])
+        self.assertEqual(learning.memory_snapshot(self.session)['rules'], [])
+        self.assertFalse(status['questions'])
+        self.assertEqual(len(learning.cached_results(self.session, ['k0', 'k1'])), 2)
+
+        feedback = [{'quiet_learning': True, 'reason': entry['reason']} for entry in entries]
+        reply['case_only_indexes'] = [1]
+        reply['new_rules'][0]['few_shot'] = {'feedback_index': 1}
+        with self.assertRaisesRegex(ValueError, '仅保留个案'):
+            learning.validate_proposal(reply, {'rules': []}, feedback)
+
     def test_quiet_batch_only_learns_from_resolved_evidence(self):
         reasons = ['没问题', '这行应以客户活动口径为准', '按钮 Move 统一保留英文']
         entries = [{'result_id': result['id'], 'decision': 'disagree', 'reason': reason}
