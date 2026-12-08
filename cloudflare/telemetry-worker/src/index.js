@@ -878,6 +878,37 @@ function normalizeFeedbackBody(body) {
   };
 }
 
+function parseSuggestion(text) {
+  const match = /^\[译禾产品建议 ([0-9a-f]{64})\]\n功能：([^\r\n]+)\n建议：([^\r\n]+)$/u.exec(text);
+  if (!match) return null;
+  const normalize = value => value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+  return { hash: match[1], module: normalize(match[2]), summary: normalize(match[3]) };
+}
+
+async function findSuggestion(session, recordsPath, suggestion) {
+  const marker = `[译禾产品建议 ${suggestion.hash}]`;
+  const body = JSON.stringify({
+    field_names: [FEEDBACK_FIELD_TEXT],
+    filter: { conjunction: "and", conditions: [{ field_name: FEEDBACK_FIELD_TEXT, operator: "contains", value: [marker] }] },
+  });
+  let pageToken = "";
+  do {
+    const params = new URLSearchParams({ page_size: "50" });
+    if (pageToken) params.set("page_token", pageToken);
+    const data = await feishuJson(session, `${recordsPath}/search?${params}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body,
+    });
+    for (const record of data.items || []) {
+      const text = fieldValue(record.fields, [FEEDBACK_FIELD_TEXT]).replace(/^Version: [^\r\n]*\n\n/u, "");
+      const saved = parseSuggestion(text);
+      if (record.record_id && saved?.hash === suggestion.hash &&
+          saved.module === suggestion.module && saved.summary === suggestion.summary) return record.record_id;
+    }
+    pageToken = data.has_more ? data.page_token : "";
+  } while (pageToken);
+  return null;
+}
+
 async function createFeedbackRecord(env, body) {
   async function step(stage, operation) {
     try {
@@ -890,8 +921,21 @@ async function createFeedbackRecord(env, body) {
   if (!normalized.feedback) {
     throw new Error("Feedback text is required.");
   }
+  const suggestion = parseSuggestion(normalized.feedback);
+  if (normalized.feedback.startsWith("[译禾产品建议 ") && (!suggestion || !suggestion.module || !suggestion.summary ||
+      await sha256Hex(JSON.stringify([suggestion.module, suggestion.summary])) !== suggestion.hash)) {
+    throw Object.assign(new Error("Invalid product suggestion or fingerprint."), { status: 400 });
+  }
   const session = await step("feishu_auth", () => createFeishuSession(env));
   const { appToken, tableId } = await step("feedback_table", () => ensureFeedbackTable(session));
+  const recordsPath = `/open-apis/bitable/v1/apps/${appToken}/tables/${tableId}/records`;
+  const receipt = (id, existing) => ({
+    ok: true, app_token: appToken, table_id: tableId, record_id: id, ...(suggestion ? { existing } : {}),
+  });
+  if (suggestion) {
+    const id = await step("record", () => findSuggestion(session, recordsPath, suggestion));
+    if (id) return receipt(id, true);
+  }
   const screenshotToken = normalized.screenshotAttachment
     ? await step("attachment", () => uploadAttachment(session, appToken, normalized.screenshotAttachment))
     : "";
@@ -910,22 +954,27 @@ async function createFeedbackRecord(env, body) {
     fields[FEEDBACK_FIELD_LOG] = [{ file_token: logToken }];
   }
 
-  const hash = /^\[译禾插件修复 ([0-9a-f]{64})\]\n/.exec(normalized.feedback)?.[1];
-  // Retrying a repair after a lost response must reuse the same record creation token.
+  const hash = suggestion?.hash || /^\[译禾插件修复 ([0-9a-f]{64})\]\n/.exec(normalized.feedback)?.[1];
+  // Feishu serializes concurrent creates for the same client_token.
   const query = hash ? `?client_token=${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}` : "";
-  const created = await step("record", () => feishuJson(session, `/open-apis/bitable/v1/apps/${appToken}/tables/${tableId}/records${query}`, {
-    method: "POST",
-    headers: { "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify({ fields }),
-  }));
-  if (!created.record?.record_id) throw Object.assign(new Error("Missing feedback record receipt."), { stage: "record" });
-
-  return {
-    ok: true,
-    app_token: appToken,
-    table_id: tableId,
-    record_id: created.record?.record_id,
-  };
+  return step("record", async () => {
+    try {
+      const created = await feishuJson(session, recordsPath + query, {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ fields }),
+      });
+      if (!created.record?.record_id) throw new Error("Missing feedback record receipt.");
+      return receipt(created.record.record_id, false);
+    } catch (error) {
+      // A competing create or a lost response may already have written the row.
+      if (suggestion) {
+        const id = await findSuggestion(session, recordsPath, suggestion);
+        if (id) return receipt(id, true);
+      }
+      throw error;
+    }
+  });
 }
 
 async function loadEventRows(env) {
@@ -1419,7 +1468,7 @@ export default {
             message: String(error?.message || "Feedback submission failed."),
             stage: error?.stage,
           },
-          500
+          error?.status === 400 ? 400 : 500
         );
       }
     }
