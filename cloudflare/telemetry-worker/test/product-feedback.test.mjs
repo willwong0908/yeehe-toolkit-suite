@@ -36,7 +36,7 @@ function sendFromDesktop(sessionId, summary) {
   const ctx = {
     tools: { register(value) { tool = value } }, systemPrompt: { section() {} },
     sessionQuery: { observeSession: async () => ({ events, inheritedEventCount: 0, [Symbol.dispose]() {} }) },
-    approval: { config: { policy: 'never' }, overrideOf: () => undefined },
+    get(name) { assert.equal(name, 'userQuestions'); return { ask: async ({questions}) => ({answers:[{id:questions[0].id, selected:['确认提交']}]}) } },
   }
   installProductFeedback(ctx, (report, options) => sendFeedback(report, {
     ...options, fetchImpl: (url, request) => worker.fetch(new Request(url, request), environment),

@@ -31,7 +31,7 @@ export function apply(ctx) {
   const registerHelp = installHelp(ctx)
   installProductFeedback(ctx)
   registerHelp('产品建议', '在通用对话或项目对话中直接说出希望小助手怎么改。',
-    '例如「希望审校报告支持按问题类型排序」。小助手将功能名称和建议摘要提交到维护团队的反馈清单。审批模式为「询问」时，先核对提交内容再确认。在对话中查看反馈记录编号。', {inGeneralChat:true})
+    '例如「希望审校报告支持按问题类型排序」。小助手将功能名称和建议摘要提交到维护团队的反馈清单。发送前会显示飞书反馈表和实际摘要，确认后才提交，与会话审批模式无关。在对话中查看反馈记录编号。', {inGeneralChat:true})
   ctx.inject(['sandboxPolicy','approval'],installPluginRepair)
   const activity=createActivity()
   ctx.on('dispose',activity.dispose)

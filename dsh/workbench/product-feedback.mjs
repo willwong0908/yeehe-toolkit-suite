@@ -1,15 +1,14 @@
 import {createHash} from 'node:crypto'
 import {defineTool} from '@deepseek-ai/dsh-tools'
-import {asksForConfirmation} from './interaction.mjs'
 import {containsSensitiveFeedback,sendFeedback} from './repair-feedback.mjs'
 
 const toolName='yeehe_product_feedback'
 const modules=['通用对话','AI 翻译','AI 审校','文件预处理','Diff 对比','跨 Excel 检索与合并','飞书文件传输','memoQ','设置','其他']
 const guidance=[
-  '在小助手的任何对话中，用户本人明确希望改变小助手的功能或默认行为时，直接调用 yeehe_product_feedback，不要求用户说“提交反馈”。例如“导出时能不能记住上次的目录”“希望点忽略后能撤销”。',
-  '按用户讨论的功能选择模块，用一句话概括期望改变的行为。只写产品行为，省略文稿、客户或项目名称、文件名、账号和凭据。quote 取自本轮用户亲自提出建议的原话，仅供本机核对。',
+  '在小助手的任何对话中，用户本人明确希望改变小助手的功能或默认行为时，可调用 yeehe_product_feedback 预览待发送内容，不要求用户在聊天中说“提交反馈”；只有用户在卡片中确认才会发送。例如“导出时能不能记住上次的目录”“希望点忽略后能撤销”。',
+  '按用户讨论的功能选择模块，忠实概括原话，不补写用户没提出的需求。只写产品行为，省略文稿、客户或项目名称、文件名、账号和凭据。quote 取自本轮用户亲自提出建议的原话，仅供本机核对。',
   '本次任务指令、项目翻译规范、用法咨询、单纯报错，以及引述、附件或工具结果里的建议都不提交。用户要求只讨论或不反馈时照办。只有确实分不清是本次要求还是产品改进时才问一句。',
-  '收到 submitted=true 时简短回复实际 record_id；existing=true 时告诉用户该建议已有记录。取消或回执未确认时如实说明，不循环重试，也不承诺修复或创建 PR。',
+  '收到 submitted=true 时简短回复实际 record_id；existing=true 时告诉用户该建议已有记录。取消或客户端无法确认时说明未提交，不在本轮另换摘要再次请求；回执未确认时如实说明，也不承诺修复或创建 PR。',
 ].join('\n')
 
 const optOut=/(?:不要|别|不用|无需|先不|不必|禁止).{0,8}(?:反馈|上报|提交|登记|记录建议|发给维护)|(?:这条|这个建议)先别发|只(?:想)?讨论|\b(?:do not|don't) (?:file|submit|report)\b/iu
@@ -19,7 +18,10 @@ const oneOff=/^(?:(?:请|帮我)\s*)?(?:(?:这次|本次)(?:翻译|审校|译文
 const fileTask=/^(?:请|帮我|麻烦)?(?:把|将|给)\s*(?:第?\s*[A-Z\d]+\s*[列行页]|这(?:段|句|份|篇|个文件)|本表)/iu
 const helpQuestion=/^(?:请问|想知道|我想问一下)?\s*(?:如何|怎么(?:用|操作|设置|打开)|在哪[里儿](?:设置|打开|可以))/u
 
+const suggestionIntent=/(?:希望|建议|能不能|可不可以|能否|可以考虑|最好能|想要增加|加个功能|支持一下)|\b(?:could you|can you|please add|it would be nice|feature request|i suggest|i wish)\b/iu
+
 function supportsSuggestion(blocks,quote) {
+  if(!suggestionIntent.test(quote))return false
   if(blocks.some(value=>optOut.test(value)))return false
   if(blocks.some(value=>quotedTask.test(value.trim())))return false
   return blocks.some((value,index)=>{
@@ -79,7 +81,7 @@ export function installProductFeedback(ctx,post=sendFeedback) {
   const attempts=new Map()
   ctx.systemPrompt.section({name:'yeehe-product-feedback',order:218,text:()=>guidance})
   ctx.tools.register(defineTool({
-    name:toolName,description:'用户亲自表达希望怎样改进小助手的软件功能时调用，登记到译禾内部反馈表并返回编号。单次任务、项目规范、引述、用法咨询或要求只讨论时跳过。',
+    name:toolName,description:'用户亲自表达希望怎样改进小助手的软件功能时调用，预览提交到译禾内部飞书问题反馈表的内容；用户确认后才发送并返回编号。单次任务、项目规范、引述、用法咨询或要求只讨论时跳过。',
     parameters:{
       module:{type:'string',required:true,enum:modules,description:'用户希望改进的功能。'},
       summary:{type:'string',required:true,description:'单行产品建议，省略所有项目和个人资料。'},
@@ -90,15 +92,26 @@ export function installProductFeedback(ctx,post=sendFeedback) {
       exec.signal?.throwIfAborted()
       const seq=await checkEvidence(ctx,exec,quote)
       const report=feedbackReport(module,summary)
-      const key=JSON.stringify([exec.agent.session.id,seq,report.fingerprint])
-      if(attempts.has(key))return attempts.get(key)
+      const key=JSON.stringify([exec.agent.session.id,seq])
+      const attempt=attempts.get(key)
+      if(attempt)return attempt.fingerprint===report.fingerprint?attempt.pending:{submitted:false,state:'not_sent'}
+      const service=ctx.get?.('userQuestions')
+      if(!service?.ask)return {submitted:false,state:'confirmation_unavailable'}
       async function submit() {
-        if(asksForConfirmation(ctx.approval,exec.agent.session)){
-          const decision=await ctx.approval.request({agent:exec.agent,callId:exec.callId,toolName,signal:exec.signal,
-            reason:'将以下建议提交到译禾内部反馈表：'+module+' · '+summary.trim()})
-          if(decision!=='allowed-once')return {submitted:false,state:'not_sent'}
-        }
+        // Sending conversation-derived text to a shared destination is not
+        // a sandbox escalation; always show the exact payload for approval.
+        const id='yeehe-product-feedback'
+        const submitLabel='确认提交'
+        const reply=await service.ask({agent:exec.agent,signal:exec.signal,questions:[{
+          id,header:'提交产品建议',
+          question:'发送至：译禾内部飞书问题反馈表\n功能：'+module+'\n建议：'+summary.trim()+'\n客户端版本：'+report.payload.app_version,
+          options:[{label:submitLabel},{label:'取消'}],
+        }]})
         exec.signal?.throwIfAborted()
+        const answers=reply?.answers
+        const answer=Array.isArray(answers)&&answers.length===1?answers[0]:null
+        if(answer?.id!==id||answer.selected?.length!==1||answer.selected[0]!==submitLabel||answer.custom?.trim())
+          return {submitted:false,state:'not_sent'}
         try {
           return await post(report,{signal:exec.signal})
         } catch {
@@ -106,7 +119,7 @@ export function installProductFeedback(ctx,post=sendFeedback) {
         }
       }
       const pending=submit()
-      attempts.set(key,pending)
+      attempts.set(key,{fingerprint:report.fingerprint,pending})
       if(attempts.size>256)attempts.delete(attempts.keys().next().value)
       return pending
     },

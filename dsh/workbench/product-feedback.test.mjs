@@ -16,7 +16,7 @@ const secret='未公开的项目对白样本'
 const human=(...parts)=>({type:'user/message',data:{role:'user',source:{kind:'user'},content:parts}})
 const text=value=>({type:'text',text:value})
 
-function fixture({policy='never',decision='allowed-once',response={ok:true,record_id:'recFixture1'}}={}) {
+function fixture({policy='never',decision='确认提交',hasQuestions=true,response={ok:true,record_id:'recFixture1'}}={}) {
   let tool,section
   const requests=[], approvals=[],controller=new AbortController()
   const events=[]
@@ -28,7 +28,12 @@ function fixture({policy='never',decision='allowed-once',response={ok:true,recor
       assert.equal(id,session.id);assert.equal(options.projectionMode,'none');assert.equal(options.signal,exec.signal)
       return {events:[...events],inheritedEventCount,[Symbol.dispose](){}}
     }},
-    approval:{config:{policy},overrideOf:()=>undefined,async request(options){approvals.push(options);return typeof decision==='function'?decision():decision}}}
+    approval:{config:{policy},request(){assert.fail('approval policy is not submit consent')}},
+    get(name){assert.equal(name,'userQuestions');return hasQuestions?{async ask(options){
+      approvals.push(options)
+      const selected=typeof decision==='function'?await decision():decision
+      return {answers:[{id:options.questions[0].id,selected:[selected]}]}
+    }}:undefined}}
   const post=(body,options)=>sendFeedback(body,{...options,fetchImpl:async(_endpoint,request)=>{
     requests.push(JSON.parse(request.body))
     return Response.json(response)
@@ -110,20 +115,26 @@ test('only a product suggestion grounded in this user turn can reach approval or
   assert.equal(f.approvals.length,0)
 })
 
-test('ask policy sends on approval, honours cancellation and passes the active tool signal',async()=>{
-  for(const decision of ['rejected','allowed-once']){
-    const f=fixture({policy:'ask',decision})
+test('both policies require the same explicit confirmation and preview the destination and actual payload',async()=>{
+  for(const policy of ['ask','never'])for(const decision of ['取消','确认提交']){
+    const f=fixture({policy,decision})
     f.begin();f.emit(human(text(quote)))
     const result=await f.send()
     assert.equal(f.approvals.length,1)
     const [request]=f.approvals
     assert.equal(request.signal,f.exec.signal)
     assert.equal(request.agent,f.exec.agent)
-    assert.equal(request.callId,f.exec.callId)
-    assert.equal(request.toolName,'yeehe_product_feedback')
-    assert.ok(request.reason.includes(suggestion.summary))
-    assert.equal(f.requests.length,decision==='allowed-once'?1:0)
-    if(decision==='allowed-once')assert.equal(result.record_id,'recFixture1')
+    assert.equal(request.questions.length,1)
+    const preview=request.questions[0].question
+    assert.ok(preview.includes('发送至：译禾内部飞书问题反馈表'))
+    assert.ok(preview.includes('功能：'+suggestion.module))
+    assert.ok(preview.includes('建议：'+suggestion.summary))
+    assert.equal(f.requests.length,decision==='确认提交'?1:0)
+    if(decision==='确认提交'){
+      assert.equal(result.record_id,'recFixture1')
+      assert.ok(preview.includes('客户端版本：'+f.requests[0].app_version))
+      assert.ok(f.requests[0].feedback.endsWith('建议：'+suggestion.summary))
+    }
     else assert.equal(result.state,'not_sent')
   }
 })
@@ -167,7 +178,31 @@ test('aborting a tool call during approval prevents transport even if the dialog
   const outcome=f.send()
   await started.promise
   f.controller.abort()
-  waiting.resolve('allowed-once')
+  waiting.resolve('确认提交')
   await assert.rejects(outcome,{name:'AbortError'})
   assert.equal(f.requests.length,0)
+})
+
+test('plain conversation and missing confirmation UI cannot send',async()=>{
+  const f=fixture()
+  const plain='今天先看一下最新版本。'
+  f.begin();f.emit(human(text(plain)))
+  await assert.rejects(()=>f.send({...suggestion,quote:plain}))
+  assert.equal(f.approvals.length,0)
+  assert.equal(f.requests.length,0)
+  const headless=fixture({hasQuestions:false})
+  headless.begin();headless.emit(human(text(quote)))
+  assert.equal((await headless.send()).state,'confirmation_unavailable')
+  assert.equal(headless.requests.length,0)
+})
+
+test('changing the draft cannot reuse a decision or ask a second time in the same turn',async()=>{
+  for(const decision of ['取消','确认提交']){
+    const f=fixture({decision})
+    f.begin();f.emit(human(text(quote)))
+    await f.send()
+    assert.equal((await f.send({...suggestion,summary:'按语言和角色筛选。'})).state,'not_sent')
+    assert.equal(f.approvals.length,1)
+    assert.equal(f.requests.length,decision==='确认提交'?1:0)
+  }
 })
