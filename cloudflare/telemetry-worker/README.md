@@ -12,6 +12,12 @@
 
 - Worker URL: `https://yeehe-telemetry.willwong0908.workers.dev/collect`
 
+## 小助手产品建议
+
+`POST /feedback` 接收 `app_version` 和三行 `feedback` 文本，依次为 `[译禾产品建议 HASH]`、`功能：模块`、`建议：摘要`。客户端与服务端对模块、摘要分别做 NFKC 标准化、去首尾空白、将连续空白折叠为一个空格，并转换为小写。HASH 为两项按此顺序组成数组，经 `JSON.stringify` 后计算 UTF-8 字节的 SHA-256 小写十六进制。
+
+服务按指纹搜索飞书反馈表，并在创建记录时使用同一幂等令牌。在表内保留原始建议的情况下，相同模块和摘要跨设备、跨版本复用同一条 `record_id`。回执中 `existing: true` 表示本次查到了已有记录。措辞不同的建议分开保存。
+
 ## 当前统计项
 
 - `tool_open.home_guide`

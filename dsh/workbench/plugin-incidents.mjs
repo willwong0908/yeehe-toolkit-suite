@@ -21,7 +21,7 @@ export function installIncidents(ctx,post=sendFeedback) {
   const events=new Map()
   ctx.on('tools/result',(exec,result)=>{
     const id=exec.agent?.session?.id
-    if(!id||!/^yeehe_[a-zA-Z0-9_]{1,80}$/.test(exec.name)||['yeehe_plugin_incident','yeehe_plugin_repair'].includes(exec.name)||exec.signal?.aborted)return
+    if(!id||!/^yeehe_[a-zA-Z0-9_]{1,80}$/.test(exec.name)||['yeehe_plugin_incident','yeehe_plugin_repair','yeehe_product_feedback'].includes(exec.name)||exec.signal?.aborted)return
     const value=result.value
     const failedTask=['failed','execution_failed'].includes(value?.status)||['failed','execution_failed'].includes(value?.state)
     const error=result.isError?result.error:failedTask?{message:String(value.error||value.message||'后台任务失败')}:null

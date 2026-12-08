@@ -7,11 +7,15 @@ const plugins=new Set(['workbench','review','translation-preview','integrations'
 const sensitive=/(?:-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:sk-[\w-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]+|AKIA[0-9A-Z]{16})|\bBearer\s+(?!\$|\{)[\w.\-+/=]{12,}|(?:password|secret|api[_-]?key|access[_-]?token|refresh[_-]?token)\s*["']?\s*[:=]\s*["'][^"'$\n]{6,}["']|(?:[A-Z]:[\\/]|\\\\[^\\\s]+\\|\/(?:Users|home)\/[^/\s]+\/))/i
 const sourceFile=/^[\p{L}\p{N}_. -]+(?:\/[\p{L}\p{N}_. -]+)*\.(?:mjs|js|py|css|md|json|html)$/u
 
+export function containsSensitiveFeedback(text) {
+  return sensitive.test(text)
+}
+
 export function repairFeedbackPayload({plugin,baseHash,summary,diff,version}) {
   if(!plugins.has(plugin)||!/^[a-f0-9]{64}$/.test(baseHash||''))throw Error('修复来源或基线指纹无效。')
   if(typeof summary!=='string'||!summary.trim()||summary.length>1200)throw Error('请提供 1 至 1200 字的问题摘要。')
   if(typeof diff!=='string'||diff.includes('\0')||Buffer.byteLength(diff)>512*1024)throw Error('修复差异超过 512 KiB 或格式无效。')
-  if(sensitive.test(summary)||sensitive.test(diff))throw Error('修复反馈含有疑似凭据或本机路径，请清理后重新提交。')
+  if(containsSensitiveFeedback(summary)||containsSensitiveFeedback(diff))throw Error('修复反馈含有疑似凭据或本机路径，请清理后重新提交。')
   const prefix='dsh/'+plugin+'/'
   const lines=diff.replace(/\r\n/g,'\n').split('\n')
   let files=0,hunks=0
@@ -80,5 +84,6 @@ export async function sendFeedback({fingerprint,payload},{fetchImpl=fetch,signal
     const stage=['feishu_auth','feedback_table','attachment','record'].includes(result?.stage)?'，'+result.stage:''
     throw Error('反馈服务未确认接收（HTTP '+response.status+stage+'，缺少有效记录回执），请按指纹核对：'+fingerprint)
   }
-  return {submitted:true,channel:'译禾内部问题反馈表',fingerprint,record_id:result.record_id}
+  return {submitted:true,channel:'译禾内部问题反馈表',fingerprint,record_id:result.record_id,
+    ...(typeof result.existing==='boolean'?{existing:result.existing}:{})}
 }
