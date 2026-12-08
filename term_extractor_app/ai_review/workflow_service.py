@@ -23,7 +23,8 @@ from .learning_service import memory_snapshot, options as learning_options
 from ..telemetry import track_event
 
 
-def start_session_review(session_id: str, run_id: str | None = None) -> list[dict[str, str]]:
+def start_session_review(session_id: str, run_id: str | None = None, *,
+                         project_rules_by_target: dict[str, dict] | None = None) -> list[dict[str, str]]:
     snapshot = get_session_snapshot(session_id)
     if snapshot is None:
         raise ValueError("审校会话不存在")
@@ -54,6 +55,12 @@ def start_session_review(session_id: str, run_id: str | None = None) -> list[dic
     for target in targets:
         language = str(target.get("language") or "auto")
         units = list(target.get("units") or [])
+        task_memory = frozen_memory
+        explicit = (project_rules_by_target or {}).get(language)
+        if explicit:
+            task_memory = {**frozen_memory, "project_version": explicit["version"], "project_rules": explicit["rules"]}
+            if explicit["rules"]:
+                task_memory["project_account"] = explicit["account"]
         batch_id = create_batch(
             original_filename=f"{session['title']}_{language}",
             stored_path=Path("workspace://") / session_id,
@@ -106,7 +113,7 @@ def start_session_review(session_id: str, run_id: str | None = None) -> list[dic
             monitor_group_id=monitor_group_id,
             monitor_expected_languages=monitor_expected_languages,
             review_requirements=str(plan.get('review_requirements') or ''),
-            frozen_memory=frozen_memory,
+            frozen_memory=task_memory,
             tm_revision=plan.get("tm_revision"),
         )
         link_task(session_id, language, task_id)

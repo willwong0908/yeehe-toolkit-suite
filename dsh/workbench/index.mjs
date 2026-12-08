@@ -1,4 +1,4 @@
-import {getProject, requireProject, projectAction, beginRemoval, endRemoval, saveExecutionModel} from './projects.mjs'
+import {getProject, requireProject, projectAction, beginRemoval, endRemoval, saveExecutionModel,resolveReviewRuleProject} from './projects.mjs'
 import {recoverBatch} from './batch-recovery.mjs'
 import {requestExecutionJson,validateExecutionSelection} from './execution-model.mjs'
 import {createManagedModels,gatewayHoldCodes,managedProvider} from './managed-models.mjs'
@@ -11,6 +11,7 @@ import {installHelp} from './help.mjs'
 import {installIncidents} from './plugin-incidents.mjs'
 import {installPluginRepair} from './plugin-repair.mjs'
 import {installProductFeedback} from './product-feedback.mjs'
+import {installReviewChatLearning} from './review-chat-learning.mjs'
 import {confirmAction} from './interaction.mjs'
 import {createHash} from 'node:crypto'
 import {mkdir} from 'node:fs/promises'
@@ -45,8 +46,31 @@ export function apply(ctx) {
   },{global:true})
   const account=companyAccount(ctx.credentials)
   const auth=process.env.YEEHE_TRANSLATION_PREVIEW==='1'?async()=>({configured:true}):account.auth
+  installReviewChatLearning(ctx,{
+    resolveProject:async(sessionId,projectName,quote)=>{
+      const accountId=await requireAccount()
+      const current=getProject(sessionId)
+      if(current?.module==='translate'&&projectName?.normalize('NFKC').toLowerCase()===current.name.normalize('NFKC').toLowerCase()&&
+          !/审校|漏译|误报|撤销|撤回/u.test(quote))throw Error('这是当前翻译项目的译法约定，请使用翻译项目的风格学习。')
+      return resolveReviewRuleProject(sessionId,projectName,accountId)
+    },
+    call:(...args)=>{
+      const service=ctx.get('yeeheProjectRules')
+      if(!service)throw Error('审校规范服务尚未就绪。')
+      return service.call(...args)
+    }
+  })
   async function requireAccount() {
-    if (!(await auth()).configured) throw Error('请先登录公司账号。')
+    const verified=await auth()
+    if (!verified.configured) throw Error('请先登录公司账号。')
+    return verified.accountId
+  }
+  function requireScopedProject(id,module){
+    if(module!=='review')return requireProject(id,module)
+    return requireAccount().then(accountId=>{
+      const project=requireProject(id,module,accountId??null)
+      return {...project,reviewAccountId:accountId??null}
+    })
   }
   const managed=createManagedModels({readSession:account.read})
   function modelPurpose(module){
@@ -60,7 +84,7 @@ export function apply(ctx) {
     cleaners.set(module,cleaner)
     return ()=>{if(cleaners.get(module)===cleaner)cleaners.delete(module)}
   }
-  async function remove(host,args) {
+  async function remove(host,args,accountId) {
     const {sessionId:id,module}=args
     if(removing.has(id))throw Error('正在删除项目，请稍候。')
     const cleaner=cleaners.get(module)
@@ -68,7 +92,7 @@ export function apply(ctx) {
     removing.add(id)
     let acquired=false, changesStarted=false
     try{
-      const p=beginRemoval(id,module);acquired=true
+      const p=beginRemoval(id,module,accountId);acquired=true
       if(ctx.agents.get(id)?.status==='running'||await cleaner?.isBusy(p))throw Error('项目中仍有工作在运行，请结束后删除。')
       // The official archive admission verifies activity again under its own lock.
       await host.workspaceController.archiveSession({sessionId:id,stopActivity:false})
@@ -82,7 +106,7 @@ export function apply(ctx) {
       return {removed:true}
     }catch(e){if(acquired&&!changesStarted)endRemoval(id,false);throw e}finally{removing.delete(id)}
   }
-  ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey:requireAccount, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
+  ctx.provide('yeeheWorkbench', {getProject, requireProject:requireScopedProject, languageOptions, requireKey:requireAccount, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
     shouldPauseForGatewayError:error=>gatewayHoldCodes.has(error?.code),
     confirmAction:(exec,question,options)=>confirmAction(ctx,exec,question,options),
     executionJson:(route,id,messages,purpose,signal,batch)=>{
@@ -132,14 +156,15 @@ export function apply(ctx) {
           if (op === 'auth') return reply({ok:true,value:await auth()})
           if (op === 'overview') {
             const account=await auth()
-            const projects=projectAction('list',{})
-            return reply({ok:true,value:{auth:account,languageOptions,projects:account.configured?projects:[],
-              ...(account.configured?{}:{projectSessionIds:projects.map(p=>p.sessionId)})}})
+            const all=projectAction('list',{})
+            const projects=account.configured?all.filter(p=>!p.reviewAccountId||p.reviewAccountId===account.accountId):[]
+            return reply({ok:true,value:{auth:account,languageOptions,projects,
+              projectSessionIds:all.map(p=>p.sessionId)}})
           }
-          await requireAccount()
-          if(op==='managedModels')return reply({ok:true,value:await managed.list(modelPurpose(requireProject(args.sessionId,args.module).module))})
+          const accountId=await requireAccount()??null
+          if(op==='managedModels')return reply({ok:true,value:await managed.list(modelPurpose(requireProject(args.sessionId,args.module,accountId).module))})
           if(op==='setExecutionModel'){
-            const projectModule=requireProject(args.sessionId,args.module).module
+            const projectModule=requireProject(args.sessionId,args.module,accountId).module
             const managedSelection=args.selection?.provider===managedProvider
             if(managedSelection && !(await managed.list(modelPurpose(projectModule))).includes(args.selection.model))
               throw Error('此模型已停用，请重新选择。')
@@ -157,20 +182,20 @@ export function apply(ctx) {
             await mkdir(path,{recursive:true})
             return reply({ok:true,value:path})
           }
-          if(op==='remove')return reply({ok:true,value:await remove(host,args)})
+          if(op==='remove')return reply({ok:true,value:await remove(host,args,accountId)})
           let cwd
-          if (op === 'bind') {
+          if (op === 'bind'||op==='bindReviewChat') {
             if (typeof args.sessionId !== 'string') throw Error('请选择 DSH 会话')
             const header = host.sessions.get(args.sessionId)?.header ?? (await host.sessionPersistence.stat(args.sessionId))?.header
             if (!header?.cwd) throw Error('工作区会话尚未就绪，请重试。')
             cwd = header.cwd
             const agent=ctx.agents.get(args.sessionId)
             if (!agent) throw Error('项目对话尚未就绪，请重试。')
-            const project=projectAction(op,args,cwd)
+            const project=projectAction(op,args,cwd,accountId)
             if(project.sessionId===args.sessionId) pinProjectModel(ctx,agent,project.module)
             return reply({ok:true,value:project})
           }
-          return reply({ok:true,value:projectAction(op,args,cwd)})
+          return reply({ok:true,value:projectAction(op,args,cwd,accountId)})
         } catch (error) { return reply({ok:false,error:{code:'yeehe/workbench',message:error.message,details:{}}}) }
       },
     })

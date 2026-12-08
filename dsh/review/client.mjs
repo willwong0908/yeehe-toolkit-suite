@@ -267,6 +267,22 @@ window.__ModuleLoader__.load({
             data.rules.length?data.rules.map(rule=>h("p",{key:rule.id},rule.text)):h("small",null,"该版本没有规范")))),
         !!history.length&&button("恢复上一版",restore,busy),error&&h("p",{role:"alert"},error));
     }
+    function ProjectRuleReceipt({phase,block,revoke}){
+      const {act,busy,error}=useAction();
+      const [undone,setUndone]=useState(false);
+      if(phase!=="result")return h("span",{role:"status"},"正在处理项目审校规则…");
+      const text=(block.content||[]).filter(item=>item.type==="text").map(item=>item.text).join("\n");
+      if(block.isError)return h("span",{role:"alert"},text||"项目审校规则操作失败");
+      let result;
+      try{result=JSON.parse(text)}catch{return h("span",null,text)}
+      const canUndo=result.state==="saved"&&result.projectId&&result.ruleId&&Number.isSafeInteger(result.ruleVersion);
+      return h("div",{className:"yr"},h("style",null,css),h("div",{className:"actions"},
+        h("span",{role:"status"},undone?"规则已撤销，下次审校生效。":result.receipt||text),
+        canUndo&&!undone&&button("撤销",()=>act(async()=>{
+          await revoke(result.projectId,result.ruleId,result.ruleVersion);
+          setUndone(true);notifyLearning(result.projectId)
+        }),busy)),error&&h("p",{role:"alert"},error));
+    }
     function Manage({rpc,sessionId,pickLegacyFolder}){
       const call=(op,args={})=>rpc("review",{op,...args});
       const [memory,setMemory]=useState(null),[draft,setDraft]=useState(null);
@@ -287,7 +303,8 @@ window.__ModuleLoader__.load({
         if(working)timer=setTimeout(read,700);
         window.addEventListener("yeehe-review:learning",changed);
         window.addEventListener("yeehe-review:feedback",changed);
-        return ()=>{live=false;clearTimeout(timer);readEpoch.current++;window.removeEventListener("yeehe-review:learning",changed);window.removeEventListener("yeehe-review:feedback",changed)}
+        window.addEventListener("focus",read);
+        return ()=>{live=false;clearTimeout(timer);readEpoch.current++;window.removeEventListener("yeehe-review:learning",changed);window.removeEventListener("yeehe-review:feedback",changed);window.removeEventListener("focus",read)}
       },[sessionId,working]);
       const edit=(id,patch)=>setDraft(rows=>rows.map(r=>r.id===id?{...r,...patch}:r));
       async function changeOption(key,val){
@@ -302,7 +319,13 @@ window.__ModuleLoader__.load({
           ...[["learning_enabled","自动学习"],["cache_enabled","复用无问题条目的缓存"]].map(([key,title])=>
             h("label",{key,style:{display:"flex",gap:8,alignItems:"center"}},h("input",{type:"checkbox",style:{width:"auto"},checked:!!memory.options[key],disabled:busy,
               onChange:e=>{const val=e.target.checked;act(()=>changeOption(key,val))}}),title)),
-          h("h3",null,"审校规范 · v"+memory.version),!memory.rules.length&&h("p",null,"暂无规范。可从旧版项目导入，也可在审校报告中忽略误报并说明原因。"),
+          !!memory.projectRules?.length&&h("section",null,h("h3",null,"从对话记住的项目规则"),
+            ...memory.projectRules.map(rule=>h("article",{key:rule.id},h("p",null,rule.text),
+              button("撤销",()=>act(async()=>{
+                await call("revokeProjectRule",{id:rule.id,expectedRuleVersion:rule.updatedVersion});
+                await load();setMessage("已撤销，下次审校生效。")
+              }),busy)))),
+          h("h3",null,"审校规范 · v"+memory.version),!memory.rules.length&&h("p",null,"暂无从报告或历史项目学到的规范。"),
           h(LegacyImport,{call,refresh:load,sessionId,existing:memory.rules,disabled:busy||!!draft,pickFolder:pickLegacyFolder}),
           working&&h("p",{role:"status"},"正在根据反馈更新规范…"),
           h(PendingQuestions,{questions:memory.questions,enabled:memory.options.learning_enabled,call,
@@ -361,8 +384,14 @@ window.__ModuleLoader__.load({
           button("打开报告",()=>openReport({id:t.id}),!t.completed_count))),error&&h("p",{role:"alert"},error));
     }
     function Panel(p){return p.view==="learning"?null:p.view==="tasks"?h(TaskList,p):h(Manage,p)}
-    return {inject:["slots","uiWorkspace"],apply(ctx) {
+    return {inject:["slots","uiWorkspace","connection"],apply(ctx) {
       const pickLegacyFolder=()=>globalThis.__DSH_DIRECTORY_PICKER__?.pick()??ctx.uiWorkspace.pickDirectory();
+      async function revoke(sessionId,id,expectedRuleVersion){
+        const response=await ctx.connection.rpc.call("/api","yeehe/review",{op:"revokeProjectRule",sessionId,id,expectedRuleVersion});
+        if(!response.ok)throw Error(response.error?.message||"撤销失败，请重试。")
+      }
+      ctx.slots.inject("tool.call.toolview",()=>ctx.slots.register({name:"tool.call.toolview",key:"yeehe_project_rule"},
+        props=>h(ProjectRuleReceipt,{key:props.callId,...props,revoke})));
       for(const [slot,Component] of [["yeehe.workbench.tool",Panel],["yeehe.workbench.report",Report]]){
         ctx.slots.inject(slot,()=>ctx.slots.register({name:slot,id:"review"},props=>h(Component,{key:props.sessionId+"-"+(props.reportId||""),pickLegacyFolder,...props})));
       }

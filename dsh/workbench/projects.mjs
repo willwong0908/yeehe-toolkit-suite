@@ -20,6 +20,10 @@ function database() {
       group_id TEXT UNIQUE, resources TEXT NOT NULL DEFAULT '{}', mode TEXT NOT NULL,
       updated INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS deleting(session_id TEXT PRIMARY KEY,owner INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS review_chats(
+      session_id TEXT PRIMARY KEY REFERENCES projects(session_id),
+      owner_id TEXT NOT NULL REFERENCES projects(session_id), account_id TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS review_chat_owner ON review_chats(owner_id);
     CREATE TABLE IF NOT EXISTS module_models(module TEXT PRIMARY KEY, selection TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS execution_defaults(module TEXT PRIMARY KEY, selection TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tasks(
@@ -32,11 +36,25 @@ function withDatabase(fn) {
   const db = database()
   try { return fn(db) } finally { db.close() }
 }
-const select = 'SELECT session_id AS sessionId,module,name,cwd,group_id AS groupId,resources,mode,updated FROM projects'
-function decode(row) { return row ? {...row, resources:JSON.parse(row.resources)} : null }
-function project(db, id) { return decode(db.prepare(select+' WHERE session_id=?').get(text(id,'会话'))) }
-function availableProjectName(db,module,name) {
-  const used=new Set(db.prepare('SELECT name FROM projects WHERE module=?').all(module).map(row=>row.name.toLowerCase()))
+const select = `SELECT p.session_id AS sessionId,p.module,p.name,p.cwd,p.group_id AS groupId,p.resources,p.mode,p.updated,
+  c.owner_id AS reviewOwnerId,c.account_id AS reviewAccountId,owner.name AS reviewProjectName
+  FROM projects p LEFT JOIN review_chats c ON c.session_id=p.session_id
+  LEFT JOIN projects owner ON owner.session_id=c.owner_id`
+function decode(row) {
+  if (!row) return null
+  const {reviewOwnerId,reviewAccountId,reviewProjectName,...p}=row
+  return {...p, resources:JSON.parse(p.resources), ...(p.module==='review' && {
+    reviewOwnerId:reviewOwnerId??p.sessionId, reviewAccountId, reviewProjectName:reviewProjectName??p.name
+  })}
+}
+function project(db, id) { return decode(db.prepare(select+' WHERE p.session_id=?').get(text(id,'会话'))) }
+// Rows predating account-scoped review chats keep their original identity. Their
+// explicit rules live in a separate partition for each verified company account.
+function visible(p,accountId) { return p && (accountId===undefined || !p.reviewAccountId || p.reviewAccountId===accountId) }
+function availableProjectName(db,module,name,accountId) {
+  const used=new Set(db.prepare(`SELECT p.name FROM projects p LEFT JOIN review_chats c ON c.session_id=p.session_id
+    WHERE p.module=? AND (c.owner_id IS NULL OR c.owner_id=p.session_id)
+    AND (c.account_id IS NULL OR c.account_id=?)`).all(module,accountId??null).map(row=>row.name.toLowerCase()))
   let title=name
   for(let n=2;used.has(title.toLowerCase());n++){
     const suffix='（'+n+'）'
@@ -45,9 +63,9 @@ function availableProjectName(db,module,name) {
   }
   return title
 }
-function guard(db, id, module) {
+function guard(db, id, module,accountId) {
   const value = project(db,id)
-  if (!value || value.module !== module) throw Error('此功能需要使用自己的项目会话，请在译禾小助手中选择对应项目。')
+  if (!visible(value,accountId) || value.module !== module) throw Error('此功能需要使用自己的项目会话，请在译禾小助手中选择对应项目。')
   if (db.prepare('SELECT 1 FROM deleting WHERE session_id=?').get(id)) throw Error('项目正在删除，暂时不能执行任务。')
   return value
 }
@@ -62,7 +80,24 @@ export function saveModuleModel(module,selection) {
   withDatabase(db => db.prepare('INSERT INTO module_models VALUES(?,?) ON CONFLICT(module) DO UPDATE SET selection=excluded.selection')
     .run(module,JSON.stringify(selection)))
 }
-export function requireProject(id, module) { return withDatabase(db => guard(db,id,module)) }
+export function requireProject(id, module,accountId) { return withDatabase(db => guard(db,id,module,accountId)) }
+export function resolveReviewRuleProject(sessionId, projectName, accountId) {
+  const account=text(accountId,'公司账号')
+  const name=projectName==null||projectName===''?'':text(projectName,'审校项目名称',120)
+  return withDatabase(db=>{
+    db.exec('BEGIN')
+    const current=project(db,sessionId)
+    let target=current?.module==='review'?guard(db,sessionId,'review',account):null
+    if(!target || (name && name!==target.reviewProjectName)) {
+      if(!name) throw Error('请明确指定审校项目名称。')
+      const matches=db.prepare(select+` WHERE p.module='review' AND p.name=?
+        AND (c.owner_id IS NULL OR c.owner_id=p.session_id) AND (c.account_id IS NULL OR c.account_id=?)`).all(name,account)
+      if(matches.length!==1) throw Error(matches.length?'有多个同名审校项目，请进入目标项目对话。':'找不到此审校项目，请确认项目名称。')
+      target=guard(db,matches[0].sessionId,'review',account)
+    }
+    return {...target,reviewAccountId:account}
+  })
+}
 export function saveExecutionModel(sessionId,module,selection) {
   if(!['translate','review'].includes(module)) throw Error('此分区没有专用执行模型。')
   return withDatabase(db=>{
@@ -75,11 +110,13 @@ export function saveExecutionModel(sessionId,module,selection) {
     return project(db,sessionId)
   })
 }
-export function beginRemoval(id,module) {
+export function beginRemoval(id,module,accountId) {
   return withDatabase(db=>{
     db.exec('BEGIN IMMEDIATE')
     const p=project(db,id)
-    if(!p||p.module!==module)throw Error('此项目不存在。')
+    if(!visible(p,accountId)||p.module!==module)throw Error('此项目不存在。')
+    if(db.prepare('SELECT 1 FROM review_chats WHERE owner_id=? AND session_id<>? LIMIT 1').get(id,id))
+      throw Error('此审校项目还有其他对话，请由创建对话的账号分别删除后再删除项目。')
     const previous=db.prepare('SELECT owner FROM deleting WHERE session_id=?').get(id)?.owner
     if(previous && previous!==process.pid){
       let live=true
@@ -88,7 +125,7 @@ export function beginRemoval(id,module) {
     }
     db.prepare('INSERT OR REPLACE INTO deleting VALUES(?,?)').run(id,process.pid)
     db.exec('COMMIT')
-    return p
+    return module==='review'&&accountId?{...p,reviewAccountId:accountId}:p
   })
 }
 export function endRemoval(id,complete) {
@@ -97,6 +134,7 @@ export function endRemoval(id,complete) {
     if(!db.prepare('SELECT 1 FROM deleting WHERE session_id=? AND owner=?').get(id,process.pid))throw Error('项目删除锁已经改变。')
     if(complete){
       db.prepare('DELETE FROM tasks WHERE session_id=?').run(id)
+      db.prepare('DELETE FROM review_chats WHERE session_id=?').run(id)
       db.prepare('DELETE FROM projects WHERE session_id=?').run(id)
     }
     db.prepare('DELETE FROM deleting WHERE session_id=?').run(id)
@@ -104,31 +142,49 @@ export function endRemoval(id,complete) {
   })
 }
 
-export function projectAction(op, args, trustedCwd) {
+export function projectAction(op, args, trustedCwd, accountId) {
   return withDatabase(db => {
-    if (op === 'list') return db.prepare(select+' ORDER BY updated DESC, session_id').all().map(decode)
-    if (op === 'get') return project(db,args.sessionId)
+    if (op === 'list') return db.prepare(select+' ORDER BY p.updated DESC, p.session_id').all().map(decode).filter(p=>visible(p,accountId))
+    if (op === 'get') {
+      const p=project(db,args.sessionId)
+      return visible(p,accountId)?p:null
+    }
     if (!modules.has(args.module)) throw Error('请选择有效的工具。')
     const id = text(args.sessionId,'会话')
-    if (op === 'bind') {
-      const name = text(args.name,'项目名称',120)
+    if (op === 'bind'||op === 'bindReviewChat') {
+      const child=op==='bindReviewChat'
+      if(child && args.module!=='review')throw Error('请先选择审校项目。')
+      const name = child?null:text(args.name,'项目名称',120)
       const group = args.module === 'feishu' ? text(args.groupId,'飞书群',200) : null
       const cwd = text(trustedCwd,'工作区',32767)
       const mode = ['diff','search'].includes(args.module) ? 'traditional' : 'agent'
       db.exec('BEGIN IMMEDIATE')
+      const parent=child?guard(db,args.parentSessionId,'review',text(accountId,'公司账号')):null
+      if(parent && parent.cwd!==cwd)throw Error('新对话的目录与审校项目不符。')
+      if(parent && (id===parent.reviewOwnerId||id===parent.sessionId))throw Error('请选择一个新的审校对话。')
       const current=project(db,id)
-      if(current && (current.module!==args.module || current.groupId!==group || current.cwd!==cwd))
+      if(current && (!visible(current,accountId) || current.module!==args.module || current.groupId!==group || current.cwd!==cwd ||
+          (current.module==='review' && current.reviewOwnerId!==(parent?.reviewOwnerId??id))))
         throw Error('此 DSH 会话已经与另一个项目绑定。')
-      const existing=current || (group && decode(db.prepare(select+' WHERE group_id=?').get(group)))
+      const existing=current || (group && decode(db.prepare(select+' WHERE p.group_id=?').get(group)))
       if(existing){db.exec('COMMIT');return existing}
-      const title=group?name:availableProjectName(db,args.module,name)
+      let title
+      if(child){
+        const siblings=db.prepare('SELECT p.name FROM projects p JOIN review_chats c ON c.session_id=p.session_id WHERE c.owner_id=? AND c.account_id=?')
+          .all(parent.reviewOwnerId,accountId)
+        const names=new Set(siblings.map(p=>p.name))
+        let number=2
+        while(names.has('对话 '+number))number++
+        title='对话 '+number
+      }else title=group?name:availableProjectName(db,args.module,name,accountId)
       db.prepare(`INSERT INTO projects(session_id,module,name,cwd,group_id,mode,updated,resources)
         VALUES(?,?,?,?,?,?,?,COALESCE((SELECT json_object('executionModel',json(selection)) FROM execution_defaults WHERE module=?),'{}'))`)
         .run(id,args.module,title,cwd,group,mode,Date.now(),args.module)
+      if(args.module==='review' && accountId)db.prepare('INSERT INTO review_chats VALUES(?,?,?)').run(id,parent?.reviewOwnerId??id,text(accountId,'公司账号'))
       db.exec('COMMIT')
       return project(db,id)
     }
-    const current = guard(db,id,args.module)
+    const current = guard(db,id,args.module,accountId)
     if (op === 'tasks') return db.prepare('SELECT id,title,status,report,updated FROM tasks WHERE session_id=? ORDER BY updated DESC,id').all(id)
     if (op === 'record') {
       const taskId = text(args.id,'任务编号',512)

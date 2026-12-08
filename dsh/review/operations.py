@@ -45,6 +45,7 @@ class ReviewProject:
     def __init__(self, workspace, dsh_id, key):
         self.workspace, self.dsh_id, self.key = workspace, dsh_id, key
         self.feedback_revision = 0
+        self.project_rules = None
         init_db()
         self.engine = AgentPackets()
         self.engine.install()
@@ -82,10 +83,27 @@ class ReviewProject:
         return value
 
     def task(self, task_id):
-        with get_connection() as db:
-            if not db.execute("SELECT 1 FROM review_tasks WHERE id=? AND session_id=?", (task_id,self.sid)).fetchone():
-                raise ValueError("该报告不属于当前审校项目")
+        self.check_task_owner(task_id)
         return review_service.get_review_task(task_id)
+
+    def check_account(self, owner):
+        if owner and (not self.project_rules or self.project_rules.account != owner):
+            raise ValueError("该任务使用了其他公司账号的项目规范，请切回启动时的账号")
+
+    def check_task_owner(self, task_id):
+        with get_connection() as db:
+            row = db.execute("SELECT json_extract(config_json,'$.memory_snapshot.project_account') FROM review_tasks "
+                             "WHERE id=? AND session_id=?", (task_id, self.sid)).fetchone()
+        if not row:
+            raise ValueError("该报告不属于当前审校项目")
+        self.check_account(row[0])
+
+    def check_run_owner(self, db, run_id):
+        owners = db.execute("""SELECT DISTINCT json_extract(t.config_json,'$.memory_snapshot.project_account')
+            FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
+            WHERE t.session_id=? AND json_extract(b.metadata_json,'$.workspace_run_id')=?""", (self.sid, run_id))
+        for row in owners:
+            self.check_account(row[0])
 
     def result(self, task_id, result_id):
         self.task(task_id)
@@ -97,7 +115,9 @@ class ReviewProject:
     def status(self):
         with get_connection() as db:
             rows = db.execute("""SELECT id,target_language,status,total_count,completed_count,failed_count,cached_count,output_path
-                FROM review_tasks WHERE session_id=? ORDER BY created_at DESC,rowid DESC""",(self.sid,))
+                FROM review_tasks WHERE session_id=? AND (json_extract(config_json,'$.memory_snapshot.project_account') IS NULL
+                OR json_extract(config_json,'$.memory_snapshot.project_account')=?) ORDER BY created_at DESC,rowid DESC""",
+                (self.sid, self.project_rules.account if self.project_rules else None))
             tasks = []
             for row in rows:
                 data = dict(row)
@@ -336,6 +356,7 @@ class ReviewProject:
                 AND id=? AND id=(SELECT id FROM workspace_runs WHERE session_id=? ORDER BY rowid DESC LIMIT 1)""",(self.sid,run_id,self.sid)).fetchone()
             if not row:
                 raise ValueError("请先核对当前项目的映射")
+            self.check_run_owner(db, run_id)
             interrupted = row["status"] == "interrupted"
             if interrupted and not resume:
                 raise ValueError("这次审校已中断。用户要求继续时，使用原 runId 和 resume:true。")
@@ -366,7 +387,9 @@ class ReviewProject:
             self.engine.run_identity[run_id] = dict(self.engine.identity)
         self.engine.context.creating_agent = mode == "agent"
         try:
-            tasks = start_session_review(self.sid,run_id)
+            targets = [target.get("language") or "auto" for target in json.loads(row[0]).get("targets", [])]
+            explicit = self.project_rules.for_targets(targets) if self.project_rules else {}
+            tasks = start_session_review(self.sid,run_id, project_rules_by_target=explicit)
         except Exception:
             partial = self.run_tasks(run_id)
             if partial:
@@ -614,6 +637,7 @@ class ReviewProject:
                 run_id = a.get("runId") or latest["id"]
                 if run_id != latest["id"]:
                     return {"state":"superseded","runId":run_id,"currentRunId":latest["id"]}
+                self.check_run_owner(db, run_id)
                 if latest["status"]=="interrupted":
                     return {"state":"interrupted","runId":run_id}
                 rows = db.execute("""SELECT t.id,t.status,t.target_language,t.total_count,t.completed_count,t.failed_count,
@@ -638,6 +662,11 @@ class ReviewProject:
                 if meta:
                     result.update(dict(meta))
             return result
+        if op in ("submit", "submitExecution", "failExecution"):
+            with self.engine.lock:
+                packet = self.engine.pending.get(a["packetId"])
+            if packet:
+                self.check_task_owner(packet["taskId"])
         if op in ("submit","submitExecution"):
             return self.engine.answer(a["packetId"],a["response"],op=="submitExecution")
         if op == "failExecution":
@@ -661,7 +690,7 @@ class ReviewProject:
         if op in ("feedbackFile", "importFeedback"):
             path = self.workspace_path(a["file"]) if op == "feedbackFile" else Path(a["path"])
             with path.open("rb") as stream:
-                res = learning.import_feedback(self.sid, stream, quiet=True)
+                res = learning.import_feedback(self.sid, stream, quiet=True, check_task=self.check_task_owner)
             self.feedback_revision += res["changed"]
             return {"changed":res["changed"], "caseOnly":res["case_only"], "learningSubmitted":bool(res["event_id"]),
                     "learningEnabled":learning.options()["learning_enabled"], "exportWarning":res["export_error"]}
@@ -672,7 +701,9 @@ class ReviewProject:
                 history = [dict(r) for r in db.execute(
                     "SELECT version, reason, created_at FROM review_memory_history WHERE session_id=? AND version<? ORDER BY version DESC",
                     (self.sid,snapshot["version"]))]
-            return {**snapshot,"questions":info["questions"],"events":info["events"],"options":learning.options(),"history":history}
+            explicit = self.project_rules.list()["rules"] if self.project_rules else []
+            return {**snapshot,"questions":info["questions"],"events":info["events"],"options":learning.options(),
+                    "history":history,"projectRules":[rule for rule in explicit if rule["active"]]}
         if op == "learningActivity":
             task_id = a.get("taskId")
             activity = {"questions":learning_qa.questions(self.sid,task_id),"enabled":learning.options()["learning_enabled"],

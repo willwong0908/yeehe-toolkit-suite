@@ -6,6 +6,8 @@ import json
 import asyncio
 from typing import Any
 
+from .learning_service import active_task_rules
+
 PROTOCOL_VERSION = 3
 EVIDENCE_INSTRUCTION = """按需查证工作方法（不改变本次审校范围）：
 完整检查每条原译文和独立问题，不能因规范或案例相似而整条免检。
@@ -139,7 +141,7 @@ class EvidenceIndex:
             matches=list({_json(term):term for term in matches}.values())
         else:
             needle=query.casefold()
-            matches=[rule for rule in self.config.get('memory_snapshot',{}).get('rules',[]) if rule.get('active') and (needle in _json(rule).casefold())]
+            matches=[rule for rule in active_task_rules(self.config.get('memory_snapshot', {})) if needle in _json(rule).casefold()]
         canonical = [_record(item) for item in matches] if kind in {'neighbors','search'} else matches
         dependency = {'selector':{'kind':kind,'query':query,'field':field}, 'digest':_digest(canonical)}
         # Hash ALL matches (including omitted matches); membership changes invalidate cache.

@@ -20,7 +20,7 @@ from .shared_provider import SharedProviderError, followup_chat, get_shared_ai_s
 from .session_store import emit_event
 from .term_base_service import get_term_base, match_terms
 from .memoq_service import lookup_terms_snapshot, MemoQError
-from .learning_service import cached_results, cache_results, memory_snapshot, memory_prompt, options
+from .learning_service import active_task_rules, cached_results, cache_results, memory_snapshot, memory_prompt, options
 from .evidence_service import EvidenceIndex, EVIDENCE_INSTRUCTION, suggestion_problem, verification_display, verify_response
 from ..models import LLMRequest, LLMResponse
 from ..logging_utils import LOGGER_NAME, configure_file_logger
@@ -900,7 +900,7 @@ async def _run_review_packages(
                     result = _normalize_result(result_by_id.get(item["id"]), item["id"])
                 if isinstance(result_by_id.get(item['id'], {}).get('_verification'), dict):
                     result['_verification'] = result_by_id[item['id']]['_verification']
-                active_rule_ids={rule.get('id') for rule in config.get('memory_snapshot',{}).get('rules',[]) if rule.get('active')}
+                active_rule_ids={rule.get('id') for rule in active_task_rules(config.get('memory_snapshot', {}))}
                 used_rules=result_by_id.get(item['id'],{}).get('rule_refs',[])
                 if isinstance(used_rules,list):
                     result['_rule_refs']=[id_ for id_ in used_rules if isinstance(id_,str) and id_ in active_rule_ids]
