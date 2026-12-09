@@ -80,12 +80,28 @@ test('deadline keeps the last complete reply private even if the adapter throws 
     error.modelReply==='{"items":[1]}' && !JSON.stringify(error).includes('items'))
 })
 
-test('only explicit native Auto auth and quota errors stop the other packets',async()=>{
+test('interrupted native streams preserve only model output and never recover provider cancellation',async()=>{
+  const prefix='{"context_requests":[],"items":[1,'
+  for(const code of ['STREAM_CLOSED','TRANSPORT','ABORTED']){
+    const llm={async *stream(){
+      yield {type:'text-delta',text:prefix}
+      yield {type:'finish',reason:{kind:code==='ABORTED'?'aborted':'error',failure:{code,message:'private fixture'}}}
+    }}
+    await assert.rejects(requestExecutionJson(llm,auto,'s',messages,'yeehe-review'),error=>
+      !error.message.includes('private fixture') && (code==='ABORTED'
+        ? error.name==='AbortError' && !Object.hasOwn(error,'modelReply')
+        : error.finishReason==='stream_interrupted' && error.modelReply===prefix))
+  }
+})
+
+test('native routes pause all packets on definite auth or quota failures',async()=>{
   for(const [route,code,hold] of [
     [auto,'AUTH','managed_model_401'],[auto,'MISSING_CREDENTIAL','managed_model_401'],
     [auto,'INVALID_CREDENTIAL','managed_model_401'],[auto,'ACCOUNT_QUOTA','managed_model_429'],
     [auto,'QUOTA','managed_model_429'],[auto,'RATE_LIMIT',undefined],[auto,'PI_AI_ERROR',undefined],
-    [{provider:'personal',model:'x'},'AUTH',undefined]
+    [{provider:'personal',model:'x'},'AUTH','managed_model_401'],
+    [{provider:'deepseek-official',model:'x'},'QUOTA','managed_model_429'],
+    [{provider:'personal',model:'x'},'RATE_LIMIT',undefined]
   ]){
     const llm={async *stream(){
       yield {type:'text-delta',text:'{"error":{"message":"private fixture"}}'}

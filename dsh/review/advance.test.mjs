@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {advanceReview} from './advance.mjs'
+import {createManagedModels,gatewayHoldCodes} from '../workbench/managed-models.mjs'
 
 test('one tool call drives all dedicated packets of the selected run, including verification', async()=>{
   const packets=['candidate','candidate','verification'].map((kind,i)=>({state:'packet',runId:'run',packetId:i,kind,route:{model:'fixture'}}))
@@ -105,4 +106,32 @@ test('a packet from a different run is never sent to the model',async()=>{
   await assert.rejects(advanceReview({state:'packet',runId:'previous'},{
     runId:'current',judge:()=>assert.fail('ran stale packet')
   }),/不匹配/)
+})
+
+test('a provider credential or quota refusal stops dispatch beyond the active four review packets',async()=>{
+  for(const [status,code] of [[401,'managed_upstream_credentials'],[402,'managed_upstream_quota'],[403,'managed_upstream_credentials']]){
+    let calls=0
+    const ready=Promise.withResolvers()
+    const client=createManagedModels({readSession:async()=>'fixture',request:async(url,{signal})=>{
+      if(url.endsWith('/health'))return {ok:true,json:async()=>({service:'yeehe-model-relay',version:1})}
+      if(++calls===1){
+        await ready.promise
+        return {ok:false,status:502,json:async()=>({detail:'模型服务返回 '+status})}
+      }
+      if(calls===4)ready.resolve()
+      return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+    }})
+    const packet=id=>({state:'packet',runId:'run',packetId:id,route:{model:'test'}})
+    let sequence=1
+    const run=advanceReview(packet(1),{
+      runId:'run',next:async()=>packet(++sequence),
+      judge:async(row,signal)=>{
+        try{await client.generate('test','review',[],signal,String(row.packetId));return {state:'submitted',count:1}}
+        catch(error){if(gatewayHoldCodes.has(error.code))throw error;return {state:'execution_failed'}}
+      }
+    })
+    await assert.rejects(run,{code})
+    assert.equal(calls,4)
+    assert.equal(sequence,4)
+  }
 })

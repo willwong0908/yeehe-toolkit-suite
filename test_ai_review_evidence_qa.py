@@ -103,6 +103,23 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(limits,[90,90])
         self.assertEqual(value['_verification']['status'],'resolved')
 
+    def test_detached_evidence_waits_for_manual_resume_after_a_lost_receipt(self):
+        request = LLMRequest("qa", "candidate_review_batch", "", messages=[{"role":"system", "content":"review"}],
+                             metadata={"package":[self.items[0]]})
+        selector = {"item_id":"a", "kind":"search", "query":"Français", "reason":"核对上下文"}
+        for outcome in ("unconfirmed", "watchdog"):
+            response = LLMResponse("qa", request.task_type, json.dumps({"items":[result("a")], "context_requests":[selector]}),
+                                   "fixture", "fixture", 1, 1, True)
+            send = (AsyncMock(side_effect=asyncio.TimeoutError()) if outcome == "watchdog" else
+                    AsyncMock(return_value=LLMResponse("qa", request.task_type, "", "fixture", "fixture", 1, 1, False,
+                                                       error_type="unconfirmed")))
+            checked = asyncio.run(evidence.verify_response(request, response, index=self.index, send=send, config=self.config,
+                parse=review._parse_json_object, validate=review._validate_response_items, detached=True))
+            self.assertEqual(send.await_count, 1)
+            audit = json.loads(checked.content)["items"][0]["_verification"]
+            self.assertEqual(audit["status"], "failed")
+            self.assertIn("回执未确认", audit["failure"])
+
     def test_official_name_requires_matching_term_not_self_quote(self):
         selector={'item_id':'a','kind':'terms','query':'简体中文','reason':'简体中文是否是项目官方名称？',
                   'requires_project_term':True}

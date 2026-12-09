@@ -8,7 +8,9 @@ import subprocess
 import sys
 import time
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 from openpyxl import Workbook, load_workbook
@@ -30,7 +32,7 @@ def input_rows(prompt):
 
 
 class Worker:
-    def __init__(self,tmp,workspace,sid,release=False,local=None):
+    def __init__(self,tmp,workspace,sid,release=False,local=None,loopback_port=None):
         self.ws,self.sid = workspace,sid
         script = f"""
 import httpx, json, re, runpy, sys
@@ -52,6 +54,17 @@ class Fixture:
                 principle="显示目标状态",boundary="仅用于开关按钮",feedback_indexes=[0])])
         return LLMResponse(request.task_id,request.task_type,json.dumps(response),'DeepSeek','fixture-model',1,attempt,True)
 ProviderRegistry.create_adapter = staticmethod(lambda name,provider: Fixture())
+runpy.run_path({str(HERE/'backend.py')!r},run_name='__main__')
+"""
+        if loopback_port is not None:
+            script = f"""
+import httpx, runpy, sys
+sys.path.insert(0,{str(HERE.parents[1])!r})
+original = httpx.AsyncClient.send
+async def local_only(self, request, *args, **kwargs):
+    assert request.url.host == '127.0.0.1' and request.url.port == {int(loopback_port)}
+    return await original(self, request, *args, **kwargs)
+httpx.AsyncClient.send = local_only
 runpy.run_path({str(HERE/'backend.py')!r},run_name='__main__')
 """
         self.p = subprocess.Popen([sys.executable,"-I","-X","utf8","-u","-c",script],
@@ -645,6 +658,95 @@ def test_traditional_tmx_and_cache(tmp_path):
     finally:w.close()
     db=next((tmp_path/"user/YeeheToolkit/DshReview").glob("*/output/ai_review/data/app.sqlite3"))
     verify_monitor(db,{"英语"},"dialog.csv")
+
+
+def test_truncated_legacy_review_respects_evidence_and_item_boundaries():
+    from dsh.review.packet_recovery import truncated_items
+    assert truncated_items('{"items":[1,2],"context_requests":[', True) is None
+    assert truncated_items('{"context_requests":[{"item_id":1}', True) is None
+    assert truncated_items('{"items":[1,1', False)["items"] == [1]
+    assert truncated_items('{"context_requests":[],"items":[1,{"id":2,"issue":"a,]"},', True)["items"] == [1,{"id":2,"issue":"a,]"}]
+
+
+@pytest.mark.parametrize("protocol,first_response", [
+    ("anthropic-messages", "length"), ("openai-completions", "length"), ("openai-completions", "throttle"),
+    ("openai-completions", "disconnect"), ("openai-completions", "bad_gateway")])
+def test_traditional_review_recovers_only_missing_rows(tmp_path, protocol, first_response):
+    batches = []
+    budgets = []
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            budgets.append(body.get("max_completion_tokens", body.get("max_tokens")))
+            rows = input_rows(body["messages"][-1]["content"])
+            batches.append([row["source"] for row in rows])
+            ids = [row["id"] for row in rows]
+            if first_response == "disconnect":
+                self.send_response(200)
+                self.send_header("Content-Length","300")
+                self.end_headers()
+                self.wfile.write(b'{"choices":')
+                return
+            if first_response == "bad_gateway":
+                self.send_error(502)
+                return
+            if first_response == "throttle" and len(batches) == 1:
+                self.send_response(429)
+                self.send_header("Retry-After","0")
+                self.end_headers()
+                return
+            first = len(batches) == 1 + int(first_response == "throttle")
+            text = json.dumps({"context_requests":[], "items":ids})
+            if first:
+                text = '{"context_requests":[], "items":[' + json.dumps(ids[0]) + ', ' + json.dumps(ids[1]) + ', {"id":'
+            if protocol == "anthropic-messages":
+                receipt = {"content":[{"type":"text","text":text}], "stop_reason":"max_tokens" if first else "end_turn"}
+            else:
+                receipt = {"choices":[{"message":{"content":text},"finish_reason":"length" if first else "stop"}]}
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(receipt).encode())
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    workspace = tmp_path/"work"
+    workspace.mkdir()
+    sources = ["甲甲", "乙乙", "丙丙", "丁丁"]
+    (workspace/"rows.csv").write_text("Source,English\n" + "\n".join(s + ",sample " + str(i) for i,s in enumerate(sources)), encoding="utf-8")
+    port = server.server_address[1]
+    worker = Worker(tmp_path, workspace, "local-traditional", release=True, loopback_port=port)
+    try:
+        file = worker.call("inspect",files=["rows.csv"])["files"][0]
+        aid = file["attachmentId"]
+        plan = worker.call("prepare", attachments=[aid], mappings=[{"attachment_id":aid, "language":"英语",
+            "scope":"table", "source_column_index":0, "target_column_index":1}], sourceLanguage="简体中文")
+        identity = {"provider":"qa", "model":"fixture", "learningModel":"fixture", "key":"fixture-local",
+                    "protocol":protocol, "baseURL":f"http://127.0.0.1:{port}/v1", "maxTokens":14336}
+        task = worker.call("start", runId=plan["runId"], mode="traditional", _identity=identity)["tasks"][0]["task_id"]
+        for _ in range(120):
+            status = next(t for t in worker.call("status")["tasks"] if t["id"] == task)
+            if status["status"] in {"completed","completed_with_errors","failed"}:
+                break
+            time.sleep(.05)
+        counts = worker.call("report", taskId=task)["counts"]
+        if first_response in ("disconnect", "bad_gateway"):
+            assert counts == {"failed":4}
+            assert batches == [sources]
+            return
+        assert counts == {"clean":4}
+        assert status["status"] == "completed"
+        expected = ([sources] if first_response == "throttle" else []) + [sources, sources[2:3], sources[3:4]]
+        assert batches == expected
+        assert budgets == [14336]*len(expected)
+    finally:
+        worker.close()
+        server.shutdown()
+        thread.join()
+        server.server_close()
 
 
 def seed_report(workspace,sid,local):

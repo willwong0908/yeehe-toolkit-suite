@@ -216,7 +216,7 @@ def suggestion_problem(item: dict, result: dict) -> str:
     return ''
 
 
-async def verify_response(request, response, *, index: EvidenceIndex, send, config: dict, parse, validate, log=lambda message:None, timeout_seconds: float = 90):
+async def verify_response(request, response, *, index: EvidenceIndex, send, config: dict, parse, validate, log=lambda message:None, timeout_seconds: float = 90, detached=False):
     """Give each verification call its own provider timeout, including the one allowed retry."""
     from ..models import LLMRequest
     if not response.success:
@@ -298,7 +298,10 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
             if not checked.success:
                 capacity_failure |= checked.error_type not in {'truncated','incomplete','settled','invalid_json','response_validation'}
                 failure = '复核超时。' if checked.error_type == 'timeout' else '模型复核请求失败。'
-                if checked.error_type == 'settled':
+                if checked.error_type == 'unconfirmed':
+                    failure = '复核回执未确认，未自动重发。'
+                    break
+                if checked.error_type == 'settled' or (detached and checked.error_type.startswith('http_')):
                     break
                 continue
             updated = parse(checked.content)
@@ -362,6 +365,9 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
         except asyncio.TimeoutError:
             capacity_failure = True
             failure = '复核超时。'
+            if detached:
+                failure = '复核回执未确认，未自动重发。'
+                break
         except Exception as exc:
             failure = '复核请求或返回格式异常。'
             log('查证未完成：' + type(exc).__name__)

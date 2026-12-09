@@ -44,25 +44,27 @@ export async function requestExecutionJson(llm,selection,sessionId,messages,purp
   // Some adapters throw on abort, others yield an in-band aborted finish.
   // Never recover a cancelled run. A timeout may have complete rows in flight.
   signal?.throwIfAborted()
-  const timedOut=deadline.aborted || finish?.failure?.code==='TIMEOUT' || streamError?.code==='TIMEOUT' ||
-    streamError?.code==='ETIMEDOUT' || streamError?.name==='TimeoutError'
+  const code=finish?.failure?.code || streamError?.code
+  const timedOut=deadline.aborted || code==='TIMEOUT' || code==='ETIMEDOUT' || streamError?.name==='TimeoutError'
+  const interrupted=batch && Boolean(text.trim()) && (
+    ['STREAM_CLOSED','TRANSPORT','ECONNRESET','ERR_STREAM_PREMATURE_CLOSE'].includes(code) || (!finish && !streamError))
   if(!timedOut){
-    const code=finish?.failure?.code || streamError?.code
-    if(selection.provider==='yeehe-auto' && selection.model==='auto'){
-      // pi-ai returns provider-neutral codes. Only a definite auth or quota
-      // failure warrants pausing every outstanding packet on this route.
-      if(['AUTH','INVALID_CREDENTIAL','MISSING_CREDENTIAL'].includes(code))
-        throw Object.assign(Error('公司 Auto 鉴权失败，请检查公司登录后续跑。'),{code:'managed_model_401'})
-      if(code==='ACCOUNT_QUOTA' || code==='QUOTA')
-        throw Object.assign(Error('公司 Auto 额度已用尽，恢复额度后可续跑。'),{code:'managed_model_429'})
-    }
+    if(finish?.kind==='aborted' || code==='ABORTED' || streamError?.name==='AbortError')
+      throw new DOMException('模型请求已中止。','AbortError')
+    // Both native Messages and pi-ai report these provider-neutral codes.
+    // Failed credentials or a depleted account affect every outstanding row.
+    const auto=selection.provider==='yeehe-auto' && selection.model==='auto'
+    if(['AUTH','INVALID_CREDENTIAL','MISSING_CREDENTIAL'].includes(code))
+      throw Object.assign(Error(auto?'公司 Auto 鉴权失败，请检查公司登录后续跑。':'所选模型鉴权失败，请检查提供方凭据和模型权限后续跑。'),{code:'managed_model_401'})
+    if(code==='ACCOUNT_QUOTA' || code==='QUOTA')
+      throw Object.assign(Error(auto?'公司 Auto 额度已用尽，恢复额度后可续跑。':'所选模型额度已用尽，恢复额度后可续跑。'),{code:'managed_model_429'})
     // Native transport/provider errors can contain an error envelope. It is
     // not model output and must never enter the JSON formatter or row writer.
-    if(finish?.kind==='error')
-      throw Error('执行模型请求失败，请核对本批网关记录。')
+    if(!interrupted && (finish?.kind==='error' || streamError?.failure))
+      throw Error('执行模型请求失败，请检查所选模型的服务状态。')
   }
-  if(streamError && !timedOut)throw streamError
-  const reason=finish?.kind==='max-tokens'?'length':finish?.kind
+  if(streamError && !timedOut && !interrupted)throw streamError
+  const reason=interrupted?'stream_interrupted':finish?.kind==='max-tokens'?'length':finish?.kind
   const clean=text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')
   let usable
   if(clean){

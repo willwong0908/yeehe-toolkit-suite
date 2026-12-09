@@ -209,7 +209,10 @@ export function apply(ctx) {
     catch(error){
       if(signal.aborted)throw error
       if(ctx.yeeheWorkbench.shouldPauseForGatewayError(error)){
-        await interrupt(project,packet.runId)
+        // advanceReview cancels the other packets. The owner persists the interrupt
+        // after receiving this error; stopping the driver here would replace the
+        // provider's explanation with a generic cancellation in the foreground/job.
+        stopTurn(sessionId)
         throw error
       }
       let reason

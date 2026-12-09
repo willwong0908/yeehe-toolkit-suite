@@ -18,6 +18,15 @@ ARK_SOURCE = "ARK_PLAN"
 DEFAULT_BASE = "https://api-slb.rayinai.com/v1"
 
 
+def advertised_output_limit(info):
+    # Context window is shared by input and output and cannot serve as this limit.
+    provider = info.get("top_provider")
+    values = [info.get("max_output_tokens"), info.get("max_completion_tokens")]
+    if isinstance(provider, dict):
+        values.append(provider.get("max_completion_tokens"))
+    return min((n for n in values if type(n) is int and 0 < n <= 2147483647), default=None)
+
+
 def base_url(value):
     try:
         url = urlsplit(str(value).strip())
@@ -40,6 +49,7 @@ class Catalog:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,base TEXT NOT NULL,secret TEXT,revision INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS routes(model TEXT PRIMARY KEY,source TEXT NOT NULL,rate TEXT);
+            CREATE TABLE IF NOT EXISTS model_output_limits(base TEXT,model TEXT,output_limit INTEGER NOT NULL,PRIMARY KEY(base,model));
             """)
             for model, source in defaults.items():
                 created = c.execute("INSERT OR IGNORE INTO sources(id,base) VALUES(?,?)",(source,DEFAULT_BASE)).rowcount
@@ -77,11 +87,12 @@ class Catalog:
                         translation=bool(row["translation"]), review=bool(row["review"]))
         key = row["secret"] or os.getenv("RAYIN_"+row["source"]+"_KEY","")
         rate = json.loads(row["rate"]) if row["rate"] else self.rates.get(row["model"]) if row["base"] == DEFAULT_BASE else None
-        return dict(id=row["model"],source=row["source"],base=row["base"],key=key,rate=rate,
+        return dict(id=row["model"],source=row["source"],base=row["base"],key=key,rate=rate,output_limit=row["output_limit"],
                     translation=bool(row["translation"]),review=bool(row["review"]))
 
-    query = """SELECT r.*,s.base,s.secret,w.translation,w.review FROM routes r
-               JOIN sources s ON r.source=s.id LEFT JOIN switches w ON w.model=r.model"""
+    query = """SELECT r.*,s.base,s.secret,w.translation,w.review,l.output_limit FROM routes r
+               JOIN sources s ON r.source=s.id LEFT JOIN switches w ON w.model=r.model
+               LEFT JOIN model_output_limits l ON l.base=s.base AND l.model=r.model"""
 
     def get(self, model):
         with self.db.db() as c:
@@ -127,7 +138,8 @@ class Catalog:
         if len(self.drafts)>=32:
             del self.drafts[next(iter(self.drafts))]
         ticket = uuid.uuid4().hex
-        self.drafts[ticket] = dict(source=sid,base=base,key=key,ids=set(ids),until=now+600,
+        output_limits = {row["id"]:advertised_output_limit(row) for row in rows if isinstance(row,dict) and isinstance(row.get("id"),str)}
+        self.drafts[ticket] = dict(source=sid,base=base,key=key,ids=set(ids),output_limits=output_limits,until=now+600,
                                    revision=old["revision"] if old else None)
         routes = {r["id"]:r for r in self.models()}
         models = []
@@ -171,6 +183,10 @@ class Catalog:
                 if not stored and not (draft["base"]==DEFAULT_BASE and model in self.rates):
                     raise HTTPException(400,"缺少模型费率："+model)
                 c.execute("INSERT OR REPLACE INTO routes VALUES(?,?,?)",(model,sid,stored))
+                c.execute("DELETE FROM model_output_limits WHERE base=? AND model=?",(draft["base"],model))
+                ceiling = draft["output_limits"][model]
+                if ceiling is not None:
+                    c.execute("INSERT INTO model_output_limits VALUES(?,?,?)",(draft["base"],model,ceiling))
                 c.execute("INSERT OR REPLACE INTO switches VALUES(?,?,?)",(model,choice["translation"],choice["review"]))
             for row in c.execute("SELECT model FROM routes WHERE source=?",(sid,)).fetchall():
                 if row[0] not in seen:

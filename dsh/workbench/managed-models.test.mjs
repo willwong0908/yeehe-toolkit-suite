@@ -83,6 +83,8 @@ test('pending upstream state is distinct from a rejected upstream response', asy
     [502, '上游未返回可计量用量，须核对 abc'],
     [502, '模型服务返回 500（abc）'],
     [502, '模型服务返回 404（abc）'],
+    [502, '模型服务返回 429（abc）'],
+    [429, '已达到每日额度'],
   ]
   let step = 0
   const client = createManagedModels({readKey:async () => 'fake-demo-key', request:relay(async () => {
@@ -95,6 +97,10 @@ test('pending upstream state is distinct from a rejected upstream response', asy
   }
   await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'拒绝'}], undefined, 'batch-rejected'),
     error => error.code === 'managed_model_502' && /没有记入待核对/.test(error.message) && /404/.test(error.message))
+  await assert.rejects(client.generate('sample','translation',[],undefined,'upstream-rate'),
+    error=>error.upstreamStatus===429 && !gatewayHoldCodes.has(error.code))
+  await assert.rejects(client.generate('sample','translation',[],undefined,'account-quota'),
+    error=>error.code==='managed_model_429' && gatewayHoldCodes.has(error.code))
 })
 
 test('a settled length reply keeps its JSON or its raw text for recovery', async () => {
@@ -116,6 +122,63 @@ test('a settled length reply keeps its JSON or its raw text for recovery', async
   mode = 'stop-empty'
   await assert.rejects(client.generate('sample', 'translation', [{role:'user', content:'丁'}], undefined, 'stop-empty'),
     error => error.message === '托管模型未完整返回结果。' && error.code === undefined && !gatewayHoldCodes.has(error.code))
+})
+
+test('upstream credential and plan refusals pause the job without blaming the company login',async()=>{
+  for(const purpose of ['review','translation']){
+    for(const status of [401,402,403]){
+      for(const structured of [true,false]){
+        const client=createManagedModels({readSession:async()=>'fixture',request:relay(async()=>({
+          ok:false,status:502,headers:structured?{'x-yeehe-upstream-status':String(status)}:{},
+          json:async()=>({detail:structured?'upstream declined':'模型服务返回 '+status+'（abc）'})
+        }))})
+        await assert.rejects(client.generate('custom',purpose,[],undefined,'batch'),error=>
+          error.code===(status===402?'managed_upstream_quota':'managed_upstream_credentials') &&
+          gatewayHoldCodes.has(error.code) && error.gatewayRejected && error.upstreamStatus===status &&
+          /上游/.test(error.message) && !/公司登录|当前账号/.test(error.message))
+      }
+    }
+  }
+})
+
+test('checkpointed managed replies retain settlement even on a normal stop or malformed JSON',async()=>{
+  for(const purpose of ['review','translation']){
+    for(const text of ['{"items":[]}','{"items":[','',null]){
+      const client=createManagedModels({readSession:async()=>'fixture',request:relay(async()=>({
+        ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:text}}]})
+      }))})
+      const result=client.generate('custom',purpose,[],undefined,'batch',{checkpointed:true})
+      if(text==='{"items":[]}'){
+        const reply=await result
+        assert.deepEqual(reply,{items:[]})
+        assert.equal(reply.billedPartial,true)
+      }else{
+        await assert.rejects(result,error=>error.settled && error.billedPartial && error.modelReply===(text??undefined))
+      }
+    }
+  }
+})
+
+test('a lost POST receipt holds the batch for either purpose across all company models',async()=>{
+  const cases=[
+    ()=>{throw Error('connection reset')},
+    ()=>({ok:false,status:504,json:async()=>{throw SyntaxError()}}),
+    ()=>({ok:true,json:async()=>{throw SyntaxError()}}),
+    ()=>({ok:true,json:async()=>({})}),
+  ]
+  for(const model of ['gemini-3.8-flash','gpt-6.2-sol','claude-sonnet-5-5','doubao-seed-2.0-mini','deepseek','kimi-k3.1-pro','glm-5.3-flash','custom']){
+    for(const purpose of ['review','translation']){
+      for(const reply of cases){
+        const sent=[]
+        const client=createManagedModels({readSession:async()=>'fixture',request:relay(async(_url,options)=>{
+          sent.push(JSON.parse(options.body))
+          return reply()
+        })})
+        await assert.rejects(client.generate(model,purpose,[],undefined,'batch',{maxTokens:1234}),{code:'managed_model_pending'})
+        assert.deepEqual(sent.map(body=>[body.model,body.purpose,body.max_tokens]),[[model,purpose,1234]])
+      }
+    }
+  }
 })
 
 test('a tool-call finish exposes an unambiguous batch as settled data without executing commands', async () => {

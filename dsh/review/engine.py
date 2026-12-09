@@ -5,6 +5,7 @@ import hashlib
 import json
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ from packet_recovery import recover_review_rows
 from term_extractor_app.ai_review import review_service, shared_provider
 from term_extractor_app.ai_review.database import get_connection
 from term_extractor_app.models import LLMResponse, ProviderSettings
-from term_extractor_app.dsh_provider import DshProviderSettings
+from term_extractor_app.dsh_provider import DshBatchAdapter, DshProviderSettings
 from term_extractor_app.providers import ProviderRegistry
 
 
@@ -128,11 +129,16 @@ class AgentPackets:
             model = identity.get("model") if getattr(self.context,"agent_task","") else identity.get("learningModel",identity.get("model"))
             model = model or "deepseek-v4-flash"
             settings = DshProviderSettings if identity.get("protocol") else ProviderSettings
+            traditional_batch = bool(getattr(self.context, "review_run", None) and not getattr(self.context, "agent_task", ""))
+            budget = identity.get("maxTokens")
+            if traditional_batch and identity.get("provider") == "yeehe-auto" and model == "auto" and budget in (None, 8192):
+                budget = 32768
             return "DeepSeek", settings(
                 model=model, api_key=identity.get("key", "") if api_key_override is None else api_key_override,
-                base_url=identity.get("baseURL") or "https://api.deepseek.com", timeout_seconds=120,
+                base_url=identity.get("baseURL") or "https://api.deepseek.com", timeout_seconds=600 if traditional_batch else 120,
                 max_concurrency=4, disable_system_proxy=False,
-                **({"protocol":identity["protocol"], "review_run_id":getattr(self.context,"review_run",None)
+                **({"protocol":identity["protocol"], "max_output_tokens":budget, "max_tokens_field":identity.get("maxTokensField"),
+                    "review_run_id":getattr(self.context,"review_run",None)
                     if not getattr(self.context,"agent_task","") and identity.get("provider")=="yeehe-auto" else None} if identity.get("protocol") else {}),
             )
 
@@ -208,7 +214,10 @@ class AgentPackets:
             def create_adapter(name, provider):
                 task = getattr(pool.context, "agent_task", "")
                 if not task:
-                    return original_provider(name, provider)
+                    adapter = original_provider(name, provider)
+                    if isinstance(adapter, DshBatchAdapter) and getattr(pool.context, "review_run", None):
+                        adapter.recover_review_rows = partial(recover_review_rows, detached=True)
+                    return adapter
                 provider.timeout_seconds = 1800
                 return AgentAdapter(pool, task, provider)
         review_service.ProviderRegistry = Registry

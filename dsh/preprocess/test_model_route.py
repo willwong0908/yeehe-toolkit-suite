@@ -40,3 +40,45 @@ def test_only_the_legacy_official_contract_gets_the_historical_default():
     assert (old.base_url,old.protocol)==("https://api.deepseek.com","openai-completions")
     with pytest.raises(ValueError):
         DshProviderSettings.from_identity({"key":"custom-fake","provider":"custom","model":"custom-model","protocol":"openai-completions"})
+
+
+@pytest.mark.parametrize("protocol, field, budget, expected", [
+    ("anthropic-messages", None, 24576, {"max_tokens":24576}),
+    ("anthropic-messages", None, None, {"max_tokens":8192}),
+    ("openai-completions", "max_tokens", 2048, {"max_tokens":2048}),
+    ("openai-completions", None, 16384, {"max_completion_tokens":16384}),
+    ("openai-completions", None, None, {}),
+])
+def test_detached_worker_respects_the_model_budget(protocol, field, budget, expected):
+    settings = DshProviderSettings.from_identity(dict(key="fixture", model="fixture", protocol=protocol,
+        baseURL="https://fixture.invalid/v1", maxTokens=budget, maxTokensField=field))
+    def handle(request):
+        body = json.loads(request.content)
+        assert {k: v for k, v in body.items() if k in ("max_tokens", "max_completion_tokens")} == expected
+        if protocol == "anthropic-messages":
+            return httpx.Response(200, json={"content":[{"type":"text","text":"{}"}], "stop_reason":"end_turn"})
+        return httpx.Response(200, json={"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            await request_completion(client, settings, [{"role":"user","content":"fixture"}])
+    asyncio.run(run())
+
+
+def test_legacy_completions_rejected_options_keep_budget_on_retry():
+    settings = DshProviderSettings.from_identity(dict(key="fixture", model="fixture", protocol="openai-completions",
+        baseURL="https://fixture.invalid/v1", maxTokens=14336))
+    calls = []
+    def handle(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if "max_completion_tokens" in body:
+            return httpx.Response(400, json={"error":{"message":"unsupported parameter max_completion_tokens"}})
+        if "response_format" in body:
+            return httpx.Response(422, json={"error":{"message":"unknown field response_format"}})
+        return httpx.Response(200, json={"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            await request_completion(client, settings, [{"role":"user","content":"fixture"}], json_output=True)
+    asyncio.run(run())
+    assert len(calls) == 3
+    assert [body.get("max_tokens", body.get("max_completion_tokens")) for body in calls] == [14336]*3

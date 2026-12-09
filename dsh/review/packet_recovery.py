@@ -1,6 +1,7 @@
 """Row-level recovery for routed DSH review packets."""
 import asyncio
 import json
+import re
 from collections import Counter, deque
 
 from term_extractor_app.ai_review import review_service as review
@@ -13,7 +14,57 @@ FAILURES = {
     "incomplete": "未收到可校验的完整条目。",
     "timeout": "等待模型回复超时。",
     "settled": "此批已经计费，未收到完整结果。",
+    "unconfirmed": "模型回执未确认，未自动重发。",
 }
+
+
+def truncated_items(text, require_context):
+    """Read only delimited JSON items. An unfinished evidence trailer cannot authorize a pass."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, count=1, flags=re.I)
+    try:
+        obj = json.loads(text.removesuffix("```").strip())
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict) and isinstance(obj.get("items"), list):
+        if not require_context or isinstance(obj.get("context_requests"), list):
+            return obj
+        return None
+
+    decoder = json.JSONDecoder()
+    header = re.match(r'^\{\s*"context_requests"\s*:\s*', text)
+    questions = []
+    if header:
+        try:
+            questions, offset = decoder.raw_decode(text, header.end())
+        except ValueError:
+            return None
+        if not isinstance(questions, list) or any(not isinstance(q, dict) for q in questions):
+            return None
+        start = re.compile(r'\s*,\s*"items"\s*:\s*\[\s*').match(text, offset)
+    elif not require_context:
+        start = re.match(r'^\{\s*"items"\s*:\s*\[\s*', text)
+    else:
+        return None
+    if not start:
+        return None
+    rows = []
+    index = start.end()
+    delimiter = re.compile(r'\s*([,\]])\s*')
+    while index < len(text):
+        try:
+            row, end = decoder.raw_decode(text, index)
+        except ValueError:
+            break
+        boundary = delimiter.match(text, end)
+        if not boundary:
+            break
+        rows.append(row)
+        if boundary.group(1) == "]":
+            break
+        index = boundary.end()
+    return {"items":rows, "context_requests":questions}
 
 
 def accepted_rows(reply, package, config):
@@ -59,20 +110,42 @@ def accepted_rows(reply, package, config):
     return list(accepted.values()), mapped_questions
 
 
-async def recover_review_rows(request, config, evidence_index, *, send, build_request, save, log, timeout):
+async def recover_review_rows(request, config, evidence_index, *, send, build_request, save, log, timeout, detached=False):
     """Each root packet owns one scheduler slot. Children run in order and retry only missing rows."""
     package_index = request.metadata["package_index"]
     queue = deque([(request, True)])
     errors = {}
     pressure = False
+
+    async def send_packet(call):
+        response = await send(call)
+        # A detached provider can explicitly reject a request before returning
+        # any output. Allow one retry for that HTTP failure. Never replay a
+        # received partial result or a request whose receipt was lost.
+        if detached and response.retryable and response.error_type == "http_429":
+            delay = response.response_metadata.get("retry_after_seconds", 1)
+            if delay is not None and delay < timeout:
+                await asyncio.sleep(delay)
+                response = await send(call)
+        if response.error_type == "truncated" and response.content:
+            # The legacy HTTP worker can receive a normal response cut at its
+            # output limit. Evidence follow-ups have no new context requests.
+            reply = truncated_items(response.content, bool(config.get("evidence_enabled") and "package" in call.metadata))
+            if reply is not None:
+                response.success = True
+                response.content = json.dumps(reply, ensure_ascii=False)
+                response.response_metadata["partial_reason"] = "truncated"
+        return response
+
     while queue:
         call, allow_split = queue.popleft()
         package = call.metadata["package"]
         try:
-            response = await asyncio.wait_for(send(call), timeout)
+            response = await asyncio.wait_for(send_packet(call), timeout)
         except asyncio.TimeoutError:
+            reason = "unconfirmed" if detached else "timeout"
             response = LLMResponse(call.task_id, call.task_type, "", "", "", int(timeout*1000),
-                                   1, False, FAILURES["timeout"], "timeout")
+                                   1, False, FAILURES[reason], reason)
         reason = response.error_type
         rows, questions = [], []
         if response.success:
@@ -97,9 +170,9 @@ async def recover_review_rows(request, config, evidence_index, *, send, build_re
             evidence_call = build_request(package_index, selected)
             response.content = json.dumps({"items":pending, "context_requests":questions}, ensure_ascii=False)
             checked = await verify_response(
-                evidence_call, response, index=evidence_index, send=send, config=config,
+                evidence_call, response, index=evidence_index, send=send_packet, config=config,
                 parse=review._parse_json_object, validate=review._validate_response_items, log=log,
-                timeout_seconds=timeout,
+                timeout_seconds=timeout, detached=detached,
             )
             confirmed = []
             for row in review._parse_json_object(checked.content)["items"]:

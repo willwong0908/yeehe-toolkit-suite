@@ -95,7 +95,8 @@ export function apply(ctx) {
         const project=requireProject(id,module)
         if(project.resources.executionModel?.provider!==managedProvider || project.resources.executionModel.model!==route.model)
           throw Error('项目的执行模型已更改，请重新发起任务。')
-        return managed.generate(route.model,modelPurpose(module),input,signal,logicalId)
+        const checkpointed=batch?.partialReview === true || batch?.partialTranslation === true
+        return managed.generate(route.model,modelPurpose(module),input,signal,logicalId,{...route,checkpointed})
       }
       const module=purpose==='yeehe-review'?'review':'translate'
       const format=async input=>{
@@ -117,7 +118,7 @@ export function apply(ctx) {
       }
       try {
         const result=await (batch ? recoverBatch({messages,batch,generate,format,signal}) : generate(messages))
-        if(batch?.partialReview && result.partialReason) {
+        if((batch?.partialReview || batch?.partialTranslation) && result.partialReason) {
           const reason={truncated:'output_limit',timeout:'timeout',incomplete:'missing_items',settled:'incomplete'}[result.partialReason]
           if(reason)recordFailure(reason)
         }
