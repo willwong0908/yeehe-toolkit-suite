@@ -557,6 +557,7 @@ export function apply(ctx) {
           throw Error('模型、语种或查库设置已改变，无法沿用旧批次。请切回原设置，或明确重新翻译。')
         const progress=previous??{id:randomUUID(),options,languages,signature,userText:snapshot.userText,guide:snapshot.guide}
         progress.id??=randomUUID()
+        run.runId=progress.id
         const checkpoint={
           plan(batches){
             const plan=snapshotId(batches)
@@ -576,9 +577,11 @@ export function apply(ctx) {
         const receipt=await runWorkbook({selected,languages,languageCode,options,signal,checkpoint,progress:line=>job.updateProgress(line),
           scan:()=>tableData(ref,{scope:languages,columnHints,mappedSheets:Object.values(columnHints||{}).some(h=>h.targets),bulk:true,sheet:options.sheet,firstRow:options.firstRow,lastRow:options.lastRow},signal),
           lookup:(texts,source,target)=>call('references',{texts,source,target}),
-          generate:batch=>call('batch',{...batch,fileId:ref.attachmentId}),
+          generate:(batch,batchNo)=>handlers.get('yeehe_translation_batch')(id,{...batch,fileId:ref.attachmentId},
+            {...dispatch,trace:{runId:progress.id,batchNo}}),
           deliver:(generationIds,expected)=>handlers.get('yeehe_translation_export')(id,{fileId:ref.attachmentId,generationIds},{...dispatch,expected})})
         if(receipt.state==='completed'){
+          receipt.runId=progress.id
           progress.receipt=receipt
           writeProgress(id,fileKey,progress)
         }
@@ -588,7 +591,7 @@ export function apply(ctx) {
         run.receipt=receipt
         return {status:'completed',result:JSON.stringify(receipt)}
       },error=>{
-        run.receipt={state:signal.aborted?'cancelled':'failed',error:String(error?.message||error)}
+        run.receipt={runId:run.runId,state:signal.aborted?'cancelled':'failed',error:String(error?.message||error)}
         return {status:signal.aborted?'killed':'failed',detail:run.receipt.error}
       }).finally(()=>{dispatch.resourceReader.close();activeWorkbooks.delete(run)})
       return {done,cancel:()=>controller.abort()}
@@ -628,7 +631,8 @@ export function apply(ctx) {
       },
       generate:(s,messages,meta)=>ctx.yeeheWorkbench.executionJson(s,id,messages,'yeehe-translation',
         exec.signal?AbortSignal.any([exec.signal,turn.controller.signal]):turn.controller.signal,
-        {index:1,field:'rows',idempotencyKey:meta?.idempotencyKey}),
+        {index:1,field:'rows',idempotencyKey:meta?.idempotencyKey},
+        {runId:meta.idempotencyKey,batchNo:1,...exec.trace,packetId:meta.idempotencyKey}),
       save:(batch,value)=>store(db=>db.prepare('INSERT INTO generated_batches VALUES(?,?,?)').run(id,batch,JSON.stringify(value)))})
   })
   register('yeehe_translation_export','手动翻译的结果收齐后，一次写入附件副本。workbook 已自动导出整表。手动导出须附各表 layouts；batch 输入带坐标时传 generationIds。直接填写 rows 时提供 sheet、excelRow、sourceCol、targetCol、source、translation 或生成编号，以及已查库的 batchId 和 row。已有译文跳过。',{

@@ -5,16 +5,17 @@ import {request as requestHttps} from 'node:https'
 import {readFileSync} from 'node:fs'
 import {once} from 'node:events'
 
-export async function startCompanyBridge(caPath) {
+export async function startCompanyBridge(caPath, endpoint = 'https://biz.iyeely.com:28480/model-relay/agent/v1/chat/completions') {
   const ca=readFileSync(caPath)
   const server=createServer((request,response)=>{
     if(request.method!=='POST'||request.url!=='/v1/chat/completions'||request.headers.origin||
        !/^Bearer yh1_[\w-]{43}$/.test(request.headers.authorization||'')){
       response.writeHead(403).end(); return
     }
-    const upstream=requestHttps('https://biz.iyeely.com:28480/model-relay/agent/v1/chat/completions',{
+    const upstream=requestHttps(endpoint,{
       method:'POST',ca,allowPartialTrustChain:true,rejectUnauthorized:true,
-      headers:{'Content-Type':'application/json',Authorization:request.headers.authorization},
+      headers:{'Content-Type':'application/json',Authorization:request.headers.authorization,
+        ...(request.headers['x-yeehe-batch'] && {'X-Yeehe-Batch':request.headers['x-yeehe-batch']})},
     },reply=>{
       response.writeHead(reply.statusCode,{'Content-Type':reply.headers['content-type']||'application/json',
         'Cache-Control':'no-store'})

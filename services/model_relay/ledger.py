@@ -1,4 +1,5 @@
 """Persistent local-day usage ledger. All stored money is in millionths of CNY."""
+import logging
 import sqlite3
 import time
 import uuid
@@ -43,6 +44,16 @@ def price(usage, rates):
     return prompt + output, int(amount.to_integral_value(rounding=ROUND_HALF_UP))
 
 
+def try_auto_trace(phase, write, *args):
+    """A diagnostic write must not affect inference or authoritative accounting."""
+    try:
+        return write(*args)
+    except sqlite3.Error:
+        # Do not expose raw database errors, request data or credentials.
+        logging.getLogger(__name__).warning("Auto batch trace %s unavailable", phase)
+        return None
+
+
 class Ledger:
     def __init__(self, path):
         self.path = path
@@ -75,15 +86,46 @@ class Ledger:
                 if name not in columns:
                     c.execute(f"ALTER TABLE alerts ADD COLUMN {name} TEXT")
 
+        try_auto_trace("initialize", self.initialize_auto_trace)
+
+    def initialize_auto_trace(self):
+        with self.db(timeout=0) as c:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS auto_batch_attempts(
+              id TEXT PRIMARY KEY, run_id TEXT NOT NULL, batch_no INTEGER NOT NULL,
+              packet_id TEXT NOT NULL, request_id TEXT NOT NULL, purpose TEXT NOT NULL,
+              provider TEXT NOT NULL, model TEXT NOT NULL, started_at TEXT NOT NULL,
+              finished_at TEXT, outcome TEXT, call_id TEXT, response_model TEXT, client_outcome TEXT);
+            CREATE INDEX IF NOT EXISTS auto_batches_by_run ON auto_batch_attempts(run_id,started_at);
+            CREATE INDEX IF NOT EXISTS auto_batches_by_request ON auto_batch_attempts(request_id,started_at);
+            """)
+
     @contextmanager
-    def db(self):
-        c = sqlite3.connect(self.path, timeout=10)
+    def db(self, *, timeout=10):
+        c = sqlite3.connect(self.path, timeout=timeout)
         c.row_factory = sqlite3.Row
         try:
             with c:
                 yield c
         finally:
             c.close()
+
+    def start_auto_attempt(self, trace, provider, model):
+        attempt = uuid.uuid4().hex
+        with self.db(timeout=0) as c:
+            c.execute("""INSERT INTO auto_batch_attempts
+                (id,purpose,run_id,batch_no,packet_id,request_id,provider,model,started_at)
+                VALUES (?,?,?,?,?,?,?,?,?)""", (attempt,*trace,provider,model,datetime.now(BEIJING).isoformat()))
+        return attempt
+
+    def link_auto_attempt(self, attempt, call_id):
+        with self.db(timeout=0) as c:
+            c.execute("UPDATE auto_batch_attempts SET call_id=? WHERE id=?", (call_id, attempt))
+
+    def finish_auto_attempt(self, attempt, call_id, response_model, outcome):
+        with self.db(timeout=0) as c:
+            c.execute("UPDATE auto_batch_attempts SET finished_at=?,call_id=?,response_model=?,outcome=? WHERE id=?",
+                      (datetime.now(BEIJING).isoformat(),call_id,response_model,outcome,attempt))
 
     def begin(self, uid, name, model, purpose, day, rid=None):
         rid = rid or uuid.uuid4().hex
@@ -115,6 +157,12 @@ class Ledger:
         # Only the single serving worker calls this, before accepting requests.
         with self.db() as c:
             c.execute("UPDATE calls SET state='pending' WHERE state='running'")
+        try_auto_trace("restart", self.recover_auto_attempts)
+
+    def recover_auto_attempts(self):
+        with self.db(timeout=0) as c:
+            c.execute("""UPDATE auto_batch_attempts SET outcome='gateway_restarted',finished_at=?
+                WHERE outcome IS NULL""", (datetime.now(BEIJING).isoformat(),))
 
     def settle(self, rid, tokens, amount, state="done", *, latency_ms=None, queue_ms=None):
         with self.db() as c:

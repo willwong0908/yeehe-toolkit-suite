@@ -28,6 +28,7 @@
     "scoped-models.mjs",
     "execution-model.mjs",
     "batch-recovery.mjs",
+    "batch-trace.mjs",
     "managed-models.mjs",
     "company-account.mjs",
     "company-auto.mjs",

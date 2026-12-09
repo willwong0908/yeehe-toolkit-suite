@@ -175,7 +175,8 @@ export function apply(ctx) {
     if(packet.hasTM)messages.unshift({role:'system',content:'仅当历史用词确实影响判断时，可先返回 {"tm_queries":["原文短语"]}，最多三条。否则直接按原规则给出完整 items。'})
     const index=messages.length-1
     const batch=packet.batchBounds && {index,field:'items',bounds:packet.batchBounds,allowTM:packet.hasTM,idempotencyKey:String(packet.packetId)}
-    const generate=()=>ctx.yeeheWorkbench.executionJson(packet.route,sessionId,messages,'yeehe-review',signal,batch)
+    const generate=()=>ctx.yeeheWorkbench.executionJson(packet.route,sessionId,messages,'yeehe-review',signal,batch,
+      {runId:packet.runId,batchNo:packet.batchNo,packetId:packet.packetId})
     let result=await generate()
     if(packet.hasTM&&Array.isArray(result.tm_queries)&&!result.items){
       const evidence=[]

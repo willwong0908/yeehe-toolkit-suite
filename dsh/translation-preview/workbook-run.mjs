@@ -104,7 +104,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
         }
         if (failure) return
         const batch = await timed('modelMs', () => generate({sourceLanguage,targetLanguage,
-          rows:rows.map((r,j) => evidence ? {...r,batchId:evidence.batchId,row:j+1} : r),requirements:options.requirements}))
+          rows:rows.map((r,j) => evidence ? {...r,batchId:evidence.batchId,row:j+1} : r),requirements:options.requirements},i+1))
         if(!batch.generationId)throw Error('翻译批次没有可交付的译文编号。')
         if (batch.recovery) recoveries.push({batch:i+1,...batch.recovery})
         ids[i] = batch.generationId
