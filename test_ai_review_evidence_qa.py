@@ -121,6 +121,53 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(label,'通过')
         self.assertIn('项目术语：简体中文 → 简体中文',detail)
 
+    def test_empty_bound_term_lookup_does_not_repeat_a_pass(self):
+        self.config['memoq_term_base_ids'] = ['selected']
+        selector = dict(item_id='a', kind='terms', query=' 简体中文 ', reason='核对正式译名', requires_project_term=True)
+        request = LLMRequest('qa','candidate_review_batch','',[{'role':'system','content':'审校'}],{'package':self.items[:1]})
+        response = LLMResponse('qa','candidate_review_batch',json.dumps({'items':[result('a')],'context_requests':[selector]}),'mock','mock',1,1,True)
+        send = AsyncMock(side_effect=AssertionError('已完成空库查询'))
+        checked = asyncio.run(evidence.verify_response(request,response,index=self.index,send=send,
+            config=self.config,parse=review._parse_json_object,validate=review._validate_response_items))
+        send.assert_not_awaited()
+        row = json.loads(checked.content)['items'][0]
+        self.assertFalse(row['has_issue'])
+        self.assertIn('本次冻结的候选术语中未找到：简体中文',row['_verification']['evidence_gap'])
+        self.assertTrue(self.index.cache_valid(self.items[0],row))
+        self.assertTrue(row['_verification']['dependencies'])
+        self.index.terms = [{'source':'简体中文','target':'new term'}]
+        self.assertFalse(self.index.cache_valid(self.items[0],row))
+
+    def test_off_source_or_unavailable_term_lookup_still_goes_to_verification(self):
+        self.config['term_base_id'] = 'selected'
+        for query, failed_lookup in [('繁体中文', False), (' ', False), ('简体中文', True)]:
+            with self.subTest(query=query, failed_lookup=failed_lookup):
+                self.config['term_lookup_failed'] = failed_lookup
+                selector = dict(item_id='a', kind='terms', query=query, reason='核对正式译名', requires_project_term=True)
+                request = LLMRequest('qa','review','',[{'role':'system','content':'审校'}],{'package':self.items[:1]})
+                response = LLMResponse('qa','review',json.dumps({'items':[result('a')],'context_requests':[selector]}),'mock','mock',1,1,True)
+                checked_row = result('a',verification_reason='已核对原文',source_quote='简体中文',target_quote='简体中文')
+                send = AsyncMock(return_value=LLMResponse('qa','review',json.dumps({'items':[checked_row]}),'mock','mock',1,1,True))
+                asyncio.run(evidence.verify_response(request,response,index=self.index,send=send,
+                    config=self.config,parse=review._parse_json_object,validate=review._validate_response_items))
+                send.assert_awaited_once()
+
+    def test_evidence_retry_sends_only_the_unverified_id(self):
+        selectors = [dict(item_id=k,kind='neighbors',reason='核对语境') for k in ('a','b')]
+        request = LLMRequest('qa','candidate_review_batch','',[{'role':'system','content':'审校'}],{'package':self.items[:2]})
+        response = LLMResponse('qa','candidate_review_batch',json.dumps({'items':[result('a'),result('b')],'context_requests':selectors}),'mock','mock',1,1,True)
+        observed = []
+        async def send(call):
+            rows=json.loads(call.metadata['batch_json'])['items']
+            observed.append([row['id'] for row in rows])
+            row = rows[0]
+            validated = result(row['id'],verification_reason='名称与当前句一致',source_quote=row['source'],target_quote=row['target'])
+            return LLMResponse('qa','candidate_review_batch',json.dumps({'items':[validated]}),'mock','mock',1,1,True)
+        checked = asyncio.run(evidence.verify_response(request,response,index=self.index,send=send,
+            config=self.config,parse=review._parse_json_object,validate=review._validate_response_items))
+        self.assertEqual(observed,[['a','b'],['b']])
+        self.assertTrue(all(row['_verification']['status']=='resolved' for row in json.loads(checked.content)['items']))
+
     def test_missing_term_never_overrides_an_independent_mistranslation(self):
         value=self.run_verify(result('a'),result('a',verification_reason='原译均为简体中文',
             source_quote='简体中文',target_quote='简体中文'))

@@ -7,9 +7,9 @@ export function batchFailureReason(error) {
   if (error.finishReason === 'length') return 'output_limit'
   if (error.code === 'model_batch_incomplete') return 'missing_items'
   if (error.code === 'managed_model_settled_incomplete') return 'incomplete'
-  if (typeof error.modelReply === 'string') return 'invalid_json'
-  if (error.name === 'TimeoutError') return 'timeout'
+  if (error.name === 'TimeoutError' || error.code === 'ETIMEDOUT') return 'timeout'
   if (error.name === 'AbortError') return 'cancelled'
+  if (typeof error.modelReply === 'string') return 'invalid_json'
   return 'request_failed'
 }
 

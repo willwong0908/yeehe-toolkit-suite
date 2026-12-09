@@ -17,20 +17,52 @@ export async function validateExecutionSelection(llm,selection) {
 // These calls use DSH's registered adapter and credential resolution. Only the
 // current batch and its evidence belong to a specialist's request.
 export async function requestExecutionJson(llm,selection,sessionId,messages,purpose,signal) {
+  signal?.throwIfAborted()
   const system=messages.filter(m=>m.role==='system').map(m=>m.content).join('\n\n')
   const content=messages.filter(m=>m.role!=='system').map(m=>{
     if(m.role!=='user'||typeof m.content!=='string') throw Error('任务请求内容格式无效。')
     return {role:'user',content:[{type:'text',text:m.content}]}
   })
-  const deadline=AbortSignal.timeout(180_000)
-  const options={...selection,sessionId,system,messages:content,purpose,
+  const batch = purpose==='yeehe-review' || purpose==='yeehe-translation'
+  // Native pi-ai already watches stream inactivity. A healthy, actively
+  // streaming workbook batch may take longer than an ordinary tool call.
+  const deadline=AbortSignal.timeout(batch ? 10*60_000 : 180_000)
+  // The immutable company profile materializes its 8192 chat default in
+  // saved routes. Change only the wire request, preserving run identity for
+  // resume and letting pi-ai clamp output to the actual remaining context.
+  const autoBatch=batch && selection.provider==='yeehe-auto' && selection.model==='auto' &&
+    (selection.maxTokens===undefined || selection.maxTokens===8192)
+  const options={...selection,...(autoBatch && {maxTokens:32768}),sessionId,system,messages:content,purpose,
     signal:signal?AbortSignal.any([signal,deadline]):deadline}
-  let text='',finish
-  for await(const chunk of llm.stream(options)){
-    if(chunk.type==='text-delta') text+=chunk.text
-    if(chunk.type==='finish') finish=chunk.reason
+  let text='',finish,streamError
+  try{
+    for await(const chunk of llm.stream(options)){
+      if(chunk.type==='text-delta') text+=chunk.text
+      if(chunk.type==='finish') finish=chunk.reason
+    }
+  }catch(error){streamError=error}
+  // Some adapters throw on abort, others yield an in-band aborted finish.
+  // Never recover a cancelled run. A timeout may have complete rows in flight.
+  signal?.throwIfAborted()
+  const timedOut=deadline.aborted || finish?.failure?.code==='TIMEOUT' || streamError?.code==='TIMEOUT' ||
+    streamError?.code==='ETIMEDOUT' || streamError?.name==='TimeoutError'
+  if(!timedOut){
+    const code=finish?.failure?.code || streamError?.code
+    if(selection.provider==='yeehe-auto' && selection.model==='auto'){
+      // pi-ai returns provider-neutral codes. Only a definite auth or quota
+      // failure warrants pausing every outstanding packet on this route.
+      if(['AUTH','INVALID_CREDENTIAL','MISSING_CREDENTIAL'].includes(code))
+        throw Object.assign(Error('公司 Auto 鉴权失败，请检查公司登录后续跑。'),{code:'managed_model_401'})
+      if(code==='ACCOUNT_QUOTA' || code==='QUOTA')
+        throw Object.assign(Error('公司 Auto 额度已用尽，恢复额度后可续跑。'),{code:'managed_model_429'})
+    }
+    // Native transport/provider errors can contain an error envelope. It is
+    // not model output and must never enter the JSON formatter or row writer.
+    if(finish?.kind==='error')
+      throw Error('执行模型请求失败，请核对本批网关记录。')
   }
-  const reason=finish?.kind
+  if(streamError && !timedOut)throw streamError
+  const reason=finish?.kind==='max-tokens'?'length':finish?.kind
   const clean=text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')
   let usable
   if(clean){
@@ -42,10 +74,11 @@ export async function requestExecutionJson(llm,selection,sessionId,messages,purp
   // A direct chat or style call is not the managed ledger. Non-stop output
   // stays a failure so truncated JSON is not saved as success. The text is
   // kept for batch recovery, which may still request only the missing rows.
-  if(reason!=='stop'){
-    const error=Object.assign(Error('执行模型未完整返回结果（'+(reason||'连接中断')+'）。'),{finishReason:reason})
+  if(timedOut || reason!=='stop'){
+    const error=timedOut ? new DOMException('等待模型回复超时。','TimeoutError') :
+      Object.assign(Error('执行模型未完整返回结果（'+(reason||'连接中断')+'）。'),{finishReason:reason})
     if(text.trim())Object.defineProperty(error,'modelReply',{value:text})
-    if(usable)error.parsed=usable
+    if(usable)Object.defineProperty(error,'parsed',{value:usable})
     throw error
   }
   if(usable)return usable

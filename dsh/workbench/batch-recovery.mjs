@@ -9,7 +9,39 @@ export function batchIdKey(id) {
   return id
 }
 
-// A packet is committed by its caller only after every input has an unambiguous result.
+// A truncated items array can still contain complete verdicts. Require its
+// evidence requests first so a cut-off trailer cannot silently drop a lookup.
+function readReviewPrefix(text) {
+  const header = /^\s*(?:```(?:json)?\s*)?(\{\s*"context_requests"\s*:\s*\[[\s\S]*?\])\s*,\s*"items"\s*:\s*\[/i.exec(text)
+  if (!header) return
+  let context
+  try { context = JSON.parse(header[1] + '}').context_requests } catch { return }
+  if (!Array.isArray(context) || context.some(r => !r || typeof r !== 'object' || Array.isArray(r))) return
+  const items = []
+  let start = header[0].length
+  let depth = 0, quoted = false, escaped = false
+  for (let i = start; i < text.length; i++) {
+    const c = text[i]
+    if (quoted) {
+      if (escaped) escaped = false
+      else if (c === '\\') escaped = true
+      else if (c === '"') quoted = false
+    } else if (c === '"') quoted = true
+    else if (!depth && (c === ',' || c === ']')) {
+      try { items.push(JSON.parse(text.slice(start, i))) } catch { break }
+      if (c === ']') break
+      start = i + 1
+    } else if (c === '{' || c === '[') depth++
+    else if (c === '}' || c === ']') {
+      if (!depth) break
+      depth--
+    }
+  }
+  return {items, context_requests:context}
+}
+
+// Workbook translations commit atomically. The review worker can persist
+// individual verdicts and owns the bounded retries for the missing reviews.
 export async function recoverBatch({messages, batch, generate, format, signal}) {
   const {index, field} = batch
   const text = messages[index].content
@@ -23,6 +55,8 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
   // may still read that reply; a second generate() would be a new charge.
   let rebillBlocked = false
   let hitOutputLimit = false
+  const partialReview = field === 'items' && batch.partialReview === true
+  let partialReason = 'incomplete'
 
   const accepted = new Map()
   const contextRequests = []
@@ -92,8 +126,11 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
       }
       raw = JSON.stringify(reply)
     } catch (error) {
+      signal?.throwIfAborted()
       if (error?.billedPartial || error?.settled) rebillBlocked = true
       if (error?.finishReason === 'length') hitOutputLimit = true
+      const timedOut = error.name === 'TimeoutError' || error.code === 'ETIMEDOUT'
+      if (timedOut) partialReason = 'timeout'
       const parsed = error?.parsed
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         if (allowTM && Array.isArray(parsed.tm_queries) && !parsed.items) return parsed
@@ -102,6 +139,12 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
           return
         }
       }
+      if (partialReview && (hitOutputLimit || timedOut)) {
+        const prefix = typeof error.modelReply === 'string' && readReviewPrefix(error.modelReply)
+        if (prefix) collect(prefix, allowed)
+        return
+      }
+      if (partialReview && rebillBlocked && !error.modelReply) return
       if (typeof error.modelReply !== 'string') throw error
       raw = error.modelReply
     }
@@ -132,8 +175,15 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
   const lookup = await attempt(messages, ids, batch.allowTM)
   if (lookup) return lookup
   const missing = new Set([...ids].filter(id => !accepted.has(id)))
-  if (missing.size && !rebillBlocked) await attempt(subset(missing), missing, false)
+  if (missing.size && !rebillBlocked && !partialReview) await attempt(subset(missing), missing, false)
   signal?.throwIfAborted()
+  // Even a schema-complete result may fail the worker's tag or evidence
+  // validation. Carry settlement across that last validation boundary.
+  if (partialReview && (missing.size || rebillBlocked)) {
+    return {items:rows.map(row => accepted.get(batchIdKey(row.id))).filter(Boolean),
+      ...(contextRequests.length && {context_requests:contextRequests}),
+      partialReason:rebillBlocked ? 'settled' : hitOutputLimit ? 'truncated' : partialReason}
+  }
   if (accepted.size !== ids.size) {
     const remaining = [...ids].filter(id => !accepted.has(id))
     if (rebillBlocked) {

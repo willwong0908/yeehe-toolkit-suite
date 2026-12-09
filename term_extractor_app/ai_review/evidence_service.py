@@ -241,37 +241,87 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
                 records,dependency=index.lookup(item,selector)
                 evidence[id_].append(records);dependencies[id_].append(dependency)
                 if needs_term:
-                    query = selector['query'].strip().casefold()
-                    term_refs[id_][selector['query']] = [r['ref'] for r in records['records']
-                        if str(r.get('source') or '').strip().casefold()==query and r.get('target')]
+                    query = records['query']
+                    term_refs[id_][query] = [r['ref'] for r in records['records']
+                        if str(r.get('source') or '').strip().casefold()==query.casefold() and r.get('target')]
             except ValueError:
                 evidence[id_].append({'error':'无效请求或没有可查询的资料'})
-    user={'items':[{'id':item['id'],**_record(item)} for item in selected],
-          'initial_results':[original[item['id']] for item in selected],
-          'questions':requests,'evidence':evidence,'required_terms':term_refs}
-    followup=LLMRequest(task_id=request.task_id+'_evidence',task_type=request.task_type,
-        prompt=_json(user),messages=[{'role':'system','content':request.messages[0]['content']+'\n\n'+VERIFICATION_INSTRUCTION},
-                                  {'role':'user','content':_json(user)}],
-        metadata={key:value for key,value in request.metadata.items() if key not in {'stream_phase_callback','package','batch_json'}})
-    log(f'按需查证 {len(selected)} 条，每次复核限时 {timeout_seconds:g} 秒，最多重试一次。')
     remaining_ids = {item['id'] for item in selected}
+    # An explicit pass plus a verified empty official-name lookup supplies no
+    # new evidence to adjudicate. Keep dependencies so a later TB hit invalidates the pass.
+    resolved_terms = (
+        (config.get('memoq_term_base_ids') or config.get('term_base_id'))
+        and not config.get('term_lookup_failed') and not config.get('term_language_unmapped')
+    )
+    if resolved_terms:
+        for item in selected:
+            id_ = item['id']
+            source = item.get('source_text') or ''
+            row = original[id_]
+            if row.get('has_issue') is not False or any(row.get(key) for key in ('issue','issue_type','suggestion')):
+                continue
+            if all(q['kind'] == 'terms' and q['requires_project_term'] for q in requests[id_]) and all(
+                records.get('total') == 0 and records.get('query') and records['query'] in source
+                for records in evidence[id_]
+            ):
+                row['_verification'] = {
+                    'status':'resolved', 'unresolved':False, 'dependencies':dependencies[id_],
+                    'evidence_gap':'本次冻结的候选术语中未找到：' + '、'.join(term_refs[id_]),
+                    'reason':'初审已通过。查询未提供新的项目译名依据。',
+                    'questions':[q['reason'] for q in requests[id_]], 'evidence_refs':[],
+                }
+                remaining_ids.remove(id_)
+    if remaining_ids:
+        log(f'按需查证 {len(remaining_ids)} 条，每次复核限时 {timeout_seconds:g} 秒，最多重试一次。')
+    capacity_failure = False
     failure = '复核超时。'
     for attempt in range(2):
+        if not remaining_ids:
+            break
+        subset = [item for item in selected if item['id'] in remaining_ids]
+        user={'items':[{'id':item['id'],**_record(item)} for item in subset],
+              'initial_results':[original[item['id']] for item in subset],
+              'questions':{i:requests[i] for i in remaining_ids},'evidence':{i:evidence[i] for i in remaining_ids},
+              'required_terms':{i:term_refs[i] for i in remaining_ids}}
+        body=_json(user)
+        followup=LLMRequest(task_id=request.task_id+'_evidence',task_type=request.task_type,
+            prompt=body,messages=[{'role':'system','content':request.messages[0]['content']+'\n\n'+VERIFICATION_INSTRUCTION},
+                                      {'role':'user','content':body}],
+            metadata={key:value for key,value in request.metadata.items() if key not in {'stream_phase_callback','package','batch_json','wire_ids'}})
+        if attempt:
+            followup.messages[-1]['content'] += '\n请按复核协议补全具体结论及对应证据，逐字引用原译文或使用有效的 evidence_refs。'
+        followup.metadata['batch_json'] = body
+        followup.metadata['wire_ids'] = [item['id'] for item in subset]
         started = asyncio.get_running_loop().time()
         try:
             checked = await asyncio.wait_for(send(followup), timeout=timeout_seconds)
             if not checked.success:
+                capacity_failure |= checked.error_type not in {'truncated','incomplete','settled','invalid_json','response_validation'}
                 failure = '复核超时。' if checked.error_type == 'timeout' else '模型复核请求失败。'
+                if checked.error_type == 'settled':
+                    break
                 continue
             updated = parse(checked.content)
-            validate(updated, selected, config)
-            by_id = {str(row['id']): row for row in updated['items']}
+            rows = updated.get('items') if isinstance(updated, dict) else None
+            if not isinstance(rows, list):
+                raise ValueError('复核回执缺少 items')
+            by_id = {}
+            for row in rows:
+                if isinstance(row, dict) and str(row.get('id')) in remaining_ids:
+                    id_ = str(row['id'])
+                    by_id[id_] = None if id_ in by_id else row
             failure = '复核结果缺少有效说明或引用。'
             for item in selected:
                 id_ = item['id']
                 if id_ not in remaining_ids:
                     continue
-                after = by_id[id_]
+                after = by_id.get(id_)
+                if not after:
+                    continue
+                try:
+                    validate({'items':[after]}, [item], config)
+                except (ValueError, KeyError, TypeError):
+                    continue
                 refs = {r['ref'] for block in evidence[id_] for r in block.get('records', [])}
                 used = after.get('evidence_refs') or []
                 reason = str(after.get('verification_reason') or '').strip()
@@ -307,9 +357,10 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
                     'questions': [q['reason'] for q in requests[id_]], 'reason': reason, 'evidence_refs': used}
                 original[id_] = after
                 remaining_ids.remove(id_)
-            if not remaining_ids:
+            if not remaining_ids or checked.response_metadata.get('partial_reason') == 'settled':
                 break
         except asyncio.TimeoutError:
+            capacity_failure = True
             failure = '复核超时。'
         except Exception as exc:
             failure = '复核请求或返回格式异常。'
@@ -317,10 +368,8 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
         finally:
             elapsed = asyncio.get_running_loop().time() - started
             log(f'复核第 {attempt+1} 次耗时 {elapsed:.1f} 秒，' + (failure if remaining_ids else '已完成。'))
-        if attempt == 0:
-            followup.messages[-1]['content'] += '\n请按复核协议补全具体结论及对应证据，逐字引用原译文或使用有效的 evidence_refs。'
     for id_ in remaining_ids:
         original[id_]['_verification'] = {'dependencies': dependencies[id_], 'unresolved': True,
-            'status': 'failed', 'failure': failure, 'questions': [q['reason'] for q in requests[id_]]}
+            'status': 'failed', 'failure': failure, 'capacity_failure':capacity_failure, 'questions': [q['reason'] for q in requests[id_]]}
     response.content=_json({'items':[original[str(item['id'])] for item in parsed['items']]})
     return response

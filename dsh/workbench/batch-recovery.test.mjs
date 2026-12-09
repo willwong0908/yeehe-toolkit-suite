@@ -8,6 +8,48 @@ const messages = [{role:'system',content:'translate to English'},{role:'user',co
 const batch = {index:1,field:'rows'}
 const unexpected = () => assert.fail('unexpected model call')
 
+const reviewMessages = [{role:'user',content:JSON.stringify({result_format:'compact',items:rows})}]
+const reviewPacket = {index:0,field:'items',partialReview:true}
+
+test('a cut-off review keeps only delimited rows and their evidence requests without another model call',async()=>{
+  const issue = {id:2,has_issue:true,issue:'wrong ], " }',issue_type:'meaning',suggestion:'Use [A], then "B"'}
+  const requests = [{item_id:2,reason:'verify'},{item_id:3,reason:'unfinished'}]
+  const modelReply = '{"context_requests":'+JSON.stringify(requests)+',"items":[1,'+JSON.stringify(issue)+',3'
+  const result=await recoverBatch({messages:reviewMessages,batch:reviewPacket,format:unexpected,
+    generate:async()=>{throw Object.assign(Error(),{finishReason:'length',modelReply})}})
+  assert.deepEqual(result.items.map(i=>i.id),[1,2])
+  assert.deepEqual(result.items[1],issue)
+  assert.deepEqual(result.context_requests,[requests[0]])
+  assert.equal(result.partialReason,'truncated')
+})
+
+test('an incomplete evidence header or trailing evidence cannot silently turn into a verdict',async()=>{
+  for(const modelReply of ['{"context_requests":[{"item_id":1,"reason":"cut','{"items":[1,2,']) {
+    const result=await recoverBatch({messages:reviewMessages,batch:reviewPacket,format:unexpected,
+      generate:async()=>{throw Object.assign(Error(),{finishReason:'length',modelReply})}})
+    assert.deepEqual(result,{items:[],partialReason:'truncated'})
+  }
+})
+
+test('partial review excludes duplicate IDs, honors settlement and leaves retries to the worker',async()=>{
+  const parsed={items:[1,1,2,99]}
+  const result=await recoverBatch({messages:reviewMessages,batch:reviewPacket,format:unexpected,
+    generate:async()=>{throw Object.assign(Error(),{finishReason:'length',settled:true,parsed})}})
+  assert.deepEqual(result.items.map(i=>i.id),[2])
+  assert.equal(result.partialReason,'settled')
+  const timed=await recoverBatch({messages:reviewMessages,batch:reviewPacket,format:unexpected,
+    generate:async()=>{throw new DOMException('deadline','TimeoutError')}})
+  assert.deepEqual(timed,{items:[],partialReason:'timeout'})
+})
+
+test('settlement survives a complete wire schema so downstream quality validation cannot rebill',async()=>{
+  const parsed={items:[1,2,{id:3,has_issue:true,issue_type:'format',issue:'tag mismatch',suggestion:''}]}
+  const result=await recoverBatch({messages:reviewMessages,batch:reviewPacket,format:unexpected,
+    generate:async()=>{throw Object.assign(Error(),{settled:true,finishReason:'length',parsed})}})
+  assert.deepEqual(result.items.map(i=>i.id),[1,2,3])
+  assert.equal(result.partialReason,'settled')
+})
+
 test('compact review keeps explicit passes, evidence and corrections; retries only unaccounted IDs', async()=>{
   const initial = {result_format:'compact',items:rows}
   let calls = 0

@@ -748,7 +748,7 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
                 pid = packet["packetId"]
                 assert packet["runId"] == run_id and packet["batchNo"] >= 1
                 if reject_first and not handled:
-                    w.call("failExecution", packetId=pid, reason="truncated")
+                    w.call("failExecution", packetId=pid, reason="settled")
                 else:
                     w.call("submit", packetId=pid, _identity=identity, response={"items": [
                         dict(id=i, has_issue=False, issue_type="", issue="", suggestion="") for i in ids
@@ -768,7 +768,7 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
         before = {row["item_id"]: row["id"] for row in first["rows"] if row["kind"] == "clean"}
         failed = {row["source_text"] for row in first["rows"] if row["kind"] == "failed"}
         assert len(before) == 2 and len(failed) == 30
-        assert all("长度上限" in row["error_message"] for row in first["rows"] if row["kind"] == "failed")
+        assert all("已经计费" in row["error_message"] for row in first["rows"] if row["kind"] == "failed")
         old_export = w.call("export", taskId=task)["outputFile"]
         assert w.call("start", mode="agent", runId=run, _resources=resources, _identity=identity)["alreadyStarted"]
         # 0.1.18 and older versions persisted the transient desktop bridge URL.
@@ -792,5 +792,59 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
         new_export = w.call("export", taskId=task)["outputFile"]
         assert new_export != old_export and (workspace / new_export).is_file()
         assert w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=identity)["alreadyStarted"]
+    finally:
+        w.close()
+
+def test_truncated_packet_checkpoints_valid_rows_and_bounds_missing_work(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "partial.csv").write_text("中文,en\n" + "\n".join(
+        f"测试{i},English {i}" for i in range(8)), encoding="utf-8-sig")
+    w = Worker(tmp_path, workspace, "row-recovery")
+    resources = {"sourceLanguage":"中文", "targetLanguage":"英语"}
+    identity = {"key":"unused","model":"auto","provider":"yeehe-auto","accountId":"qa",
+                "route":{"provider":"yeehe-auto","model":"auto"}}
+    try:
+        aid = w.call("inspect", files=["partial.csv"])["files"][0]["attachmentId"]
+        run = w.call("prepare", attachments=[aid], _resources=resources)["runId"]
+        task = w.call("start", mode="agent", runId=run, _resources=resources, _identity=identity)["tasks"][0]["task_id"]
+        calls = []
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            packet = w.call("next", runId=run, _identity=identity)
+            if packet["state"] == "waiting":
+                if packet["tasks"][0]["status"] == "completed_with_errors":
+                    break
+                time.sleep(.05)
+                continue
+            batch = input_rows(packet["messages"][-1]["content"])
+            labels = [r["source"] for r in batch]
+            if len(calls) == 0:
+                response = {"items":[1,2,3,4,4], "partialReason":"truncated"}
+            elif len(calls) == 1:
+                # First three unique IDs are durable before any child responds.
+                assert w.call("report", taskId=task)["counts"] == {"clean":3}
+                assert labels == calls[0][3:6]
+                response = {"items":[r["id"] for r in batch]}
+            else:
+                assert len(calls) == 2 and labels == calls[0][6:]
+                # Both wire rows have all fields. Row 2 lacks a usable full correction.
+                response = {"items":[1, dict(id=2,has_issue=True,issue_type="错译",issue="意义错误",suggestion="")],
+                            "partialReason":"settled"}
+            w.call("submitExecution", packetId=packet["packetId"], response=response)
+            calls.append(labels)
+            # Wait until the worker actually releases this packet.
+            for _ in range(80):
+                q = w.call("next", runId=run, _identity=identity)
+                if q.get("packetId") != packet["packetId"]:
+                    break
+                time.sleep(.03)
+        else:
+            pytest.fail("partial recovery did not terminate")
+        assert len(calls) == 3
+        report = w.call("report", taskId=task)
+        assert report["counts"] == {"clean":7, "failed":1}
+        failed = [row for row in report["rows"] if row["kind"] == "failed"]
+        assert failed[0]["source_text"] == calls[0][-1] and "已经计费" in failed[0]["error_message"]
     finally:
         w.close()

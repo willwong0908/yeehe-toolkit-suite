@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from packet_recovery import recover_review_rows
 from term_extractor_app.ai_review import review_service, shared_provider
 from term_extractor_app.ai_review.database import get_connection
 from term_extractor_app.models import LLMResponse, ProviderSettings
@@ -141,6 +142,8 @@ class AgentPackets:
             value = original_settings()
             if getattr(self.context, "agent_task", "") or getattr(self.context, "creating_agent", False):
                 value.update(max_concurrency=4, max_items_per_request=30, max_chars_per_request=6000)
+            if getattr(self.context, "agent_task", "") and self.context.identity.get("route"):
+                value["routed_agent_review"] = True
             return value
         review_service.get_shared_ai_settings = settings
 
@@ -249,6 +252,10 @@ class AgentPackets:
         import json
         if not isinstance(content, dict) or not isinstance(content.get("items"), list):
             raise ValueError("必须为当前整批提交含 items 的 JSON 对象")
+        if "partialReason" in content and (
+            not from_execution_model or content["partialReason"] not in ("truncated","incomplete","timeout","settled")
+        ):
+            raise ValueError("无效的部分批次回执")
         encoded = json.dumps(content, ensure_ascii=False)
         with self.lock:
             packet = self.pending.get(packet_id)
@@ -268,6 +275,7 @@ class AgentPackets:
     def fail_execution(self,packet_id,reason=None):
         reasons = {
             "truncated": "模型回复达到长度上限，未得到完整审校结果。",
+            "settled": "此批已经计费，未收到完整结果。",
             "incomplete": "模型回复不完整，恢复后仍有条目无法可靠对应。",
             "invalid_json": "模型回复无法解析为审校结果。",
             "timeout": "等待模型回复超时。",
@@ -277,12 +285,15 @@ class AgentPackets:
         with self.lock:
             packet=self.pending.get(packet_id)
             if packet and packet["response"] is None:
+                packet["failure_type"]=reason if detail else "execution_model"
                 packet["failure"]=detail or "指定的审校模型未成功返回本批结果。"
 
 
 class AgentAdapter:
     def __init__(self, pool, task, provider):
         self.pool, self.task, self.provider = pool, task, provider
+        if pool.agent_identity.get(task, {}).get("route"):
+            self.recover_review_rows = recover_review_rows
 
     async def send_prompt(self, request, attempt=1):
         key = uuid4().hex
@@ -313,10 +324,12 @@ class AgentAdapter:
                     if packet.get("failure"):
                         return LLMResponse(request.task_id, request.task_type, "", "DSH", self.provider.model,
                                            int((time.monotonic()-started)*1000),attempt,False,
-                                           error=packet["failure"],error_type="execution_model",retryable=False)
+                                           error=packet["failure"],error_type=packet["failure_type"],retryable=False)
                 if response is not None:
+                    reason = json.loads(response).get("partialReason")
                     return LLMResponse(request.task_id,request.task_type,response,"DeepSeek",self.provider.model,
-                                       int((time.monotonic()-started)*1000),attempt,True)
+                                       int((time.monotonic()-started)*1000),attempt,True,
+                                       response_metadata={"partial_reason":reason} if reason else {})
                 await asyncio.sleep(.12)
         finally:
             with self.pool.lock:

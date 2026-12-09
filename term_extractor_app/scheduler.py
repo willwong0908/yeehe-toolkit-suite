@@ -183,7 +183,9 @@ class AsyncRequestScheduler:
                 self.controller.observe_success()
                 return response
 
-            self.controller.observe_failure()
+            # A row-specific output/validation failure is independent of upstream capacity.
+            if response.response_metadata.get("capacity_failure") is not False:
+                self.controller.observe_failure()
             if attempt > self.max_retries or not response.retryable or self.stop_requested():
                 return response
 

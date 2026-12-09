@@ -102,22 +102,28 @@ export function apply(ctx) {
         const chat=await projectModel(ctx,id,module)
         return traced(chat,trace,kind,'yeehe-format-recovery',()=>requestExecutionJson(ctx.llm,chat,id,input,'yeehe-format-recovery',signal))
       }
+      function recordFailure(reason) {
+        if (route.provider!=='yeehe-auto' || !trace?.requestId) return
+        const {requestId,runId,batchNo}=trace
+        ctx.logger.warn(JSON.stringify({event:'auto_batch_failed',runId,batchNo,requestId,reason}))
+        // A diagnostic receipt is best-effort and never delays or retries inference.
+        void account.read().then(async token=>{
+          if (!token) return
+          const res=await gatewayRequest(managedModelOrigin+'/v1/batch-failure',{
+            method:'POST', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+            signal:AbortSignal.timeout(5000),body:JSON.stringify({requestId,reason})})
+          if (!res.ok) throw Error()
+        }).catch(()=>ctx.logger.warn('批次诊断回执未确认 '+requestId))
+      }
       try {
-        return await (batch ? recoverBatch({messages,batch,generate,format,signal}) : generate(messages))
-      } catch(error) {
-        if (route.provider==='yeehe-auto' && trace?.requestId) {
-          const reason=batchFailureReason(error)
-          const {requestId,runId,batchNo}=trace
-          ctx.logger.warn(JSON.stringify({event:'auto_batch_failed',runId,batchNo,requestId,reason}))
-          // A diagnostic receipt is best-effort and never delays or retries inference.
-          void account.read().then(async token=>{
-            if (!token) return
-            const res=await gatewayRequest(managedModelOrigin+'/v1/batch-failure',{
-              method:'POST', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-              signal:AbortSignal.timeout(5000),body:JSON.stringify({requestId,reason})})
-            if (!res.ok) throw Error()
-          }).catch(()=>ctx.logger.warn('批次诊断回执未确认 '+requestId))
+        const result=await (batch ? recoverBatch({messages,batch,generate,format,signal}) : generate(messages))
+        if(batch?.partialReview && result.partialReason) {
+          const reason={truncated:'output_limit',timeout:'timeout',incomplete:'missing_items',settled:'incomplete'}[result.partialReason]
+          if(reason)recordFailure(reason)
         }
+        return result
+      } catch(error) {
+        recordFailure(batchFailureReason(error))
         throw error
       }
     }, legacyRoute:async selection=>{
