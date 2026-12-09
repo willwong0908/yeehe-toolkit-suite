@@ -75,3 +75,5 @@ python -m unittest services.model_relay.test_relay
 在网关服务环境运行 `python -m services.model_relay.server trace --id <runId>`。按北京时间列出翻译和审校各次上游尝试，可以用 request_id 对照客户端的 auto_batch 日志。packet_id 区分多语种或续跑时重编号的包。主备切换共用 request_id，分别列出路由模型、上游回报的模型标识和结果。outcome 是网关观察到的传输结果；client_outcome 是客户端遇到最终失败时尽力回传的原因。两侧都只写诊断字段。缺少回执时按 request_id 查客户端日志。
 
 先升级网关，再升级桌面桥和插件。旧客户端继续按 auto 计量，历史记录无法补分用途。
+
+追踪仅用于诊断。追踪表不可写时，继续正常返回模型结果并结算，不会因追踪错误重发上游；相应查询记录可能缺失或未标记结束。

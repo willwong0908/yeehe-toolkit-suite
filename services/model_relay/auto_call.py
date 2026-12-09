@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .auto_routing import PLAN_RATE, PROVIDERS, native_rate, period
-from .ledger import BEIJING, price
+from .ledger import BEIJING, price, try_auto_trace
 
 
 class AutoResponse(Response):
@@ -106,7 +106,7 @@ async def forward_auto(body, account, client, ledger, routing, stopped=None, tra
 
 async def forward_provider(provider, settings, body, account, client, ledger, routing, stopped, trace=None):
     model = settings[provider]
-    attempt = ledger.start_auto_attempt(trace, provider, model) if trace else None
+    attempt = try_auto_trace("start", ledger.start_auto_attempt, trace, provider, model) if trace else None
     call_id = None
     response_model = None
     outcome = None
@@ -183,8 +183,8 @@ async def forward_provider(provider, settings, body, account, client, ledger, ro
             finally:
                 if attempt:
                     disconnected = stopped is not None and stopped.is_set()
-                    ledger.finish_auto_attempt(attempt, call_id, response_model, outcome or ("ok" if finished else
-                        "client_disconnected" if disconnected else "incomplete_stream"))
+                    try_auto_trace("finish", ledger.finish_auto_attempt, attempt, call_id, response_model,
+                        outcome or ("ok" if finished else "client_disconnected" if disconnected else "incomplete_stream"))
 
     try:
         now = datetime.now(BEIJING)
@@ -209,13 +209,15 @@ async def forward_provider(provider, settings, body, account, client, ledger, ro
                 raise HTTPException(400,"无效的流式参数")
             body["stream_options"] = {**options, "include_usage":True}
         try:
-            call_id = rid = ledger.begin(account["id"],account["name"],model,trace[0] if trace else "auto",now.date().isoformat(),auto_attempt=attempt)
+            call_id = rid = ledger.begin(account["id"],account["name"],model,trace[0] if trace else "auto",now.date().isoformat())
         except OverflowError as exc:
             outcome = "daily_budget_exhausted"
             raise HTTPException(429,str(exc)) from exc
         except RuntimeError as exc:
             outcome = "previous_receipt_pending"
             raise HTTPException(503,str(exc)) from exc
+        if attempt:
+            try_auto_trace("link", ledger.link_auto_attempt, attempt, call_id)
         request = client.build_request("POST",base+"/chat/completions",json=body,
                       headers={"Authorization":"Bearer "+key, "Accept-Encoding":"identity"})
         started = time.monotonic()

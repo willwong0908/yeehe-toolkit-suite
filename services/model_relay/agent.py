@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from .accounts import Accounts
 
 from .auto_call import AutoResponse, forward_auto
+from .ledger import try_auto_trace
 
 
 # Only internal opaque IDs, an enum and a positive package number can enter
@@ -58,11 +59,15 @@ def install_company_routes(app, ledger, bearer, routing):
                    "request_failed", "timeout", "cancelled")
         if not isinstance(data, dict) or data.get("reason") not in reasons or not isinstance(data.get("requestId"), str) or not re.fullmatch(_TRACE_ID, data["requestId"]):
             raise HTTPException(400, "批次回执无效")
-        with ledger.db() as c:
-            found = c.execute("""UPDATE auto_batch_attempts SET client_outcome=? WHERE id=(
-                SELECT a.id FROM auto_batch_attempts a JOIN calls c ON c.id=a.call_id
-                WHERE a.request_id=? AND c.uid=? ORDER BY a.started_at DESC LIMIT 1)""",
-                (data["reason"],data["requestId"],account["id"])).rowcount
+        def record():
+            with ledger.db(timeout=0) as c:
+                return c.execute("""UPDATE auto_batch_attempts SET client_outcome=? WHERE id=(
+                    SELECT a.id FROM auto_batch_attempts a JOIN calls c ON c.id=a.call_id
+                    WHERE a.request_id=? AND c.uid=? ORDER BY a.started_at DESC LIMIT 1)""",
+                    (data["reason"],data["requestId"],account["id"])).rowcount
+        found = try_auto_trace("receipt", record)
+        if found is None:
+            raise HTTPException(503, "批次回执暂不可用")
         if not found:
             raise HTTPException(404, "没有关联的批次")
         return {"recorded":True}
