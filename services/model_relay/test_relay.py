@@ -11,8 +11,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-from .server import create_app,digest,send_alert,specialist_payload
+from fastapi import HTTPException
+from .server import BATCH_DEADLINE_SECONDS, PROVIDERS, create_app,digest,send_alert,specialist_payload
 from .catalog import DEFAULT_BASE
+from .auto_routing import PROVIDERS as AUTO_PROVIDERS, SPECIALIST_MODELS, DEEPSEEK_PEAK_MODEL, DEEPSEEK_OFFPEAK_MODEL
 from .ledger import Ledger,price,today
 
 
@@ -30,6 +32,87 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("max_completion_tokens", alias)
                 self.assertNotIn("max_tokens", specialist_payload(body, {"base": "https://other.example/v1"}))
                 self.assertNotIn("max_tokens", specialist_payload({**body, "model": "other"}, route))
+
+    async def test_specialist_dispatch_both_purposes_for_all_published_routes(self):
+        ark = AUTO_PROVIDERS["ark"][1]
+        native = AUTO_PROVIDERS["deepseek"][1]
+        # Fixture ceilings deliberately differ across base URLs, including the two legs of "deepseek".
+        caps = {DEFAULT_BASE:{m:49152 for m in PROVIDERS},ark:{m:16000 for m in SPECIALIST_MODELS},
+                native:{DEEPSEEK_OFFPEAK_MODEL:12288}}
+        caps[ark][DEEPSEEK_PEAK_MODEL] = 20000
+        rate = {"input":1,"output":2,"cache_read":1,"cache_write":1}
+        with tempfile.TemporaryDirectory() as tmp:
+            master = "f"*40
+            cfg = {"users":{digest(master,"identity:fixture"):{"id":"u","name":"Fixture"}},
+                   "currency":"CNY","unit":"million_tokens","rates":{m:rate for m in PROVIDERS},
+                   "specialist_output_limits":caps}
+            config = Path(tmp)/"config.json"
+            config.write_text(json.dumps(cfg))
+            env = {"RELAY_HMAC_SECRET":master,"RELAY_ADMIN_TOKEN":"a"*32,"RELAY_DB":str(Path(tmp)/"db"),
+                   "RELAY_CONFIG":str(config),"FEISHU_APP_ID":"test","FEISHU_APP_SECRET":"test",
+                   "FEISHU_OWNER_OPEN_ID":"ou_test","YEEHE_ARK_TEAM_KEY":"test","YEEHE_DEEPSEEK_TEAM_KEY":"test",
+                   **{"RAYIN_"+g+"_KEY":"test" for g in PROVIDERS.values()}}
+            sent=[]
+            def upstream(request):
+                sent.append((str(request.url),json.loads(request.content),request.extensions["timeout"]))
+                return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":"{}"}}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":10}})
+            with patch.dict(os.environ,env):
+                app = create_app()
+                admin = {"Authorization":"Bearer "+"a"*32}
+                async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http, httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app),base_url="http://fixture") as client:
+                    app.state.http=http
+                    login=await client.post("/v1/session",headers={"Authorization":"Bearer fixture"})
+                    auth={"Authorization":"Bearer "+login.json()["access_token"]}
+                    routes=[(m,m,DEFAULT_BASE,"peak") for m in PROVIDERS]
+                    routes += [(m,m,ark,"peak") for m in SPECIALIST_MODELS if m!="deepseek"]
+                    routes += [("deepseek",DEEPSEEK_PEAK_MODEL,ark,"peak"),("deepseek",DEEPSEEK_OFFPEAK_MODEL,native,"offpeak")]
+                    for public,actual,base,slot in routes:
+                        opened=await client.put("/admin/models/"+public,headers=admin,json={"translation":True,"review":True})
+                        self.assertEqual(opened.status_code,200)
+                        for purpose in ("translation","review"):
+                            with self.subTest(model=public,actual=actual,purpose=purpose), patch(__package__+".catalog.period",return_value=slot):
+                                body={"model":public,"purpose":purpose,"messages":[{"role":"user","content":"fixture"}]}
+                                reply=await client.post("/v1/chat/completions",headers=auth,json=body)
+                                self.assertEqual(reply.status_code,200)
+                                destination,packet,timeout=sent[-1]
+                                self.assertEqual(destination,base+"/chat/completions")
+                                parameter="max_completion_tokens" if PROVIDERS.get(actual)=="GPT" else "max_tokens"
+                                self.assertEqual(packet,{"messages":body["messages"],"model":actual,parameter:min(32768,caps[base][actual])})
+                                self.assertEqual(timeout["read"],BATCH_DEADLINE_SECONDS)
+                    self.assertEqual(len(sent),len(routes)*2)
+                    for status in (401,402,403,429):
+                        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                                lambda _:httpx.Response(status,json={"error":"fixture"}))) as refused:
+                            app.state.http=refused
+                            response=await client.post("/v1/chat/completions",headers=auth,json=body)
+                            self.assertEqual(response.status_code,502)
+                            self.assertEqual(response.headers["X-Yeehe-Upstream-Status"],str(status))
+                    with Ledger(env["RELAY_DB"]).db() as c:
+                        self.assertEqual(c.execute("SELECT COUNT(*) FROM calls WHERE state='rejected'").fetchone()[0],4)
+                    async def delayed(request):
+                        await asyncio.sleep(1)
+                        return httpx.Response(200,json={})
+                    async with httpx.AsyncClient(transport=httpx.MockTransport(delayed)) as slow:
+                        app.state.http=slow
+                        with patch(__package__+".server.BATCH_DEADLINE_SECONDS",0.02):
+                            timed_out=await client.post("/v1/chat/completions",headers=auth,json=body)
+                        self.assertEqual(timed_out.status_code,502)
+                        self.assertIn("待核对",timed_out.json()["detail"])
+                        held=await client.post("/v1/chat/completions",headers=auth,json=body)
+                        self.assertEqual(held.status_code,503)
+
+    def test_unknown_route_budget_and_explicit_override(self):
+        body={"model":"custom","messages":[]}
+        route={"base":"https://custom.example/v1"}
+        self.assertEqual(specialist_payload(body,route),body)
+        for k in ("max_tokens","max_completion_tokens"):
+            self.assertEqual(specialist_payload({**body,k:4096},route),{**body,k:4096})
+            with self.assertRaises(HTTPException):
+                specialist_payload({**body,k:4096},{**route,"output_limit":4095})
+        with self.assertRaises(HTTPException):
+            specialist_payload({**body,"max_tokens":8,"max_completion_tokens":9},route)
 
     async def test_auth_dispatch_budget_and_outbox(self):
         with tempfile.TemporaryDirectory() as tmp:

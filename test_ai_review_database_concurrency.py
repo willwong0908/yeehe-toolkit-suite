@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 from term_extractor_app.ai_review import database
@@ -36,6 +36,35 @@ class DatabaseConcurrencyTests(unittest.TestCase):
             self.assertEqual(reader.execute("SELECT value_json FROM settings WHERE key='snapshot'").fetchone()[0], '2')
         finally:
             reader.close()
+
+    def test_interrupt_wins_against_waiting_verdict_and_error_writes(self):
+        import asyncio
+        from term_extractor_app.ai_review import review_service as review
+
+        with database.get_connection() as conn:
+            conn.execute("INSERT INTO review_tasks(id,batch_id,status,created_at,updated_at) VALUES('t','batch','running','now','now')")
+        review._save_review_results_bulk('t', [({'id':'saved'}, {'has_issue':False})], require_running=True)
+
+        # Both workers reach BEGIN IMMEDIATE while the real interruption holds the write lock.
+        entered = threading.Barrier(3)
+        @contextmanager
+        def observed_connection():
+            with database.get_connection() as conn:
+                conn.set_trace_callback(lambda sql: entered.wait(timeout=3) if sql == 'BEGIN IMMEDIATE' else None)
+                yield conn
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(review,'get_connection',observed_connection):
+            with database.get_connection() as interrupt:
+                interrupt.execute("BEGIN IMMEDIATE")
+                interrupt.execute("UPDATE review_tasks SET status='failed' WHERE id='t'")
+                verdict = pool.submit(review._save_review_results_bulk,'t',[({'id':'late-ok'},{'has_issue':False})],require_running=True)
+                error = pool.submit(review._save_review_errors_bulk,'t',[{'id':'late-error'}],'timeout',require_running=True)
+                entered.wait(timeout=3)
+            for write in (verdict,error):
+                with self.assertRaises(asyncio.CancelledError):
+                    write.result(timeout=3)
+        with database.get_connection() as conn:
+            saved = conn.execute("SELECT item_id,status FROM review_results WHERE task_id='t'").fetchall()
+            self.assertEqual([tuple(row) for row in saved], [('saved','completed')])
 
     def test_existing_snapshot_refresh_does_not_rerun_schema_under_writer(self):
         with database.get_connection() as conn:

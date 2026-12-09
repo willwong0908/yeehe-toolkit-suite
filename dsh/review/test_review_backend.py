@@ -8,7 +8,9 @@ import subprocess
 import sys
 import time
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 from openpyxl import Workbook, load_workbook
@@ -30,7 +32,7 @@ def input_rows(prompt):
 
 
 class Worker:
-    def __init__(self,tmp,workspace,sid,release=False,local=None):
+    def __init__(self,tmp,workspace,sid,release=False,local=None,loopback_port=None):
         self.ws,self.sid = workspace,sid
         script = f"""
 import httpx, json, re, runpy, sys
@@ -52,6 +54,17 @@ class Fixture:
                 principle="显示目标状态",boundary="仅用于开关按钮",feedback_indexes=[0])])
         return LLMResponse(request.task_id,request.task_type,json.dumps(response),'DeepSeek','fixture-model',1,attempt,True)
 ProviderRegistry.create_adapter = staticmethod(lambda name,provider: Fixture())
+runpy.run_path({str(HERE/'backend.py')!r},run_name='__main__')
+"""
+        if loopback_port is not None:
+            script = f"""
+import httpx, runpy, sys
+sys.path.insert(0,{str(HERE.parents[1])!r})
+original = httpx.AsyncClient.send
+async def local_only(self, request, *args, **kwargs):
+    assert request.url.host == '127.0.0.1' and request.url.port == {int(loopback_port)}
+    return await original(self, request, *args, **kwargs)
+httpx.AsyncClient.send = local_only
 runpy.run_path({str(HERE/'backend.py')!r},run_name='__main__')
 """
         self.p = subprocess.Popen([sys.executable,"-I","-X","utf8","-u","-c",script],
@@ -647,6 +660,95 @@ def test_traditional_tmx_and_cache(tmp_path):
     verify_monitor(db,{"英语"},"dialog.csv")
 
 
+def test_truncated_legacy_review_respects_evidence_and_item_boundaries():
+    from dsh.review.packet_recovery import truncated_items
+    assert truncated_items('{"items":[1,2],"context_requests":[', True) is None
+    assert truncated_items('{"context_requests":[{"item_id":1}', True) is None
+    assert truncated_items('{"items":[1,1', False)["items"] == [1]
+    assert truncated_items('{"context_requests":[],"items":[1,{"id":2,"issue":"a,]"},', True)["items"] == [1,{"id":2,"issue":"a,]"}]
+
+
+@pytest.mark.parametrize("protocol,first_response", [
+    ("anthropic-messages", "length"), ("openai-completions", "length"), ("openai-completions", "throttle"),
+    ("openai-completions", "disconnect"), ("openai-completions", "bad_gateway")])
+def test_traditional_review_recovers_only_missing_rows(tmp_path, protocol, first_response):
+    batches = []
+    budgets = []
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            budgets.append(body.get("max_completion_tokens", body.get("max_tokens")))
+            rows = input_rows(body["messages"][-1]["content"])
+            batches.append([row["source"] for row in rows])
+            ids = [row["id"] for row in rows]
+            if first_response == "disconnect":
+                self.send_response(200)
+                self.send_header("Content-Length","300")
+                self.end_headers()
+                self.wfile.write(b'{"choices":')
+                return
+            if first_response == "bad_gateway":
+                self.send_error(502)
+                return
+            if first_response == "throttle" and len(batches) == 1:
+                self.send_response(429)
+                self.send_header("Retry-After","0")
+                self.end_headers()
+                return
+            first = len(batches) == 1 + int(first_response == "throttle")
+            text = json.dumps({"context_requests":[], "items":ids})
+            if first:
+                text = '{"context_requests":[], "items":[' + json.dumps(ids[0]) + ', ' + json.dumps(ids[1]) + ', {"id":'
+            if protocol == "anthropic-messages":
+                receipt = {"content":[{"type":"text","text":text}], "stop_reason":"max_tokens" if first else "end_turn"}
+            else:
+                receipt = {"choices":[{"message":{"content":text},"finish_reason":"length" if first else "stop"}]}
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(receipt).encode())
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    workspace = tmp_path/"work"
+    workspace.mkdir()
+    sources = ["甲甲", "乙乙", "丙丙", "丁丁"]
+    (workspace/"rows.csv").write_text("Source,English\n" + "\n".join(s + ",sample " + str(i) for i,s in enumerate(sources)), encoding="utf-8")
+    port = server.server_address[1]
+    worker = Worker(tmp_path, workspace, "local-traditional", release=True, loopback_port=port)
+    try:
+        file = worker.call("inspect",files=["rows.csv"])["files"][0]
+        aid = file["attachmentId"]
+        plan = worker.call("prepare", attachments=[aid], mappings=[{"attachment_id":aid, "language":"英语",
+            "scope":"table", "source_column_index":0, "target_column_index":1}], sourceLanguage="简体中文")
+        identity = {"provider":"qa", "model":"fixture", "learningModel":"fixture", "key":"fixture-local",
+                    "protocol":protocol, "baseURL":f"http://127.0.0.1:{port}/v1", "maxTokens":14336}
+        task = worker.call("start", runId=plan["runId"], mode="traditional", _identity=identity)["tasks"][0]["task_id"]
+        for _ in range(120):
+            status = next(t for t in worker.call("status")["tasks"] if t["id"] == task)
+            if status["status"] in {"completed","completed_with_errors","failed"}:
+                break
+            time.sleep(.05)
+        counts = worker.call("report", taskId=task)["counts"]
+        if first_response in ("disconnect", "bad_gateway"):
+            assert counts == {"failed":4}
+            assert batches == [sources]
+            return
+        assert counts == {"clean":4}
+        assert status["status"] == "completed"
+        expected = ([sources] if first_response == "throttle" else []) + [sources, sources[2:3], sources[3:4]]
+        assert batches == expected
+        assert budgets == [14336]*len(expected)
+    finally:
+        worker.close()
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
 def seed_report(workspace,sid,local):
     """Seed a report for the desktop UI acceptance run in a new fixture workspace."""
     from tempfile import TemporaryDirectory
@@ -748,7 +850,7 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
                 pid = packet["packetId"]
                 assert packet["runId"] == run_id and packet["batchNo"] >= 1
                 if reject_first and not handled:
-                    w.call("failExecution", packetId=pid, reason="truncated")
+                    w.call("failExecution", packetId=pid, reason="settled")
                 else:
                     w.call("submit", packetId=pid, _identity=identity, response={"items": [
                         dict(id=i, has_issue=False, issue_type="", issue="", suggestion="") for i in ids
@@ -768,7 +870,7 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
         before = {row["item_id"]: row["id"] for row in first["rows"] if row["kind"] == "clean"}
         failed = {row["source_text"] for row in first["rows"] if row["kind"] == "failed"}
         assert len(before) == 2 and len(failed) == 30
-        assert all("长度上限" in row["error_message"] for row in first["rows"] if row["kind"] == "failed")
+        assert all("已经计费" in row["error_message"] for row in first["rows"] if row["kind"] == "failed")
         old_export = w.call("export", taskId=task)["outputFile"]
         assert w.call("start", mode="agent", runId=run, _resources=resources, _identity=identity)["alreadyStarted"]
         # 0.1.18 and older versions persisted the transient desktop bridge URL.
@@ -792,5 +894,69 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
         new_export = w.call("export", taskId=task)["outputFile"]
         assert new_export != old_export and (workspace / new_export).is_file()
         assert w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=identity)["alreadyStarted"]
+    finally:
+        w.close()
+
+@pytest.mark.parametrize("unknown_at", [None, "root", "child"])
+def test_truncated_packet_checkpoints_valid_rows_and_bounds_missing_work(tmp_path, unknown_at):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "partial.csv").write_text("中文,en\n" + "\n".join(
+        f"测试{i},English {i}" for i in range(8)), encoding="utf-8-sig")
+    w = Worker(tmp_path, workspace, "row-recovery")
+    resources = {"sourceLanguage":"中文", "targetLanguage":"英语"}
+    identity = {"key":"unused","model":"auto","provider":"yeehe-auto","accountId":"qa",
+                "route":{"provider":"yeehe-auto","model":"auto"}}
+    try:
+        aid = w.call("inspect", files=["partial.csv"])["files"][0]["attachmentId"]
+        run = w.call("prepare", attachments=[aid], _resources=resources)["runId"]
+        task = w.call("start", mode="agent", runId=run, _resources=resources, _identity=identity)["tasks"][0]["task_id"]
+        calls = []
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            packet = w.call("next", runId=run, _identity=identity)
+            if packet["state"] == "waiting":
+                if packet["tasks"][0]["status"] == "completed_with_errors":
+                    break
+                time.sleep(.05)
+                continue
+            assert unknown_at != "root" or not calls, "unconfirmed parent scheduled a paid child"
+            assert unknown_at != "child" or len(calls) < 2, "unconfirmed child scheduled its sibling"
+            batch = input_rows(packet["messages"][-1]["content"])
+            labels = [r["source"] for r in batch]
+            if len(calls) == 0:
+                response = {"items":[1,2,3,4,4], "partialReason":"unconfirmed" if unknown_at == "root" else "truncated"}
+            elif len(calls) == 1:
+                # First three unique IDs are durable before any child responds.
+                assert w.call("report", taskId=task)["counts"] == {"clean":3}
+                assert labels == calls[0][3:6]
+                response = ({"items":[batch[0]["id"]], "partialReason":"unconfirmed"}
+                            if unknown_at == "child" else {"items":[r["id"] for r in batch]})
+            else:
+                assert len(calls) == 2 and labels == calls[0][6:]
+                # Both wire rows have all fields. Row 2 lacks a usable full correction.
+                response = {"items":[1, dict(id=2,has_issue=True,issue_type="错译",issue="意义错误",suggestion="")],
+                            "partialReason":"settled"}
+            w.call("submitExecution", packetId=packet["packetId"], response=response)
+            calls.append(labels)
+            # Wait until the worker actually releases this packet.
+            for _ in range(80):
+                q = w.call("next", runId=run, _identity=identity)
+                if q.get("packetId") != packet["packetId"]:
+                    break
+                time.sleep(.03)
+        else:
+            pytest.fail("partial recovery did not terminate")
+        report = w.call("report", taskId=task)
+        failed = [row for row in report["rows"] if row["kind"] == "failed"]
+        if unknown_at:
+            expected_calls, expected_clean = (1,3) if unknown_at == "root" else (2,4)
+            assert len(calls) == expected_calls
+            assert report["counts"] == {"clean":expected_clean, "failed":8-expected_clean}
+            assert all("回执未确认" in row["error_message"] for row in failed)
+        else:
+            assert len(calls) == 3
+            assert report["counts"] == {"clean":7, "failed":1}
+            assert failed[0]["source_text"] == calls[0][-1] and "已经计费" in failed[0]["error_message"]
     finally:
         w.close()

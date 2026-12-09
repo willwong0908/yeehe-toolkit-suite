@@ -22,13 +22,14 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   writeFileSync(join(dir,ref.name),'中文,英语\n打开,Open\n')
   let stream, endpoint, service, sessionEvent, mode='workspace-write'
   const modelRequests=[]
-  let holdModel
+  let holdModel,partialReply
   const jobs=new Map()
   apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
     executionJson:async (_route,_id,messages)=>{
       const request=JSON.parse(messages.at(-1).content)
       modelRequests.push(request)
       if(holdModel)await holdModel()
+      if(partialReply)return partialReply(request)
       return {items:request.rows.map(({id})=>({id,translation:'Open'}))}
     }},
     provide:(_,value)=>{service=value},tools:{register:t=>tools[t.name]=t},get:()=>({fileHostPath:()=>join(dir,ref.name)}),
@@ -130,6 +131,39 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
     'assert all(s.cell(i,3).value=="Open" and s.cell(i,4).value is None for i in range(2,212))',
     'assert s["C212"].value=="Keep Me"'
   ].join('\n'),completed.file])
+  const sendBookTurn=async turnId=>Array.fromAsync(stream({messages:[{...message,id:turnId,
+    content:[{type:'text',text:'翻译 @"test.xlsx"'}]}],sessionId:id},async function*(){}))
+  await sendBookTurn('partial-batch')
+  partialReply=request=>({partialReason:'settled',items:request.rows.filter(row=>row.id%2).map(({id})=>({id,translation:'Saved '+id}))})
+  const partial=await workbook({...fullScope,firstRow:2,lastRow:7,resume:false})
+  assert.equal(partial.state,'incomplete',JSON.stringify(partial))
+  assert.equal(partial.translated,3)
+  assert.equal(partial.remaining,3)
+  assert.equal(partial.file,undefined)
+  const notification=await [...jobs.values()].at(-1).done
+  assert.equal(notification.status,'failed')
+  assert.match(notification.detail,/已保存 3 条，剩余 3 条/)
+  assert.equal(JSON.parse(notification.result).runId,partial.runId)
+  const observedRequests=modelRequests.length
+  assert.equal((await workbook({resume:true})).state,'incomplete')
+  assert.equal(modelRequests.length,observedRequests)
+  partialReply=undefined
+  const partialDb=new DatabaseSync(join(dir,'yeehe-translation-preview','preview.sqlite'))
+  try{
+    const record=partialDb.prepare('SELECT data FROM translation_drafts WHERE session_id=?').get(id)
+    assert.deepEqual(Object.keys(JSON.parse(record.data).translations),['1','3','5'])
+  }finally{partialDb.close()}
+  await sendBookTurn('resume-partial-batch')
+  const resumed=await workbook({resume:true})
+  assert.equal(resumed.runId,partial.runId)
+  assert.equal(resumed.written,6,JSON.stringify(resumed))
+  assert.equal(modelRequests.length,observedRequests+1)
+  assert.deepEqual(modelRequests.at(-1).rows.map(r=>r.id),[2,4,6])
+  execFileSync(python,['-c',[
+    'from openpyxl import load_workbook','import sys','s=load_workbook(sys.argv[1]).active',
+    'assert [s.cell(i,3).value for i in range(2,8)]==["Saved 1","Open","Saved 3","Open","Saved 5","Open"]',
+    'assert s["C212"].value=="Keep Me"'
+  ].join('\n'),resumed.file])
   const first='first.xlsx'
   execFileSync(python,['-c','from openpyxl import Workbook;import sys;w=Workbook();w.active.append(["第一句"]);w.save(sys.argv[1])',join(dir,first)])
   await Array.fromAsync(stream({messages:[{...message,id:'headerless',content:[{type:'text',text:'翻译 @"first.xlsx"'}]}],sessionId:id},async function*(){}))

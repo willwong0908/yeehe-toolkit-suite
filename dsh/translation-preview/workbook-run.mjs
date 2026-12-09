@@ -79,7 +79,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
       size += chars
     }
   }
-  const recoveries = []
+  const recoveries = [], incompleteBatches = []
   const ids = new Array(batches.length)
   const coordinates = batches.flatMap(batch=>batch.rows.map(({sheet,excelRow,targetCol})=>({sheet,excelRow,targetCol})))
   checkpoint?.plan(batches,coordinates)
@@ -98,13 +98,20 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
           continue
         }
         let evidence
-        if (resources.length) {
+        if (resources.length && !checkpoint?.hasDraft?.(i)) {
           evidence = await timed('lookupMs', () => lookup(rows.map(r => r.source), sourceLanguage,targetLanguage))
           for (const item of evidence.errors || []) warnings.add(String(item.library || item.kind) + '：' + item.error)
         }
         if (failure) return
         const batch = await timed('modelMs', () => generate({sourceLanguage,targetLanguage,
           rows:rows.map((r,j) => evidence ? {...r,batchId:evidence.batchId,row:j+1} : r),requirements:options.requirements},i+1))
+        signal.throwIfAborted()
+        if(batch.state==='incomplete'){
+          finished+=batch.translated
+          incompleteBatches.push({batch:i+1,remaining:batch.remaining,reason:batch.reason})
+          progress('已翻译 ' + finished + '/' + count)
+          continue
+        }
         if(!batch.generationId)throw Error('翻译批次没有可交付的译文编号。')
         if (batch.recovery) recoveries.push({batch:i+1,...batch.recovery})
         ids[i] = batch.generationId
@@ -116,6 +123,10 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
   }
   await Promise.all(Array.from({length:Math.min(parallelBatches,batches.length)}, worker))
   if (failure) throw failure
+  signal.throwIfAborted()
+  if(incompleteBatches.length)return {state:'incomplete',translated:finished,remaining:count-finished,batches:batches.length,
+    incompleteBatches:incompleteBatches.sort((a,b)=>a.batch-b.batch),warnings:[...warnings],
+    timings:{...timings,elapsedMs:Math.round(performance.now()-start)}}
   const receipt = await timed('exportMs', () => deliver(ids,coordinates))
   if(!receipt.written)throw Error('本次写入 0 个待译单元格，不能作为已完成的翻译交付。')
   if(receipt.written+(receipt.preserved?.length||0)!==count)throw Error('导出覆盖不全，不能交付整表。')

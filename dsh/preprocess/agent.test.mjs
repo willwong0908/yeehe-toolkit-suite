@@ -21,6 +21,18 @@ const {apply} = await import('./index.mjs')
 const {legacyRoute} = await import('../workbench/legacy-route.mjs')
 hook.deregister()
 
+test('detached workers inherit the resolved cap and the selected provider wire field', async()=>{
+  const profile={baseURL:'https://fixture.invalid/v1',api:'openai-completions',apiKeyEnv:'LOCAL_ONLY',maxTokens:12000,
+    models:[{id:'fixture',maxTokens:4096,compat:{maxTokensField:'max_tokens'}}]}
+  const ctx={llm:{listConfigurableProviders:()=>[{provider:'local',settingsNs:'fixture',settingsPath:[]}]},
+    settings:{describe:()=>[{ns:'fixture',value:profile}]},credentials:{resolve:async()=>({value:'fixture'})}}
+  const route={provider:'local',model:'fixture'}
+  const inherited=await legacyRoute(ctx,route)
+  assert.equal(inherited.maxTokens,4096)
+  assert.equal(inherited.maxTokensField,'max_tokens')
+  assert.equal((await legacyRoute(ctx,{...route,maxTokens:2048})).maxTokens,2048)
+})
+
 test('registered tools use the project directory, accept scope revisions and export only after confirmation', async t => {
   const fixture = await mkdtempDisposable(join(tmpdir(), 'yeehe-preprocess-test-'))
   const root = fixture.path

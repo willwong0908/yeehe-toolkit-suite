@@ -94,7 +94,7 @@ TERM_REVIEW_INSTRUCTION = (
 )
 
 
-class ReviewTaskError(Exception):
+class ReviewTaskError(ValueError):
     pass
 
 
@@ -634,6 +634,7 @@ def _run_review_task_impl(task_id: str) -> None:
                 if match_meta.get("status") == "language_unmapped":
                     term_language_warning = match_meta
             if term_language_warning:
+                config['term_language_unmapped'] = True
                 _add_log(
                     task_id,
                     "warning",
@@ -690,7 +691,8 @@ def _run_review_task_impl(task_id: str) -> None:
                 cached_pairs.append((item_with_cache, cached))
 
         if cached_pairs:
-            _save_review_results_bulk(task_id, cached_pairs, status="cached")
+            _save_review_results_bulk(task_id, cached_pairs, status="cached",
+                                      require_running=bool(settings.get("routed_agent_review")))
         cached_count = len(cached_pairs)
         _add_log(task_id, "info", f"Session 缓存命中 {cached_count} 条，待请求 {len(request_items)} 条")
         initial_completed = len(existing_completed_ids) + cached_count
@@ -800,8 +802,7 @@ async def _run_review_packages(
         if phase_label:
             _add_log(task_id, "info", f"第 {package_index}/{len(packages)} 包进入{phase_label}阶段。")
 
-    requests: list[LLMRequest] = []
-    for index, package in enumerate(packages, start=1):
+    def build_request(index, package):
         payload = _build_request_payload(package, config)
         package_term_pairs = list(payload.get("term_pairs") or [])
         batch_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -823,18 +824,18 @@ async def _run_review_packages(
             metadata["stream_phase_callback"] = lambda phase, package_index=index: on_stream_phase(
                 package_index, phase
             )
-        requests.append(
-            LLMRequest(
-                task_id=f"ai_review_package_{index}",
-                task_type="candidate_review_batch",
-                prompt=user_prompt,
-                messages=[
-                    {"role": "system", "content": _effective_system_prompt(config)},
-                    {"role": "user", "content": user_prompt},
-                ],
-                metadata=metadata,
-            )
+        return LLMRequest(
+            task_id=f"ai_review_package_{index}",
+            task_type="candidate_review_batch",
+            prompt=user_prompt,
+            messages=[
+                {"role": "system", "content": _effective_system_prompt(config)},
+                {"role": "user", "content": user_prompt},
+            ],
+            metadata=metadata,
         )
+
+    requests = [build_request(index, package) for index, package in enumerate(packages, 1)]
 
     requested_count = 0
     completed_count = max(0, int(initial_completed))
@@ -842,8 +843,10 @@ async def _run_review_packages(
     counters_lock = threading.Lock()
     terminal_recovery_queue: list[tuple[LLMRequest, LLMResponse, Any]] = []
 
+    recover_rows = getattr(adapter, "recover_review_rows", None)
+
     def validate_response(request: LLMRequest, response: LLMResponse) -> LLMResponse:
-        if not response.success:
+        if not response.success or "review_row_errors" in response.response_metadata:
             return response
         try:
             parsed = _parse_json_object(response.content)
@@ -866,12 +869,40 @@ async def _run_review_packages(
             )
         return response
 
+    def save_results(package, parsed_items):
+        nonlocal completed_count
+        result_by_id = {str(item.get("id")): item for item in parsed_items if isinstance(item, dict)}
+        saved_results = []
+        for item in package:
+            if config.get("mode") == "directional":
+                result = _normalize_directional_result(
+                    result_by_id.get(item["id"]), item["id"], config.get("review_types", [])
+                )
+            else:
+                result = _normalize_result(result_by_id.get(item["id"]), item["id"])
+            if isinstance(result_by_id.get(item['id'], {}).get('_verification'), dict):
+                result['_verification'] = result_by_id[item['id']]['_verification']
+            active_rule_ids={rule.get('id') for rule in config.get('memory_snapshot',{}).get('rules',[]) if rule.get('active')}
+            used_rules=result_by_id.get(item['id'],{}).get('rule_refs',[])
+            if isinstance(used_rules,list):
+                result['_rule_refs']=[id_ for id_ in used_rules if isinstance(id_,str) and id_ in active_rule_ids]
+            result['_term_reference'] = _build_request_payload([item], config).get('term_pairs', [])
+            saved_results.append((item, result))
+        _save_review_results_bulk(task_id, saved_results, require_running=bool(recover_rows))
+        if recover_rows:
+            with counters_lock:
+                completed_count += len(saved_results)
+                _update_task(task_id, completed_count=completed_count)
+        if not config.get('term_lookup_failed'):
+            cache_results(str(config.get('session_id') or ''), saved_results)
+
     def on_result(request: LLMRequest, response: LLMResponse, snapshot) -> None:
         nonlocal completed_count, failed_count
         package = list(request.metadata.get("package") or [])
         package_index = int(request.metadata.get("package_index") or 0)
         can_use_terminal_ai = (
-            is_ai_correctable_response_failure(response.error_type)
+            not recover_rows
+            and is_ai_correctable_response_failure(response.error_type)
             and len(terminal_recovery_queue) < 8
         )
         if (
@@ -888,41 +919,36 @@ async def _run_review_packages(
                 f"第 {package_index}/{len(packages)} 包常规重试已耗尽，进入最后一次 AI 兜底纠错。",
             )
             return
-        if response.success:
-            parsed_items = _parse_json_object(response.content).get("items", [])
-            result_by_id = {str(item.get("id")): item for item in parsed_items if isinstance(item, dict)}
-            saved_results = []
-            for item in package:
-                if config.get("mode") == "directional":
-                    result = _normalize_directional_result(
-                        result_by_id.get(item["id"]), item["id"], config.get("review_types", [])
-                    )
-                else:
-                    result = _normalize_result(result_by_id.get(item["id"]), item["id"])
-                if isinstance(result_by_id.get(item['id'], {}).get('_verification'), dict):
-                    result['_verification'] = result_by_id[item['id']]['_verification']
-                active_rule_ids={rule.get('id') for rule in config.get('memory_snapshot',{}).get('rules',[]) if rule.get('active')}
-                used_rules=result_by_id.get(item['id'],{}).get('rule_refs',[])
-                if isinstance(used_rules,list):
-                    result['_rule_refs']=[id_ for id_ in used_rules if isinstance(id_,str) and id_ in active_rule_ids]
-                result['_term_reference'] = _build_request_payload([item], config).get('term_pairs', [])
-                saved_results.append((item, result))
-            _save_review_results_bulk(task_id, saved_results)
-            if not config.get('term_lookup_failed'):
-                cache_results(str(config.get('session_id') or ''), saved_results)
+        if "review_row_errors" in response.response_metadata:
+            # Accepted rows were validated and checkpointed before smaller recovery calls.
+            errors = response.response_metadata["review_row_errors"]
+            num_failed = len(errors)
+            for message in set(errors.values()):
+                _save_review_errors_bulk(task_id, [item for item in package if errors.get(item["id"]) == message],
+                                         message, require_running=True)
+        elif response.success:
+            parsed_items = _parse_json_object(response.content)["items"]
+            save_results(package, parsed_items)
+            num_failed = 0
             _add_log(task_id, "info", f"第 {package_index} 包校验通过：{len(parsed_items)} 条")
         else:
             message = str(response.error or "请求失败")
             _add_log(task_id, "error", f"第 {package_index} 包失败，已重试 {max(0, response.attempts - 1)} 次：{message}")
-            _save_review_errors_bulk(task_id, package, message)
+            # A transport/worker exception can occur after some rows were saved.
+            if recover_rows:
+                saved = _get_completed_review_item_ids(task_id)
+                unfinished = [item for item in package if item["id"] not in saved]
+            else:
+                unfinished = package
+            _save_review_errors_bulk(task_id, unfinished, message, require_running=bool(recover_rows))
+            num_failed = len(unfinished)
 
         # A request is complete only after its results are safely committed.
         _set_review_request_status(task_id, package_index, "completed" if response.success else "failed", response.attempts)
         _add_log(task_id, "info", f"第 {package_index}/{len(packages)} 包完成，包含 {len(package)} 条，并发 {snapshot.current_concurrency}")
         with counters_lock:
-            completed_count += len(package)
-            if not response.success:
-                failed_count += len(package)
+            completed_count += num_failed if recover_rows else len(package)
+            failed_count += num_failed
             _update_task(
                 task_id,
                 requested_count=requested_count,
@@ -970,7 +996,10 @@ async def _run_review_packages(
 
     original_send_prompt = adapter.send_prompt
     call_timeout = max(10, int(provider_settings.timeout_seconds or 90))
-    package_timeout = call_timeout * 3 + 5 if config.get('evidence_enabled') else call_timeout
+    calls_per_attempt = 3 if config.get('evidence_enabled') else 1
+    # Routed packets have at most one initial call plus two smaller children.
+    # Each may require two evidence calls. Preserve every call's independent timeout.
+    package_timeout = call_timeout * calls_per_attempt * (3 if recover_rows else 1) + 5
 
     async def logged_send_prompt(request: LLMRequest, attempt: int = 1) -> LLMResponse:
         package_index = int(request.metadata.get("package_index") or 0)
@@ -997,6 +1026,13 @@ async def _run_review_packages(
                 phase = "查证" if call is not request else ("重试" if attempt > 1 or request.metadata.get("terminal_ai_recovery") else "初审")
                 _add_log(task_id, "debug", f"模型用量｜{phase}｜包 {package_index}｜" + json.dumps(usage, ensure_ascii=False))
             return reply
+
+        if recover_rows:
+            return await recover_rows(
+                request, config, evidence_index, send=send_metered, build_request=build_request,
+                save=save_results, log=lambda message: _add_log(task_id, "info", message),
+                timeout=call_timeout,
+            )
 
         try:
             try:
@@ -1054,7 +1090,7 @@ async def _run_review_packages(
     scheduler = AsyncRequestScheduler(
         adapter=adapter,
         controller=controller,
-        max_retries=2,
+        max_retries=0 if recover_rows else 2,
         stop_requested=lambda: False,
         response_validator=validate_response,
         attempt_timeout_seconds=package_timeout,
@@ -1066,7 +1102,8 @@ async def _run_review_packages(
             "info",
             f"开始 AI 审校，共 {len(packages)} 包；模型 {model}；自动并发从 "
             f"{controller.current_concurrency} 路启动，最高 {controller.effective_max} 路；"
-            f"单次请求硬超时 {max(10, int(provider_settings.timeout_seconds or 90))} 秒；最多请求 3 次。",
+            + (f"每次等待桌面执行回执最多 {call_timeout} 秒；上游超时由客户端控制；未完成条目最多拆成两包补审。"
+               if recover_rows else f"单次请求硬超时 {call_timeout} 秒；最多请求 3 次。"),
         )
         await scheduler.run(requests, on_result=on_result, on_request_started=on_request_started)
         for request, failed_response, snapshot in terminal_recovery_queue:
@@ -1226,19 +1263,30 @@ def _validate_response_items(
         raise ReviewTaskError(f"AI 返回 id 不匹配；缺少 {missing[:5]}，多出 {extra[:5]}")
 
 
+def _begin_running_review_write(conn, task_id):
+    # Serialize with interrupt_run's BEGIN IMMEDIATE before observing its status.
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute("SELECT 1 FROM review_tasks WHERE id=? AND status='running'", (task_id,)).fetchone():
+        raise asyncio.CancelledError()
+
+
 def _save_review_results_bulk(
     task_id: str,
     pairs: list[tuple[dict[str, Any], dict[str, Any]]],
     *,
     status: str = "completed",
+    require_running: bool = False,
 ) -> None:
     if not pairs:
         return
     now = utc_now()
     with get_connection() as conn:
-        conn.execute('BEGIN IMMEDIATE')
-        if not conn.execute('SELECT 1 FROM review_tasks WHERE id=?', (task_id,)).fetchone():
-            return
+        if require_running:
+            _begin_running_review_write(conn, task_id)
+        else:
+            conn.execute('BEGIN IMMEDIATE')
+            if not conn.execute('SELECT 1 FROM review_tasks WHERE id=?', (task_id,)).fetchone():
+                return
         conn.executemany(
             "DELETE FROM review_results WHERE task_id = ? AND item_id = ? AND status = 'failed'",
             [(task_id, item["id"]) for item, _result in pairs],
@@ -1272,11 +1320,14 @@ def _save_review_results_bulk(
         )
 
 
-def _save_review_errors_bulk(task_id: str, package: list[dict[str, Any]], message: str) -> None:
+def _save_review_errors_bulk(task_id: str, package: list[dict[str, Any]], message: str, *,
+                             require_running: bool = False) -> None:
     if not package:
         return
     now = utc_now()
     with get_connection() as conn:
+        if require_running:
+            _begin_running_review_write(conn, task_id)
         conn.executemany(
             "DELETE FROM review_results WHERE task_id = ? AND item_id = ? AND status = 'failed'",
             [(task_id, item["id"]) for item in package],

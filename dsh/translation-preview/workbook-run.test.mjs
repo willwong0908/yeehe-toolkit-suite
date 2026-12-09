@@ -121,3 +121,28 @@ test('resume reuses only completed batches and exports all target coordinates at
   assert.deepEqual(events.batches.map(b=>b.rows.length),[32,4])
   assert.deepEqual(scope.map(c=>c.excelRow),Array.from({length:68},(_,i)=>i+2))
 })
+
+test('partial batch preserves healthy workbook batches and withholds export until every cell is present',async()=>{
+  const saved=new Map(),generated=[],lookups=[],exports=[]
+  const state={restarting:false}
+  const f=fixture([sheet('UI',65)],{
+    checkpoint:{plan(){},get:i=>saved.get(i),hasDraft:i=>state.restarting&&i===1,save:(i,id)=>saved.set(i,id)},
+    lookup:rows=>{lookups.push(rows.length);return {batchId:'evidence',errors:[]}},
+    generate:(payload,batch)=>{
+      generated.push(batch)
+      return batch===2&&!state.restarting?{state:'incomplete',translated:13,remaining:19,reason:'settled'}:{generationId:'batch-'+batch}
+    },
+    deliver:(ids,coordinates)=>{exports.push(ids);return {written:coordinates.length,file:'result.xlsx'}}
+  })
+  const first=await f.run()
+  assert.equal(first.state,'incomplete')
+  assert.equal(first.translated,46)
+  assert.equal(first.remaining,19)
+  assert.equal(exports.length,0)
+  assert.deepEqual([...saved.keys()].sort(),[0,2])
+  state.restarting=true
+  assert.equal((await f.run()).written,65)
+  assert.deepEqual(generated,[1,2,3,2])
+  assert.deepEqual(lookups,[32,32,1])
+  assert.deepEqual(exports,[['batch-1','batch-2','batch-3']])
+})

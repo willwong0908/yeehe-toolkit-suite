@@ -173,8 +173,9 @@ export function apply(ctx) {
     const {sessionId}=project
     const messages=packet.messages.map(({role,content})=>({role,content}))
     if(packet.hasTM)messages.unshift({role:'system',content:'仅当历史用词确实影响判断时，可先返回 {"tm_queries":["原文短语"]}，最多三条。否则直接按原规则给出完整 items。'})
+    if(packet.batchBounds)messages.unshift({role:'system',content:'返回审校判定时先写顶层 context_requests 数组（无需查证时写 []），再写 items。每项只写要求的字段，按输入编号对应。'})
     const index=messages.length-1
-    const batch=packet.batchBounds && {index,field:'items',bounds:packet.batchBounds,allowTM:packet.hasTM,idempotencyKey:String(packet.packetId)}
+    const batch=packet.batchBounds && {index,field:'items',bounds:packet.batchBounds,partialReview:true,allowTM:packet.hasTM,idempotencyKey:String(packet.packetId)}
     const generate=()=>ctx.yeeheWorkbench.executionJson(packet.route,sessionId,messages,'yeehe-review',signal,batch,
       {runId:packet.runId,batchNo:packet.batchNo,packetId:packet.packetId})
     let result=await generate()
@@ -208,14 +209,18 @@ export function apply(ctx) {
     catch(error){
       if(signal.aborted)throw error
       if(ctx.yeeheWorkbench.shouldPauseForGatewayError(error)){
-        await interrupt(project,packet.runId)
+        // advanceReview cancels the other packets. The owner persists the interrupt
+        // after receiving this error; stopping the driver here would replace the
+        // provider's explanation with a generic cancellation in the foreground/job.
+        stopTurn(sessionId)
         throw error
       }
       let reason
-      if(error.finishReason==='length')reason='truncated'
-      else if(error.code==='managed_model_settled_incomplete'||error.code==='model_batch_incomplete')reason='incomplete'
+      if(error.settled||error.billedPartial)reason='settled'
+      else if(error.finishReason==='length')reason='truncated'
+      else if(error.code==='model_batch_incomplete')reason='incomplete'
       else if(error.code==='managed_service_unavailable')reason='unavailable'
-      else if(error.name==='TimeoutError' || error.code==='ETIMEDOUT')reason='timeout'
+      else if(error.name==='TimeoutError' || error.code==='ETIMEDOUT' || error.finishReason==='stream_interrupted')reason='unconfirmed'
       else if(typeof error.modelReply==='string')reason='invalid_json'
       await pool.call(project,'failExecution',{packetId:packet.packetId,reason})
       // A settled incomplete reply fails this packet only. The ledger is not

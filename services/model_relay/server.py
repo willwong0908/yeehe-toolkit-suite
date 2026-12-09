@@ -20,13 +20,15 @@ from fastapi.responses import FileResponse
 from .ledger import Ledger, price, today
 from .catalog import Catalog, DEFAULT_BASE
 from .agent import install_company_routes
-from .auto_routing import Routing
+from .auto_routing import PROVIDERS as AUTO_PROVIDERS, Routing
 from .staff_admin import StaffAdmin
 from .staff_sheet import StaffSheet
 
 PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI",
              "gpt-6.1-terra":"GPT","gpt-6.2-sol":"GPT","claude-sonnet-5-5":"CLAUDE"}
 PURPOSES = {"translation","review"}
+BATCH_OUTPUT_TARGET = 32768
+BATCH_DEADLINE_SECONDS = 600
 
 
 
@@ -34,13 +36,34 @@ def digest(key, text):
     return hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest()
 
 
-def specialist_payload(body, route):
-    data = {k: body[k] for k in ("messages", "max_tokens", "response_format", "temperature", "reasoning_effort")
+def specialist_payload(body, route, configured_limits=None):
+    data = {k: body[k] for k in ("messages", "response_format", "temperature", "reasoning_effort")
             if k in body}
-    data["model"] = route.get("upstream_model", body["model"])
-    if route["base"] == DEFAULT_BASE and data["model"] == "gemini-3.8-flash" and data.get("max_tokens") is None:
-        requested = body.get("max_completion_tokens")
-        data["max_tokens"] = 32768 if requested is None else requested
+    model = data["model"] = route.get("upstream_model", body["model"])
+    base = route["base"]
+    requested = {k:body[k] for k in ("max_tokens","max_completion_tokens") if body.get(k) is not None}
+    if any(type(n) is not int or n <= 0 for n in requested.values()) or len(set(requested.values())) > 1:
+        raise HTTPException(400, "输出 token 额度需为一个正整数")
+    configured = (configured_limits or {}).get(base, {}).get(model)
+    advertised = route.get("output_limit")
+    limit = min((n for n in (configured, advertised) if n is not None), default=None)
+    if requested:
+        value = next(iter(requested.values()))
+        if limit is not None and value > limit:
+            raise HTTPException(400, f"请求的输出 token 额度 {value} 超过当前模型上限 {limit}")
+    elif limit is not None:
+        value = min(limit, BATCH_OUTPUT_TARGET)
+    elif base == DEFAULT_BASE and model == "gemini-3.8-flash":
+        value = BATCH_OUTPUT_TARGET
+    else:
+        return data  # The upstream's default applies when its actual output limit is unknown.
+    if base == DEFAULT_BASE and PROVIDERS.get(model) == "GPT":
+        parameter = "max_completion_tokens"
+    elif (base == DEFAULT_BASE and model in PROVIDERS) or base in (AUTO_PROVIDERS["ark"][1], AUTO_PROVIDERS["deepseek"][1]):
+        parameter = "max_tokens"
+    else:
+        parameter = next(iter(requested), "max_completion_tokens")
+    data[parameter] = value
     return data
 
 
@@ -53,6 +76,10 @@ def credential(req):
 
 def settings():
     cfg = json.loads(Path(os.environ["RELAY_CONFIG"]).read_text(encoding="utf-8-sig"))
+    limits = cfg.get("specialist_output_limits", {})
+    if not isinstance(limits, dict) or any(not isinstance(models, dict) or
+            any(type(n) is not int or n <= 0 for n in models.values()) for models in limits.values()):
+        raise ValueError("模型输出上限须按基站和实际模型配置为正整数")
     for r in cfg["rates"].values():
         tiers = [r]
         if "long_context" in r:
@@ -320,7 +347,7 @@ def create_app():
         route=registry.get(model)
         if not route or not route[purpose] or not route["rate"] or not route["key"]:
             raise HTTPException(403,"该模型已停用或未配置费率")
-        data = specialist_payload(body, route)
+        data = specialist_payload(body, route, cfg.get("specialist_output_limits"))
         try:
             rid=db.begin(account["id"],account["name"],data["model"],purpose,today(),rid)
         except FileExistsError as exc:
@@ -332,16 +359,18 @@ def create_app():
         try:
             try:
                 started=time.monotonic()
-                resp=await app.state.http.post(route["base"]+"/chat/completions",json=data,headers={
-                    "Authorization":"Bearer "+route["key"]},follow_redirects=False)
+                resp=await asyncio.wait_for(app.state.http.post(route["base"]+"/chat/completions",json=data,headers={
+                    "Authorization":"Bearer "+route["key"]},follow_redirects=False,
+                    timeout=httpx.Timeout(BATCH_DEADLINE_SECONDS, connect=15, write=30, pool=15)), BATCH_DEADLINE_SECONDS)
                 latency_ms=round((time.monotonic()-started)*1000)
-            except httpx.HTTPError:
+            except (httpx.HTTPError, asyncio.TimeoutError):
                 raise HTTPException(502,"上游请求状态待核对 "+rid)
             if not resp.is_success:
                 # A timeout or server failure can follow a billed completion.
                 if resp.status_code in (400,401,402,403,404,422,429):
                     db.settle(rid,0,0,"rejected")
-                raise HTTPException(502,f"模型服务返回 {resp.status_code}（{rid}）")
+                raise HTTPException(502,f"模型服务返回 {resp.status_code}（{rid}）",
+                                    headers={"X-Yeehe-Upstream-Status":str(resp.status_code)})
             try:
                 result=resp.json()
                 n,cost=price(result["usage"],route["rate"])

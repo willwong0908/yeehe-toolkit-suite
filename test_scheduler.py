@@ -78,6 +78,20 @@ class SchedulerRecoveryTests(unittest.TestCase):
         self.assertEqual(results["request-1"].error_type, "hard_timeout")
         self.assertEqual(results["request-1"].attempts, 2)
 
+    def test_content_failure_does_not_throttle_but_transport_failure_does(self):
+        for metadata, expected in (({"capacity_failure": False}, 4), ({}, 2)):
+            with self.subTest(metadata=metadata):
+                def fail(request, response):
+                    response.success = False
+                    response.response_metadata = metadata
+                    return response
+                controller = AdaptiveConcurrencyController("自动", 4, 4, start_concurrency=4)
+                scheduler = AsyncRequestScheduler(_ImmediateAdapter(), controller, 0, lambda: False,
+                                                  response_validator=fail)
+                result = asyncio.run(scheduler.run([_request()]))
+                self.assertFalse(result["request-1"].success)
+                self.assertEqual(controller.current_concurrency, expected)
+
     def test_callback_failure_does_not_leave_queue_join_hanging(self) -> None:
         scheduler = AsyncRequestScheduler(
             adapter=_ImmediateAdapter(),

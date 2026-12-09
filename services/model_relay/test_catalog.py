@@ -21,7 +21,8 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             addresses=[]
             def upstream(req):
                 addresses.append((str(req.url),req.headers["authorization"]))
-                return httpx.Response(200,json={"data":[{"id":"vendor/test"}]})
+                return httpx.Response(200,json={"data":[{"id":"vendor/test","context_length":100000,
+                    "top_provider":{"max_completion_tokens":16000}}]})
             async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
                 draft=await registry.discover({"base":"https://test.example","key":"fixture-key"},client)
                 self.assertNotIn("fixture-key",json.dumps(draft))
@@ -37,6 +38,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(route["translation"])
                 self.assertFalse(route["review"])
                 self.assertEqual(route["key"],"fixture-key")
+                self.assertEqual(route["output_limit"],16000)
                 self.assertNotIn("fixture-key",json.dumps(reopened.sources()))
                 with self.assertRaises(HTTPException):
                     await reopened.discover({"base":"https://another.example","source":saved["source"]},client)
