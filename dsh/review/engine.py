@@ -260,11 +260,19 @@ class AgentPackets:
             packet["response"] = encoded
         return {"accepted":True}
 
-    def fail_execution(self,packet_id):
+    def fail_execution(self,packet_id,reason=None):
+        reasons = {
+            "truncated": "模型回复达到长度上限，未得到完整审校结果。",
+            "incomplete": "模型回复不完整，恢复后仍有条目无法可靠对应。",
+            "invalid_json": "模型回复无法解析为审校结果。",
+            "timeout": "等待模型回复超时。",
+            "unavailable": "暂时无法连接公司模型网关。",
+        }
+        detail = reasons.get(reason) if isinstance(reason, str) else None
         with self.lock:
             packet=self.pending.get(packet_id)
             if packet and packet["response"] is None:
-                packet["failure"]="指定的审校模型未成功返回本批结果。"
+                packet["failure"]=detail or "指定的审校模型未成功返回本批结果。"
 
 
 class AgentAdapter:

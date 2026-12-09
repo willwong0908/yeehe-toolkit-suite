@@ -306,16 +306,19 @@ class ReviewProject:
             signature = db.execute("SELECT signature FROM dsh_run_routes WHERE run_id=?", (run_id,)).fetchone()
             if not signature or signature[0] != self.run_signature():
                 raise ValueError("当前模型与原任务不同，或旧任务缺少恢复记录。请重新发起审校。")
-            links = [dict(row) for row in db.execute("""SELECT t.id AS task_id,t.target_language,t.status
+            links = [dict(row) for row in db.execute("""SELECT t.id AS task_id,t.target_language,t.status,t.failed_count
                 FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
                 WHERE t.session_id=? AND json_extract(b.metadata_json,'$.workspace_run_id')=?""", (self.sid, run_id))]
             if not links:
                 raise ValueError("此任务没有可恢复的审校记录。")
-            pending = {link["task_id"] for link in links if link["status"] == "failed"}
+            pending = {link["task_id"] for link in links if link["status"] == "failed"
+                       or (link["status"] == "completed_with_errors" and link["failed_count"] > 0)}
+            if not pending or any(link["status"] in {"pending", "running", "recovering"} for link in links):
+                return {"runId":run_id,"tasks":self.run_tasks(run_id),"alreadyStarted":True}
             if pending & self.engine.agent_identity.keys():
                 raise ValueError("原任务仍在停止，请稍后重新发送继续审校。")
             db.execute("UPDATE workspace_runs SET status='ready' WHERE id=? AND session_id=?", (run_id, self.sid))
-            db.executemany("UPDATE review_tasks SET status='pending' WHERE id=?", [(task,) for task in pending])
+            db.executemany("UPDATE review_tasks SET status='pending',output_path='' WHERE id=?", [(task,) for task in pending])
             self.engine.run_identity[run_id] = dict(self.engine.identity)
             self.engine.expected_tasks[run_id] = pending
             self.engine.finished_tasks.pop(run_id, None)
@@ -342,7 +345,7 @@ class ReviewProject:
             if row["status"] not in ("ready", "interrupted"):
                 raise ValueError("当前审校映射尚未就绪。")
             prior = db.execute("SELECT mode FROM dsh_started WHERE run_id=?",(run_id,)).fetchone()
-            if prior and not interrupted:
+            if prior and not interrupted and (not resume or prior["mode"] != "agent"):
                 return {"runId":run_id,"tasks":self.run_tasks(run_id),"alreadyStarted":True}
             scope = json.loads(row[0]).get("dsh_language_scope", {"sources":[],"targets":[]})
             if scope != {"sources":selected(resources.get("sourceLanguage")),"targets":selected(resources.get("targetLanguage"))}:
@@ -350,7 +353,7 @@ class ReviewProject:
             previous=db.execute("""SELECT DISTINCT d.run_id,d.mode FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
                 JOIN dsh_started d ON d.run_id=json_extract(b.metadata_json,'$.workspace_run_id')
                 WHERE t.session_id=? AND d.run_id!=? AND t.status IN ('running','pending','recovering')""",(self.sid,run_id)).fetchall()
-        if interrupted:
+        if interrupted or (prior and resume):
             if not prior or prior["mode"] != "agent" or mode != "agent":
                 raise ValueError("只有已启动的 Agent 审校支持恢复。")
             return self.resume_run(run_id)
@@ -641,7 +644,7 @@ class ReviewProject:
         if op in ("submit","submitExecution"):
             return self.engine.answer(a["packetId"],a["response"],op=="submitExecution")
         if op == "failExecution":
-            self.engine.fail_execution(a["packetId"])
+            self.engine.fail_execution(a["packetId"], a.get("reason"))
             return {"failed":True}
         if op == "report":
             return self.report(a["taskId"],a.get("offset",0),a.get("limit",20),a.get("kind","all"))
