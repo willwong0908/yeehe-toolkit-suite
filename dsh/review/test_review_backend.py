@@ -740,6 +740,7 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
                 assert not requested.intersection(sources)
                 requested.update(sources)
                 pid = packet["packetId"]
+                assert packet["runId"] == run_id and packet["batchNo"] >= 1
                 if reject_first and not handled:
                     w.call("failExecution", packetId=pid, reason="truncated")
                 else:

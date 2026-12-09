@@ -55,6 +55,51 @@ class CompanyTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await title).status_code, 200)
                 self.assertEqual(ledger.summary(today())["tokens"], 14)
 
+    async def test_auto_batch_trace_survives_fallback_and_accepts_only_owner_failure_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, ledger = FastAPI(), Ledger(Path(tmp) / "relay.db")
+            routing = Routing(ledger,"test")
+            routing.save({**DEFAULTS,"keys":{"ark":"fixture-ark-key","deepseek":"fixture-fallback-key"}})
+            accounts = install_company_routes(app,ledger,credential,routing)
+            def login(name):
+                accounts.configure(name,"fixture-password")
+                return {"Authorization":"Bearer "+accounts.login(name,"fixture-password")["access_token"]}
+            owner, other = login("tester"), login("other")
+            run, packet, request_id = "a"*32, "b"*32, "c"*32
+            trace = f"translation/{run}/3/{packet}/{request_id}"
+            def reply(request):
+                self.assertNotIn("x-yeehe-batch", request.headers)
+                if str(request.url)==ARK_CHAT:
+                    return httpx.Response(429,json={"error":{"message":"private upstream detail"}})
+                return httpx.Response(200,json={"model":"deepseek-reported","choices":[{"finish_reason":"length"}],
+                                                "usage":{"prompt_tokens":1,"completion_tokens":2}})
+            async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as upstream, httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),base_url="http://fixture") as client:
+                app.state.http = upstream
+                body = {"model":"auto","messages":[{"role":"user","content":"private source text"}]}
+                async def send(label):
+                    return await client.post("/agent/v1/chat/completions",json=body,
+                                             headers={**owner,"X-Yeehe-Batch":label})
+                self.assertEqual((await send("private source text")).status_code,400)
+                self.assertEqual((await send(trace)).status_code,200)
+                async def report(who, reason):
+                    return await client.post("/v1/batch-failure",json={"requestId":request_id,"reason":reason},headers=who)
+                self.assertEqual((await report(other,"missing_items")).status_code,404)
+                self.assertEqual((await report(owner,"private upstream detail")).status_code,400)
+                self.assertEqual((await report(owner,"missing_items")).status_code,200)
+            with ledger.db() as c:
+                rows = c.execute("""SELECT a.*,c.purpose AS billed FROM auto_batch_attempts a
+                    JOIN calls c ON c.id=a.call_id ORDER BY a.started_at""").fetchall()
+                self.assertEqual([(r["provider"],r["outcome"],r["client_outcome"]) for r in rows],
+                    [("ark","upstream_http_429",None),("deepseek","output_limit","missing_items")])
+                self.assertEqual(rows[-1]["response_model"],"deepseek-reported")
+                self.assertTrue(all(r["started_at"]<=r["finished_at"] and
+                    (r["run_id"],r["batch_no"],r["packet_id"],r["request_id"],r["billed"])==
+                    (run,3,packet,request_id,"translation") for r in rows))
+                dump = "".join(c.iterdump())
+                self.assertNotIn("private upstream detail",dump)
+                self.assertNotIn("private source text",dump)
+
     def test_interrupted_calls_recovered_when_worker_restarts(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ledger.db"

@@ -1,6 +1,8 @@
 """Transport for desktop-selected DSH profiles used by the detached legacy workers."""
 from dataclasses import dataclass
 from time import monotonic
+from uuid import uuid4
+import logging
 
 import httpx
 
@@ -10,6 +12,7 @@ from .models import LLMRequest, LLMResponse, ProviderSettings
 @dataclass
 class DshProviderSettings(ProviderSettings):
     protocol: str = "openai-completions"
+    review_run_id: str | None = None
 
     @classmethod
     def from_identity(cls, identity):
@@ -23,7 +26,7 @@ class DshProviderSettings(ProviderSettings):
         return cls(api_key=identity["key"], model=identity["model"], base_url=identity["baseURL"], protocol=identity["protocol"])
 
 
-async def request_completion(client, settings, messages, *, json_output=False):
+async def request_completion(client, settings, messages, *, json_output=False, trace_headers=None):
     base = settings.base_url.rstrip("/")
     if not base or not settings.api_key or not settings.model:
         raise ValueError("模型服务地址、模型名称或凭据不完整")
@@ -31,13 +34,17 @@ async def request_completion(client, settings, messages, *, json_output=False):
         payload = {"model": settings.model, "messages": messages, "stream": False}
         if json_output:
             payload["response_format"] = {"type": "json_object"}
-        response = await client.post(base + "/chat/completions", json=payload,
-                                     headers={"Authorization": "Bearer " + settings.api_key})
+        def headers():
+            result = {"Authorization": "Bearer " + settings.api_key}
+            if trace_headers:
+                result.update(trace_headers())
+            return result
+        response = await client.post(base + "/chat/completions", json=payload, headers=headers())
         # Some otherwise chat-compatible endpoints only support JSON by prompt.
         if json_output and response.status_code in (400, 422) and "response_format" in response.text.lower():
             payload.pop("response_format")
             response = await client.post(base + "/chat/completions", json=payload,
-                                         headers={"Authorization": "Bearer " + settings.api_key})
+                                         headers=headers())
         response.raise_for_status()
         return response.json()
     if settings.protocol != "anthropic-messages":
@@ -75,7 +82,16 @@ class DshBatchAdapter:
         messages = request.messages or [{"role": "user", "content": request.prompt}]
         fields = {}
         try:
-            data = await request_completion(self.client, self.settings, messages, json_output=request.task_type.endswith("_batch"))
+            trace = None
+            batch_no = request.metadata.get("package_index")
+            if self.settings.review_run_id and isinstance(batch_no, int) and batch_no > 0:
+                packet = uuid4().hex
+                def trace():
+                    header = f"review/{self.settings.review_run_id}/{batch_no}/{packet}/{uuid4().hex}"
+                    logging.getLogger(__name__).info("auto_batch %s", header)
+                    return {"X-Yeehe-Batch":header}
+            data = await request_completion(self.client, self.settings, messages,
+                json_output=request.task_type.endswith("_batch"), trace_headers=trace)
             choice = data["choices"][0]
             text = choice["message"]["content"]
             if choice.get("finish_reason") != "stop" or not isinstance(text, str) or not text.strip():

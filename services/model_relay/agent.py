@@ -1,11 +1,18 @@
 """Authenticated, streaming OpenAI-compatible transport for the desktop Auto route."""
 import asyncio
+import re
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from .accounts import Accounts
 
 from .auto_call import AutoResponse, forward_auto
+
+
+# Only internal opaque IDs, an enum and a positive package number can enter
+# the support ledger. Neither request headers nor provider error text are logged.
+_TRACE_ID = r"(?:[0-9a-f]{24,32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+_TRACE = re.compile(rf"(translation|review)/({_TRACE_ID})/([1-9][0-9]{{0,8}})/({_TRACE_ID})/({_TRACE_ID})")
 
 
 def install_company_routes(app, ledger, bearer, routing):
@@ -40,6 +47,26 @@ def install_company_routes(app, ledger, bearer, routing):
     async def me(request: Request):
         return JSONResponse(staff(request), headers={"Cache-Control": "no-store"})
 
+    @app.post("/v1/batch-failure")
+    async def batch_failure(request: Request):
+        account = staff(request)
+        try:
+            data = await request.json()
+        except ValueError:
+            raise HTTPException(400, "批次回执格式无效")
+        reasons = ("missing_items", "invalid_json", "incomplete", "output_limit",
+                   "request_failed", "timeout", "cancelled")
+        if not isinstance(data, dict) or data.get("reason") not in reasons or not isinstance(data.get("requestId"), str) or not re.fullmatch(_TRACE_ID, data["requestId"]):
+            raise HTTPException(400, "批次回执无效")
+        with ledger.db() as c:
+            found = c.execute("""UPDATE auto_batch_attempts SET client_outcome=? WHERE id=(
+                SELECT a.id FROM auto_batch_attempts a JOIN calls c ON c.id=a.call_id
+                WHERE a.request_id=? AND c.uid=? ORDER BY a.started_at DESC LIMIT 1)""",
+                (data["reason"],data["requestId"],account["id"])).rowcount
+        if not found:
+            raise HTTPException(404, "没有关联的批次")
+        return {"recorded":True}
+
     @app.post("/agent/v1/chat/completions")
     async def auto(request: Request):
         account = staff(request)
@@ -50,6 +77,13 @@ def install_company_routes(app, ledger, bearer, routing):
         if (not isinstance(body, dict) or body.get("model") != "auto"
                 or not isinstance(body.get("messages"), list) or not body["messages"]):
             raise HTTPException(400, "Auto 模型或消息格式无效")
-        return AutoResponse(lambda stopped: forward_auto(body, account, app.state.http, ledger, routing, stopped))
+        raw_trace = request.headers.get("x-yeehe-batch")
+        trace = None
+        if raw_trace is not None:
+            match = _TRACE.fullmatch(raw_trace)
+            if not match:
+                raise HTTPException(400, "批次追踪标识无效")
+            trace = match.groups()
+        return AutoResponse(lambda stopped: forward_auto(body, account, app.state.http, ledger, routing, stopped, trace))
 
     return accounts

@@ -58,6 +58,13 @@ class Ledger:
               day TEXT NOT NULL,uid TEXT NOT NULL,name TEXT NOT NULL,amount INTEGER NOT NULL,
               id TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',retry_at INTEGER DEFAULT 0,
               PRIMARY KEY(day,uid));
+            CREATE TABLE IF NOT EXISTS auto_batch_attempts(
+              id TEXT PRIMARY KEY, run_id TEXT NOT NULL, batch_no INTEGER NOT NULL,
+              packet_id TEXT NOT NULL, request_id TEXT NOT NULL, purpose TEXT NOT NULL,
+              provider TEXT NOT NULL, model TEXT NOT NULL, started_at TEXT NOT NULL,
+              finished_at TEXT, outcome TEXT, call_id TEXT, response_model TEXT, client_outcome TEXT);
+            CREATE INDEX IF NOT EXISTS auto_batches_by_run ON auto_batch_attempts(run_id,started_at);
+            CREATE INDEX IF NOT EXISTS auto_batches_by_request ON auto_batch_attempts(request_id,started_at);
             CREATE TABLE IF NOT EXISTS switches(
               model TEXT PRIMARY KEY,translation INTEGER NOT NULL,review INTEGER NOT NULL);
             """)
@@ -85,7 +92,20 @@ class Ledger:
         finally:
             c.close()
 
-    def begin(self, uid, name, model, purpose, day, rid=None):
+    def start_auto_attempt(self, trace, provider, model):
+        attempt = uuid.uuid4().hex
+        with self.db() as c:
+            c.execute("""INSERT INTO auto_batch_attempts
+                (id,purpose,run_id,batch_no,packet_id,request_id,provider,model,started_at)
+                VALUES (?,?,?,?,?,?,?,?,?)""", (attempt,*trace,provider,model,datetime.now(BEIJING).isoformat()))
+        return attempt
+
+    def finish_auto_attempt(self, attempt, call_id, response_model, outcome):
+        with self.db() as c:
+            c.execute("UPDATE auto_batch_attempts SET finished_at=?,call_id=?,response_model=?,outcome=? WHERE id=?",
+                      (datetime.now(BEIJING).isoformat(),call_id,response_model,outcome,attempt))
+
+    def begin(self, uid, name, model, purpose, day, rid=None, *, auto_attempt=None):
         rid = rid or uuid.uuid4().hex
         with self.db() as c:
             c.execute("BEGIN IMMEDIATE")
@@ -100,6 +120,8 @@ class Ledger:
                 raise RuntimeError("上一笔用量待核对")
             c.execute("INSERT INTO calls(id,day,uid,name,model,purpose,state) VALUES(?,?,?,?,?,?,'running')",
                       (rid, day, uid, name, model, purpose))
+            if auto_attempt:
+                c.execute("UPDATE auto_batch_attempts SET call_id=? WHERE id=?", (rid,auto_attempt))
         return rid
 
     def await_receipt(self, rid):
@@ -115,6 +137,8 @@ class Ledger:
         # Only the single serving worker calls this, before accepting requests.
         with self.db() as c:
             c.execute("UPDATE calls SET state='pending' WHERE state='running'")
+            c.execute("""UPDATE auto_batch_attempts SET outcome='gateway_restarted',finished_at=?
+                WHERE outcome IS NULL""", (datetime.now(BEIJING).isoformat(),))
 
     def settle(self, rid, tokens, amount, state="done", *, latency_ms=None, queue_ms=None):
         with self.db() as c:

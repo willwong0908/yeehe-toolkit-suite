@@ -69,3 +69,9 @@ python -m unittest services.model_relay.test_relay
 
 
 超额告警通过专用机器人私聊负责人。为该应用开通机器人能力、发送消息权限和应用内加急权限 `im:message.urgent:app`，发布并将负责人纳入应用可用范围。收件人的 open_id 须属于同一应用。收到私聊消息回执后，网关保存消息 ID 并对该消息调用 `urgent_app`。加急失败或收件人无效时保留待加急状态，仅重试该消息的应用内加急。历史记录中升级前已发出的普通私聊保持原状态。
+
+### 按 runId 查 Auto 批次
+
+在网关服务环境运行 `python -m services.model_relay.server trace --id <runId>`。按北京时间列出翻译和审校各次上游尝试，可以用 request_id 对照客户端的 auto_batch 日志。packet_id 区分多语种或续跑时重编号的包。主备切换共用 request_id，分别列出路由模型、上游回报的模型标识和结果。outcome 是网关观察到的传输结果；client_outcome 是客户端遇到最终失败时尽力回传的原因。两侧都只写诊断字段。缺少回执时按 request_id 查客户端日志。
+
+先升级网关，再升级桌面桥和插件。旧客户端继续按 auto 计量，历史记录无法补分用途。

@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import traceback
 import threading
@@ -978,17 +979,17 @@ async def _run_review_packages(
         else:
             _set_review_request_status(task_id, package_index, "submitted", attempt)
             _add_log(task_id, "warning", f"第 {package_index}/{len(packages)} 包响应无效或请求失败，正在进行第 {attempt} 次请求。")
-        _add_log(
-            task_id,
-            "debug",
-            _format_ai_request_log(
+        # Desktop support logs are shared for diagnosis. The review result store
+        # already owns the document; never duplicate its prompts or replies here.
+        desktop = bool(os.environ.get("YEEHE_DSH_REPO"))
+        if not desktop:
+            _add_log(task_id, "debug", _format_ai_request_log(
                 package_index=package_index,
                 package_total=len(packages),
                 attempt=attempt,
                 model=model,
                 request=request,
-            ),
-        )
+            ))
         async def send_metered(call, attempt=1):
             reply = await original_send_prompt(call, attempt=attempt)
             usage = reply.response_metadata.get("usage")
@@ -1027,19 +1028,16 @@ async def _run_review_packages(
                 task_id,
                 "debug",
                 f"AI 请求异常｜包 {package_index}/{len(packages)}｜第 {attempt} 次\n"
-                f"{type(exc).__name__}: {exc}",
+                + (type(exc).__name__ if desktop else f"{type(exc).__name__}: {exc}"),
             )
             raise
-        _add_log(
-            task_id,
-            "debug",
-            _format_ai_response_log(
+        if not desktop:
+            _add_log(task_id, "debug", _format_ai_response_log(
                 package_index=package_index,
                 package_total=len(packages),
                 attempt=attempt,
                 response=response,
-            ),
-        )
+            ))
         return response
 
     adapter.send_prompt = logged_send_prompt
