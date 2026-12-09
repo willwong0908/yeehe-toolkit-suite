@@ -760,7 +760,7 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
         assert first["status"] == "completed_with_errors"
         before = {row["item_id"]: row["id"] for row in first["rows"] if row["kind"] == "clean"}
         failed = {row["source_text"] for row in first["rows"] if row["kind"] == "failed"}
-        assert before and failed
+        assert len(before) == 2 and len(failed) == 30
         assert all("长度上限" in row["error_message"] for row in first["rows"] if row["kind"] == "failed")
         old_export = w.call("export", taskId=task)["outputFile"]
         assert w.call("start", mode="agent", runId=run, _resources=resources)["alreadyStarted"]

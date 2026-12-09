@@ -212,7 +212,7 @@ export function apply(ctx) {
       }
       let reason
       if(error.finishReason==='length')reason='truncated'
-      else if(error.code==='managed_model_settled_incomplete')reason='incomplete'
+      else if(error.code==='managed_model_settled_incomplete'||error.code==='model_batch_incomplete')reason='incomplete'
       else if(error.code==='managed_service_unavailable')reason='unavailable'
       else if(error.name==='TimeoutError' || error.code==='ETIMEDOUT')reason='timeout'
       else if(typeof error.modelReply==='string')reason='invalid_json'
