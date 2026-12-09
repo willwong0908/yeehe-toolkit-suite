@@ -301,22 +301,31 @@ class ReviewProject:
     def resume_run(self, run_id):
         from term_extractor_app.ai_review.workflow_service import _monitor_session_tasks
 
-        with self.engine.lock, get_connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            signature = db.execute("SELECT signature FROM dsh_run_routes WHERE run_id=?", (run_id,)).fetchone()
-            if not signature or signature[0] != self.run_signature():
-                raise ValueError("当前模型与原任务不同，或旧任务缺少恢复记录。请重新发起审校。")
-            links = [dict(row) for row in db.execute("""SELECT t.id AS task_id,t.target_language,t.status,t.failed_count
-                FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
-                WHERE t.session_id=? AND json_extract(b.metadata_json,'$.workspace_run_id')=?""", (self.sid, run_id))]
-            if not links:
-                raise ValueError("此任务没有可恢复的审校记录。")
-            pending = {link["task_id"] for link in links if link["status"] == "failed"
-                       or (link["status"] == "completed_with_errors" and link["failed_count"] > 0)}
-            if not pending or any(link["status"] in {"pending", "running", "recovering"} for link in links):
-                return {"runId":run_id,"tasks":self.run_tasks(run_id),"alreadyStarted":True}
-            if pending & self.engine.agent_identity.keys():
-                raise ValueError("原任务仍在停止，请稍后重新发送继续审校。")
+        with self.engine.worker_finished, get_connection() as db:
+            while True:
+                db.execute("BEGIN IMMEDIATE")
+                signature = db.execute("SELECT signature FROM dsh_run_routes WHERE run_id=?", (run_id,)).fetchone()
+                if not signature or signature[0] != self.run_signature():
+                    raise ValueError("当前模型与原任务不同，或旧任务缺少恢复记录。请重新发起审校。")
+                links = [dict(row) for row in db.execute("""SELECT t.id AS task_id,t.target_language,t.status,t.failed_count
+                    FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
+                    WHERE t.session_id=? AND json_extract(b.metadata_json,'$.workspace_run_id')=?""", (self.sid, run_id))]
+                if not links:
+                    raise ValueError("此任务没有可恢复的审校记录。")
+                pending = {link["task_id"] for link in links if link["status"] == "failed"
+                           or (link["status"] == "completed_with_errors" and link["failed_count"] > 0)}
+                if not pending or any(link["status"] in {"pending", "running", "recovering"} for link in links):
+                    return {"runId":run_id,"tasks":self.run_tasks(run_id),"alreadyStarted":True}
+                if pending & self.engine.agent_identity.keys():
+                    # The terminal status can be visible during export/cleanup. Release
+                    # SQLite before waiting and recheck all task states after waking.
+                    db.rollback()
+                    if not self.engine.worker_finished.wait_for(
+                        lambda: pending.isdisjoint(self.engine.agent_identity), timeout=10
+                    ):
+                        raise ValueError("原任务仍在停止，请稍后重新发送继续审校。")
+                    continue
+                break
             db.execute("UPDATE workspace_runs SET status='ready' WHERE id=? AND session_id=?", (run_id, self.sid))
             db.executemany("UPDATE review_tasks SET status='pending',output_path='' WHERE id=?", [(task,) for task in pending])
             self.engine.run_identity[run_id] = dict(self.engine.identity)

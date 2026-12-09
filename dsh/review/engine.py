@@ -92,6 +92,7 @@ class AgentPackets:
         self.pending = {}
         self.done = {}
         self.lock = threading.Lock()
+        self.worker_finished = threading.Condition(self.lock)
         self.context = threading.local()
         self.identity = {}
         self.run_identity = {}
@@ -193,6 +194,7 @@ class AgentPackets:
                     if row:
                         self.finished_tasks.setdefault(row[1],set()).add(task_id)
                         self.forget_finished(row[1])
+                    self.worker_finished.notify_all()
                 self.context.review_run = None
                 self.context.identity = None
                 self.context.agent_task = ""
