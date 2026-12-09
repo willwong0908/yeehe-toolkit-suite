@@ -22,6 +22,7 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
   // Set when the upstream reply may already have been billed. Format recovery
   // may still read that reply; a second generate() would be a new charge.
   let rebillBlocked = false
+  let hitOutputLimit = false
 
   const accepted = new Map()
   const contextRequests = []
@@ -92,6 +93,7 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
       raw = JSON.stringify(reply)
     } catch (error) {
       if (error?.billedPartial || error?.settled) rebillBlocked = true
+      if (error?.finishReason === 'length') hitOutputLimit = true
       const parsed = error?.parsed
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         if (allowTM && Array.isArray(parsed.tm_queries) && !parsed.items) return parsed
@@ -137,9 +139,11 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
     if (rebillBlocked) {
       const recovered = ids.size - remaining.length
       throw Object.assign(Error('上游已完成本批计费，已从返回内容恢复 '+recovered+' 条，不再发起新的计费请求。仍有 '+remaining.length+' 条无法可靠对应。不要重新提交同一批次。ID：'+remaining.join('、')),
-        {code:'managed_model_settled_incomplete', settled:true, billedPartial:true})
+        {code:'managed_model_settled_incomplete', settled:true, billedPartial:true,
+          ...(hitOutputLimit && {finishReason:'length'})})
     }
-    throw Error('补处理后仍有 '+remaining.length+' 条无法可靠对应，批次未提交。ID：'+remaining.join('、'))
+    throw Object.assign(Error('补处理后仍有 '+remaining.length+' 条无法可靠对应，批次未提交。ID：'+remaining.join('、')),
+      {code:'model_batch_incomplete', ...(hitOutputLimit && {finishReason:'length'})})
   }
   const result = {items:rows.map(row => accepted.get(batchIdKey(row.id)))}
   if (contextRequests.length) result.context_requests = contextRequests

@@ -43,7 +43,7 @@ export async function requestExecutionJson(llm,selection,sessionId,messages,purp
   // stays a failure so truncated JSON is not saved as success. The text is
   // kept for batch recovery, which may still request only the missing rows.
   if(reason!=='stop'){
-    const error=Error('执行模型未完整返回结果（'+(reason||'连接中断')+'）。')
+    const error=Object.assign(Error('执行模型未完整返回结果（'+(reason||'连接中断')+'）。'),{finishReason:reason})
     if(text.trim())Object.defineProperty(error,'modelReply',{value:text})
     if(usable)error.parsed=usable
     throw error

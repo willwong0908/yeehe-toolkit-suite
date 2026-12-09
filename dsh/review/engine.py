@@ -92,6 +92,7 @@ class AgentPackets:
         self.pending = {}
         self.done = {}
         self.lock = threading.Lock()
+        self.worker_finished = threading.Condition(self.lock)
         self.context = threading.local()
         self.identity = {}
         self.run_identity = {}
@@ -130,7 +131,8 @@ class AgentPackets:
                 model=model, api_key=identity.get("key", "") if api_key_override is None else api_key_override,
                 base_url=identity.get("baseURL") or "https://api.deepseek.com", timeout_seconds=120,
                 max_concurrency=4, disable_system_proxy=False,
-                **({"protocol":identity["protocol"]} if identity.get("protocol") else {}),
+                **({"protocol":identity["protocol"], "review_run_id":getattr(self.context,"review_run",None)
+                    if not getattr(self.context,"agent_task","") and identity.get("provider")=="yeehe-auto" else None} if identity.get("protocol") else {}),
             )
 
         shared_provider._load_provider_settings = provider_settings
@@ -174,6 +176,7 @@ class AgentPackets:
                 row = db.execute("""SELECT d.mode,d.run_id FROM dsh_started d JOIN file_batches b
                     ON json_extract(b.metadata_json,'$.workspace_run_id')=d.run_id
                     JOIN review_tasks t ON b.id=t.batch_id WHERE t.id=?""", (task_id,)).fetchone()
+            self.context.review_run = row[1] if row else None
             self.context.agent_task = task_id if row and row[0] == "agent" else ""
             with self.lock:
                 self.context.identity = self.run_identity.get(row[1], self.identity) if row else self.identity
@@ -191,6 +194,8 @@ class AgentPackets:
                     if row:
                         self.finished_tasks.setdefault(row[1],set()).add(task_id)
                         self.forget_finished(row[1])
+                    self.worker_finished.notify_all()
+                self.context.review_run = None
                 self.context.identity = None
                 self.context.agent_task = ""
         review_service._run_review_task = run
@@ -237,7 +242,7 @@ class AgentPackets:
                     identity = self.agent_identity[packet["taskId"]]
                     return {"state":"packet","route":identity.get("route"),"dedicated":bool(identity.get("dedicated")),
                             **({"batchBounds":packet["batchBounds"]} if packet.get("batchBounds") and identity.get("route") else {}),
-                            **{k:packet[k] for k in ("packetId","taskId","messages","kind")}}
+                            **{k:packet[k] for k in ("packetId","taskId","messages","kind","batchNo")}}
         return {"state":"waiting"}
 
     def answer(self, packet_id, content, from_execution_model=False):
@@ -260,11 +265,19 @@ class AgentPackets:
             packet["response"] = encoded
         return {"accepted":True}
 
-    def fail_execution(self,packet_id):
+    def fail_execution(self,packet_id,reason=None):
+        reasons = {
+            "truncated": "模型回复达到长度上限，未得到完整审校结果。",
+            "incomplete": "模型回复不完整，恢复后仍有条目无法可靠对应。",
+            "invalid_json": "模型回复无法解析为审校结果。",
+            "timeout": "等待模型回复超时。",
+            "unavailable": "暂时无法连接公司模型网关。",
+        }
+        detail = reasons.get(reason) if isinstance(reason, str) else None
         with self.lock:
             packet=self.pending.get(packet_id)
             if packet and packet["response"] is None:
-                packet["failure"]="指定的审校模型未成功返回本批结果。"
+                packet["failure"]=detail or "指定的审校模型未成功返回本批结果。"
 
 
 class AgentAdapter:
@@ -275,7 +288,7 @@ class AgentAdapter:
         key = uuid4().hex
         started = time.monotonic()
         packet = {"packetId":key, "taskId":self.task, "messages":copy.deepcopy(request.messages),
-                  "kind":request.task_type, "response":None}
+                  "kind":request.task_type, "batchNo":request.metadata.get("package_index", 1), "response":None}
         # Offsets cross the Python / JavaScript boundary; JS strings use UTF-16 units.
         text = request.messages[-1]["content"]
         encoded = request.metadata.get("batch_json") or request.prompt
@@ -287,6 +300,10 @@ class AgentAdapter:
             prefix = text[:text.index(encoded)]
             start = len(prefix.encode("utf-16-le")) // 2
             packet["batchBounds"] = [start, start + len(encoded.encode("utf-16-le")) // 2]
+        run_id = getattr(self.pool.context, "review_run", None)
+        if run_id:
+            review_service._add_log(self.task, "info",
+                f"模型批次 runId={run_id} batchNo={packet['batchNo']} packetId={key}")
         with self.pool.lock:
             self.pool.pending[key] = packet
         try:

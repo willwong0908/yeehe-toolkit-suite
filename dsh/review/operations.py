@@ -1,5 +1,6 @@
 import json
 import hashlib
+import re
 import shutil
 import threading
 from collections import defaultdict
@@ -313,29 +314,75 @@ class ReviewProject:
                 {k:u.get(k) for k in ("source_file","pointer","source_text","target_text")} for u in t["units"][:2]]} for t in plan["targets"]]}
 
 
-    def run_signature(self):
+    def run_route(self):
         identity = self.engine.identity
-        route = {key: identity.get(key) for key in ("route", "model", "baseURL", "dedicated")}
+        return {key: identity.get(key) for key in ("route", "model", "baseURL", "dedicated")}
+
+    def uses_company_bridge(self, route):
+        url = route["baseURL"] or ""
+        return self.engine.identity.get("provider") == "yeehe-auto" and (
+            url == "https://biz.iyeely.com:28480/model-relay/agent/v1"
+            or re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1", url) is not None
+        )
+
+    @staticmethod
+    def route_signature(route):
         return hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
+
+    def run_signature(self):
+        route = self.run_route()
+        if self.uses_company_bridge(route):
+            route["baseURL"] = "https://biz.iyeely.com:28480/model-relay/agent/v1"
+        return self.route_signature(route)
+
+    def matches_run_signature(self, saved):
+        if saved == self.run_signature():
+            return True
+        route = self.run_route()
+        if not self.uses_company_bridge(route):
+            return False
+        # Older releases hashed the randomly assigned loopback port. Check
+        # those old signatures with the exact same model and selection options.
+        route["baseURL"] = None
+        head, marker, tail = json.dumps(route, sort_keys=True).encode().partition(b'"baseURL": null')
+        if not marker:
+            return False
+        prefix = head + b'"baseURL": "http://127.0.0.1:'
+        suffix = b'/v1"' + tail
+        return any(hashlib.sha256(prefix + str(port).encode() + suffix).hexdigest() == saved
+                   for port in range(1, 65536))
 
     def resume_run(self, run_id):
         from term_extractor_app.ai_review.workflow_service import _monitor_session_tasks
 
-        with self.engine.lock, get_connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            signature = db.execute("SELECT signature FROM dsh_run_routes WHERE run_id=?", (run_id,)).fetchone()
-            if not signature or signature[0] != self.run_signature():
-                raise ValueError("当前模型与原任务不同，或旧任务缺少恢复记录。请重新发起审校。")
-            links = [dict(row) for row in db.execute("""SELECT t.id AS task_id,t.target_language,t.status
-                FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
-                WHERE t.session_id=? AND json_extract(b.metadata_json,'$.workspace_run_id')=?""", (self.sid, run_id))]
-            if not links:
-                raise ValueError("此任务没有可恢复的审校记录。")
-            pending = {link["task_id"] for link in links if link["status"] == "failed"}
-            if pending & self.engine.agent_identity.keys():
-                raise ValueError("原任务仍在停止，请稍后重新发送继续审校。")
+        with self.engine.worker_finished, get_connection() as db:
+            while True:
+                db.execute("BEGIN IMMEDIATE")
+                signature = db.execute("SELECT signature FROM dsh_run_routes WHERE run_id=?", (run_id,)).fetchone()
+                if not signature or not self.matches_run_signature(signature[0]):
+                    raise ValueError("当前模型与原任务不同，或旧任务缺少恢复记录。请重新发起审校。")
+                links = [dict(row) for row in db.execute("""SELECT t.id AS task_id,t.target_language,t.status,t.failed_count
+                    FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
+                    WHERE t.session_id=? AND json_extract(b.metadata_json,'$.workspace_run_id')=?""", (self.sid, run_id))]
+                if not links:
+                    raise ValueError("此任务没有可恢复的审校记录。")
+                pending = {link["task_id"] for link in links if link["status"] == "failed"
+                           or (link["status"] == "completed_with_errors" and link["failed_count"] > 0)}
+                if not pending or any(link["status"] in {"pending", "running", "recovering"} for link in links):
+                    return {"runId":run_id,"tasks":self.run_tasks(run_id),"alreadyStarted":True}
+                if pending & self.engine.agent_identity.keys():
+                    # The terminal status can be visible during export/cleanup. Release
+                    # SQLite before waiting and recheck all task states after waking.
+                    db.rollback()
+                    if not self.engine.worker_finished.wait_for(
+                        lambda: pending.isdisjoint(self.engine.agent_identity), timeout=10
+                    ):
+                        raise ValueError("原任务仍在停止，请稍后重新发送继续审校。")
+                    continue
+                break
             db.execute("UPDATE workspace_runs SET status='ready' WHERE id=? AND session_id=?", (run_id, self.sid))
-            db.executemany("UPDATE review_tasks SET status='pending' WHERE id=?", [(task,) for task in pending])
+            db.execute("UPDATE dsh_run_routes SET signature=? WHERE run_id=?", (self.run_signature(), run_id))
+            db.executemany("UPDATE review_tasks SET status='pending',output_path='' WHERE id=?", [(task,) for task in pending])
             self.engine.run_identity[run_id] = dict(self.engine.identity)
             self.engine.expected_tasks[run_id] = pending
             self.engine.finished_tasks.pop(run_id, None)
@@ -363,7 +410,7 @@ class ReviewProject:
             if row["status"] not in ("ready", "interrupted"):
                 raise ValueError("当前审校映射尚未就绪。")
             prior = db.execute("SELECT mode FROM dsh_started WHERE run_id=?",(run_id,)).fetchone()
-            if prior and not interrupted:
+            if prior and not interrupted and (not resume or prior["mode"] != "agent"):
                 return {"runId":run_id,"tasks":self.run_tasks(run_id),"alreadyStarted":True}
             scope = json.loads(row[0]).get("dsh_language_scope", {"sources":[],"targets":[]})
             if scope != {"sources":selected(resources.get("sourceLanguage")),"targets":selected(resources.get("targetLanguage"))}:
@@ -371,7 +418,7 @@ class ReviewProject:
             previous=db.execute("""SELECT DISTINCT d.run_id,d.mode FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
                 JOIN dsh_started d ON d.run_id=json_extract(b.metadata_json,'$.workspace_run_id')
                 WHERE t.session_id=? AND d.run_id!=? AND t.status IN ('running','pending','recovering')""",(self.sid,run_id)).fetchall()
-        if interrupted:
+        if interrupted or (prior and resume):
             if not prior or prior["mode"] != "agent" or mode != "agent":
                 raise ValueError("只有已启动的 Agent 审校支持恢复。")
             return self.resume_run(run_id)
@@ -670,7 +717,7 @@ class ReviewProject:
         if op in ("submit","submitExecution"):
             return self.engine.answer(a["packetId"],a["response"],op=="submitExecution")
         if op == "failExecution":
-            self.engine.fail_execution(a["packetId"])
+            self.engine.fail_execution(a["packetId"], a.get("reason"))
             return {"failed":True}
         if op == "report":
             return self.report(a["taskId"],a.get("offset",0),a.get("limit",20),a.get("kind","all"))

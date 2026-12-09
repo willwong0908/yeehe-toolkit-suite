@@ -1,7 +1,8 @@
-import {getProject, requireProject, projectAction, beginRemoval, endRemoval, saveExecutionModel,resolveReviewRuleProject} from './projects.mjs'
+import {getProject, requireProject, projectAction, beginRemoval, endRemoval, saveExecutionModel, resolveReviewRuleProject} from './projects.mjs'
+import {batchTracing,batchFailureReason} from './batch-trace.mjs'
 import {recoverBatch} from './batch-recovery.mjs'
 import {requestExecutionJson,validateExecutionSelection} from './execution-model.mjs'
-import {createManagedModels,gatewayHoldCodes,managedProvider} from './managed-models.mjs'
+import {createManagedModels,gatewayHoldCodes,managedProvider,gatewayRequest,managedModelOrigin} from './managed-models.mjs'
 import {legacyRoute} from './legacy-route.mjs'
 import {companyAccount} from './company-account.mjs'
 import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.mjs'
@@ -28,6 +29,7 @@ export function apply(ctx) {
     receiveSlots = receive
     scope.effect(() => () => { if (receiveSlots === receive) receiveSlots = undefined })
   })
+  const traced = batchTracing(ctx)
   installIncidents(ctx)
   const registerHelp = installHelp(ctx)
   installProductFeedback(ctx)
@@ -109,22 +111,39 @@ export function apply(ctx) {
   ctx.provide('yeeheWorkbench', {getProject, requireProject:requireScopedProject, languageOptions, requireKey:requireAccount, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
     shouldPauseForGatewayError:error=>gatewayHoldCodes.has(error?.code),
     confirmAction:(exec,question,options)=>confirmAction(ctx,exec,question,options),
-    executionJson:(route,id,messages,purpose,signal,batch)=>{
+    executionJson:async(route,id,messages,purpose,signal,batch,trace)=>{
+      const kind=purpose==='yeehe-review'?'review':'translation'
       const generate=async (input,logicalId)=>{
-        if(route.provider!==managedProvider)return requestExecutionJson(ctx.llm,route,id,input,purpose,signal)
+        if(route.provider!==managedProvider)return traced(route,trace,kind,purpose,()=>requestExecutionJson(ctx.llm,route,id,input,purpose,signal))
         const module=purpose==='yeehe-translation'?'translate':purpose==='yeehe-review'?'review':undefined
         const project=requireProject(id,module)
         if(project.resources.executionModel?.provider!==managedProvider || project.resources.executionModel.model!==route.model)
           throw Error('项目的执行模型已更改，请重新发起任务。')
         return managed.generate(route.model,modelPurpose(module),input,signal,logicalId)
       }
-      if(!batch)return generate(messages)
       const module=purpose==='yeehe-review'?'review':'translate'
       const format=async input=>{
         const chat=await projectModel(ctx,id,module)
-        return requestExecutionJson(ctx.llm,chat,id,input,'yeehe-format-recovery',signal)
+        return traced(chat,trace,kind,'yeehe-format-recovery',()=>requestExecutionJson(ctx.llm,chat,id,input,'yeehe-format-recovery',signal))
       }
-      return recoverBatch({messages,batch,generate,format,signal})
+      try {
+        return await (batch ? recoverBatch({messages,batch,generate,format,signal}) : generate(messages))
+      } catch(error) {
+        if (route.provider==='yeehe-auto' && trace?.requestId) {
+          const reason=batchFailureReason(error)
+          const {requestId,runId,batchNo}=trace
+          ctx.logger.warn(JSON.stringify({event:'auto_batch_failed',runId,batchNo,requestId,reason}))
+          // A diagnostic receipt is best-effort and never delays or retries inference.
+          void account.read().then(async token=>{
+            if (!token) return
+            const res=await gatewayRequest(managedModelOrigin+'/v1/batch-failure',{
+              method:'POST', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+              signal:AbortSignal.timeout(5000),body:JSON.stringify({requestId,reason})})
+            if (!res.ok) throw Error()
+          }).catch(()=>ctx.logger.warn('批次诊断回执未确认 '+requestId))
+        }
+        throw error
+      }
     }, legacyRoute:async selection=>{
       const route=await legacyRoute(ctx,selection)
       if(selection.provider==='yeehe-auto')route.accountId=(await auth()).accountId

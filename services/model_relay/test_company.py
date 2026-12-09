@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ from fastapi import FastAPI
 from .accounts import Accounts
 from .ark_key import store_key
 from .agent import install_company_routes
+from .auto_call import forward_auto
 from .auto_routing import DEFAULTS, PROVIDERS, Routing
 ARK_CHAT = PROVIDERS["ark"][1]+"/chat/completions"
 from .ledger import Ledger, today
@@ -54,6 +56,140 @@ class CompanyTest(unittest.IsolatedAsyncioTestCase):
                     finish_title.set()
                     self.assertEqual((await title).status_code, 200)
                 self.assertEqual(ledger.summary(today())["tokens"], 14)
+
+    async def test_auto_batch_trace_survives_fallback_and_accepts_only_owner_failure_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, ledger = FastAPI(), Ledger(Path(tmp) / "relay.db")
+            routing = Routing(ledger,"test")
+            routing.save({**DEFAULTS,"keys":{"ark":"fixture-ark-key","deepseek":"fixture-fallback-key"}})
+            accounts = install_company_routes(app,ledger,credential,routing)
+            def login(name):
+                accounts.configure(name,"fixture-password")
+                return {"Authorization":"Bearer "+accounts.login(name,"fixture-password")["access_token"]}
+            owner, other = login("tester"), login("other")
+            run, packet, request_id = "a"*32, "b"*32, "c"*32
+            trace = f"translation/{run}/3/{packet}/{request_id}"
+            def reply(request):
+                self.assertNotIn("x-yeehe-batch", request.headers)
+                if str(request.url)==ARK_CHAT:
+                    return httpx.Response(429,json={"error":{"message":"private upstream detail"}})
+                return httpx.Response(200,json={"model":"deepseek-reported","choices":[{"finish_reason":"length"}],
+                                                "usage":{"prompt_tokens":1,"completion_tokens":2}})
+            async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as upstream, httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),base_url="http://fixture") as client:
+                app.state.http = upstream
+                body = {"model":"auto","messages":[{"role":"user","content":"private source text"}]}
+                async def send(label):
+                    return await client.post("/agent/v1/chat/completions",json=body,
+                                             headers={**owner,"X-Yeehe-Batch":label})
+                self.assertEqual((await send("private source text")).status_code,400)
+                self.assertEqual((await send(trace)).status_code,200)
+                async def report(who, reason):
+                    return await client.post("/v1/batch-failure",json={"requestId":request_id,"reason":reason},headers=who)
+                self.assertEqual((await report(other,"missing_items")).status_code,404)
+                self.assertEqual((await report(owner,"private upstream detail")).status_code,400)
+                self.assertEqual((await report(owner,"missing_items")).status_code,200)
+            with ledger.db() as c:
+                rows = c.execute("""SELECT a.*,c.purpose AS billed FROM auto_batch_attempts a
+                    JOIN calls c ON c.id=a.call_id ORDER BY a.started_at""").fetchall()
+                self.assertEqual([(r["provider"],r["outcome"],r["client_outcome"]) for r in rows],
+                    [("ark","upstream_http_429",None),("deepseek","output_limit","missing_items")])
+                self.assertEqual(rows[-1]["response_model"],"deepseek-reported")
+                self.assertTrue(all(r["started_at"]<=r["finished_at"] and
+                    (r["run_id"],r["batch_no"],r["packet_id"],r["request_id"],r["billed"])==
+                    (run,3,packet,request_id,"translation") for r in rows))
+                dump = "".join(c.iterdump())
+                self.assertNotIn("private upstream detail",dump)
+                self.assertNotIn("private source text",dump)
+
+    async def test_trace_write_faults_do_not_interrupt_inference_or_settlement(self):
+        failures = {
+            "start": "BEFORE INSERT",
+            "link": "BEFORE UPDATE OF call_id",
+            "finish": "BEFORE UPDATE OF finished_at",
+        }
+        for phase, when in failures.items():
+            for stream in (False, True):
+                for fallback in (False, True):
+                    with self.subTest(phase=phase, stream=stream, fallback=fallback), tempfile.TemporaryDirectory() as tmp:
+                        app, ledger = FastAPI(), Ledger(Path(tmp) / "relay.db")
+                        routing = Routing(ledger, "test")
+                        routing.save({**DEFAULTS, "keys": {"ark": "fixture-ark", "deepseek": "fixture-backup"}})
+                        accounts = install_company_routes(app, ledger, credential, routing)
+                        accounts.configure("tester", "fixture-password")
+                        auth = "Bearer " + accounts.login("tester", "fixture-password")["access_token"]
+                        trace = f"review/{'a'*32}/1/{'b'*32}/{'c'*32}"
+                        predicate = " WHEN NEW.finished_at IS NULL" if phase == "link" else ""
+                        with ledger.db() as c:
+                            c.execute(f"""CREATE TRIGGER trace_fault {when} ON auto_batch_attempts{predicate}
+                                BEGIN SELECT RAISE(ABORT, 'sensitive synthetic storage error'); END""")
+                        seen = []
+                        def upstream_reply(request):
+                            seen.append(str(request.url))
+                            if fallback and str(request.url) == ARK_CHAT:
+                                return httpx.Response(429, json={"error": {"message": "fixture capacity"}})
+                            if stream:
+                                return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                    content=b'data: {"choices":[{"delta":{"content":"fixture-ok"}}]}\n\n'
+                                            b'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":40}}\n\n'
+                                            b'data: [DONE]\n\n')
+                            return httpx.Response(200, json={
+                                "choices": [{"message": {"content": "fixture-ok"}}],
+                                "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+                            })
+                        with patch.object(ledger, "settle", wraps=ledger.settle) as settle, self.assertLogs(
+                            "services.model_relay.ledger", level="WARNING"
+                        ) as logs:
+                            async with httpx.AsyncClient(transport=httpx.MockTransport(upstream_reply)) as upstream, httpx.AsyncClient(
+                                transport=httpx.ASGITransport(app=app), base_url="http://fixture"
+                            ) as client:
+                                app.state.http = upstream
+                                response = await client.post("/agent/v1/chat/completions",
+                                    headers={"Authorization": auth, "X-Yeehe-Batch": trace},
+                                    json={"model": "auto", "stream": stream, "messages": [{"role": "user", "content": "fixture"}]})
+                            self.assertEqual(response.status_code, 200)
+                            self.assertIn("fixture-ok", response.text)
+                            if stream:
+                                self.assertIn("data: [DONE]", response.text)
+                            self.assertEqual(len(logs.output), 2 if fallback else 1)
+                            self.assertTrue(all(phase in event and "sensitive synthetic" not in event for event in logs.output))
+                            self.assertEqual(settle.call_count, 2 if fallback else 1)
+                        backup = PROVIDERS["deepseek"][1] + "/chat/completions"
+                        self.assertEqual(seen, [ARK_CHAT, backup] if fallback else [ARK_CHAT])
+                        with ledger.db() as c:
+                            rows = [tuple(r) for r in c.execute("SELECT state, tokens, amount FROM calls ORDER BY rowid")]
+                        self.assertEqual([(state, tokens) for state, tokens, _ in rows],
+                            [("rejected", 0), ("done", 140)] if fallback else [("done", 140)])
+                        if fallback:
+                            self.assertEqual(rows[0][2], 0)
+                            self.assertGreater(rows[1][2], 0)
+
+    async def test_authoritative_billing_failure_still_stops_traced_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "relay.db")
+            routing = Routing(ledger, "test")
+            routing.save({**DEFAULTS, "keys": {"ark": "fixture-ark"}})
+            def no_inference(request):
+                self.fail("billing failure must stop inference")
+            with patch.object(ledger, "begin", side_effect=sqlite3.OperationalError("fixture billing failure")):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(no_inference)) as upstream:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        await forward_auto({"messages": [{"role": "user", "content": "fixture"}]},
+                            {"id": "tester", "name": "Fixture"}, upstream, ledger, routing,
+                            trace=("review", "a"*32, "1", "b"*32, "c"*32))
+            with ledger.db() as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM calls").fetchone()[0], 0)
+
+    def test_trace_schema_and_restart_failures_leave_billing_available(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Ledger, "initialize_auto_trace",
+                side_effect=sqlite3.OperationalError("synthetic trace initialization failure")):
+            with self.assertLogs("services.model_relay.ledger", level="WARNING") as logs:
+                ledger = Ledger(Path(tmp) / "relay.db")
+                call = ledger.begin("tester", "Fixture", "test-model", "review", today())
+                ledger.recover_inflight()
+            with ledger.db() as c:
+                self.assertEqual(c.execute("SELECT state FROM calls WHERE id=?", (call,)).fetchone()[0], "pending")
+            self.assertEqual(len(logs.output), 2)
 
     def test_interrupted_calls_recovered_when_worker_restarts(self):
         with tempfile.TemporaryDirectory() as tmp:

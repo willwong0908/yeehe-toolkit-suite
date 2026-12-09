@@ -360,7 +360,7 @@ def create_app():
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("action",choices=["fingerprint","pending","settle"])
+    parser.add_argument("action",choices=["fingerprint","pending","settle","trace"])
     parser.add_argument("--id")
     parser.add_argument("--tokens",type=int)
     parser.add_argument("--cny",type=Decimal)
@@ -373,6 +373,14 @@ if __name__=="__main__":
             with db.db() as c:
                 for row in c.execute("SELECT id,day,uid,model,state,upstream_id FROM calls WHERE state IN ('pending','cancelled_pending')"):
                     print(*row)
+        elif args.action=="trace":
+            if not args.id:
+                parser.error("supply --id <runId>")
+            with db.db() as c:
+                for row in c.execute("""SELECT started_at,finished_at,purpose,run_id,batch_no,packet_id,request_id,
+                    provider,model,response_model,outcome,client_outcome FROM auto_batch_attempts
+                    WHERE run_id=? ORDER BY started_at,id""",(args.id,)):
+                    print(json.dumps(dict(row),ensure_ascii=False))
         elif args.id and args.tokens is not None and args.tokens>=0 and args.cny is not None and args.cny.is_finite() and args.cny>=0:
             db.settle(args.id,args.tokens,int(args.cny*1000000))
         else:
