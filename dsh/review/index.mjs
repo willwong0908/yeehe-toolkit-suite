@@ -56,7 +56,17 @@ export function apply(ctx) {
     '点左侧「AI 审校」，在旁边选择或新建审校项目。',
     '在项目聊天框粘贴原译文或添加文件。Agent 会读取文件并判断原译列和正文位置；也可以在聊天里直接指定工作表与列。在聊天框选源语种、目标语种和审校强度（默认中档），按需选择术语库和记忆库，写下本次要求后发送。完成后点「查看报告」，在右侧查看通过、不通过及修改建议。可忽略或追问具体条目，也可导出 Excel。'),
     'AI 审校使用说明')
-  const pool=workers()
+  const pool=workers({reviewAccount:()=>ctx.yeeheWorkbench.requireKey()})
+  ctx.provide('yeeheProjectRules',{
+    async call(sessionId,op,args,signal,accountId){
+      if(!['saveProjectRule','revokeProjectRule','listProjectRules'].includes(op))throw Error('未知规范操作。')
+      if(!accountId||await ctx.yeeheWorkbench.requireKey()!==accountId)throw Error('公司账号已变更，请重试。')
+      const project=await ctx.yeeheWorkbench.requireProject(sessionId,'review')
+      if(project.reviewAccountId&&project.reviewAccountId!==accountId)throw Error('此项目属于其他账号。')
+      signal?.throwIfAborted()
+      return pool.call({...project,reviewAccountId:accountId},op,args)
+    }
+  })
   const driver=runDriver()
   const humanTurns=new Map(), stoppedTurns=new Map(), interrupts=new Map()
   function stopTurn(sessionId,turn=humanTurns.get(sessionId)){
@@ -307,6 +317,7 @@ export function apply(ctx) {
         }
         if(op==='attached'){
           await ctx.yeeheWorkbench.requireKey()
+          await ctx.yeeheWorkbench.requireProject(session.id,'review')
           const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(session.id)||[]
           if(!args.fileId)return {files:files.map(({id,name})=>({id,fileId:id,name}))}
           const file=files.find(f=>f.id===args.fileId)
@@ -350,6 +361,13 @@ export function apply(ctx) {
       const wrap=result=>Response.json({type:'server-response',rpcId:msg.rpcId,result})
       try {
         const {sessionId,op,...args}=msg.payload
+        if (op === 'revokeProjectRule') {
+          const {id,expectedRuleVersion}=args
+          if (typeof id!=='string'||!Number.isSafeInteger(expectedRuleVersion)||expectedRuleVersion<1)
+            throw Error('请重新打开这条项目规则后再撤销。')
+          const result=await call(sessionId,op,{id,expectedRuleVersion,eventId:'ui-revoke:'+id+':'+expectedRuleVersion})
+          return wrap({ok:true,value:{changed:result.changed}})
+        }
         if (!manual.has(op)) throw new Error('未知审校操作')
         return wrap({ok:true,value:await call(sessionId,op,args)})
       } catch(e) { return wrap({ok:false,error:{code:'yeehe/review-error',message:e.message,details:{}}}) }

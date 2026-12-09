@@ -18,6 +18,7 @@
     "plugin-repair.mjs",
     "plugin-incidents.mjs",
     "product-feedback.mjs",
+    "review-chat-learning.mjs",
     "interaction.mjs",
     "repair-feedback.mjs",
     "feedback_post.py",

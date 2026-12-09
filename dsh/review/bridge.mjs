@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const backend = fileURLToPath(new URL('./backend.py', import.meta.url))
-export function workers() {
+export function workers({reviewAccount}={}) {
   const live = new Map()
   function open(project) {
     const env = {}
@@ -41,12 +41,20 @@ export function workers() {
     return slot
   }
   return {
-    call(project,op,args,identity) {
+    async call(project,op,args,identity) {
+      let ruleOwner
+      // Local cancellation also works after sign-out. Deletion needs the acting account.
+      if(op!=='interruptRun'){
+        const accountId=await reviewAccount?.()
+        if((project.reviewAccountId && project.reviewAccountId!==accountId) || (identity?.accountId && identity.accountId!==accountId))
+          throw Error('公司账号已改变，请重新选择审校项目。')
+        if(accountId && project.reviewOwnerId)ruleOwner={sessionId:project.reviewOwnerId,workspace:project.cwd,accountId}
+      }
       const slot = live.get(project.sessionId) || open(project)
       return new Promise((resolve,reject) => {
         slot.pending.push({resolve,reject})
         slot.child.stdin.write(JSON.stringify({sessionId:project.sessionId,workspace:project.cwd,
-          resources:project.resources,op,args,identity})+'\n')
+          resources:project.resources,op,args,identity,ruleOwner})+'\n')
       })
     },
     async stop(project) {

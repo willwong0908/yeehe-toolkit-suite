@@ -86,6 +86,7 @@ window.__ModuleLoader__.load({
       .yt-projects button:focus-visible,.yt-create input:focus-visible{outline:2px solid var(--dsw-alias-focus-ring,Highlight);outline-offset:-2px}
       .yt-create{display:grid;gap:5px;margin:0 2px 9px}.yt-create input{background:var(--yt-page);color:inherit;border:1px solid var(--yt-line);border-radius:6px;font:inherit;width:100%;padding:6px}.yt-create button{font-size:12px;padding:5px;border:1px solid var(--yt-line)}.yt-create button:disabled{opacity:.5;cursor:default}
       .yt-main{min-width:0;min-height:0;display:flex;flex:1 1 0;flex-direction:column;overflow:hidden}.yt-crumb{min-height:42px;padding:8px 18px;border-block-end:1px solid var(--yt-line);display:flex;align-items:center;gap:10px;flex:none;color:var(--yt-muted);font-size:13px}.yt-crumb strong{color:var(--yt-ink);font-weight:550}
+      .yt-review-head{flex-wrap:wrap;row-gap:2px}.yt-review-head strong{max-width:100%;overflow-wrap:anywhere}.yt-review-head>div{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-inline-start:auto}
       .yt-guide-editor{min-width:0;min-height:0;flex:0 0 clamp(286px,32%,440px);overflow:auto;border-inline-start:1px solid var(--yt-line);background:var(--yt-page)}.yt-alert{position:absolute;z-index:5;bottom:8px;left:8px;max-width:300px;padding:8px;background:var(--yt-page);color:var(--dsw-alias-label-danger,CanvasText)}
       .yt-report-resizer{flex:0 0 8px;cursor:col-resize;touch-action:none;position:relative;z-index:3;outline:none}.yt-report-resizer::after{content:"";position:absolute;inset:0 3px;background:transparent}.yt-report-resizer:hover::after,.yt-report-resizer:focus-visible::after{background:var(--dsw-alias-focus-ring,Highlight)}
       .yp-language-pop:popover-open{display:flex;flex-direction:column;gap:7px;position:fixed;inset:auto;margin:0;box-sizing:border-box;padding:9px;border:1px solid var(--yt-line);border-radius:10px;color:var(--yt-ink);background:var(--yt-page);box-shadow:0 7px 22px #0003;font:inherit;font-size:13px}
@@ -159,10 +160,15 @@ window.__ModuleLoader__.load({
       }
       function projectChanged(id,project){
         if(!overview?.auth?.configured)return;
+        if(project?.reviewAccountId&&project.reviewAccountId!==overview.auth.accountId)return;
         // Discard any older list response that was already in flight.
         revision++;reading=null;
-        const rest=overview.projects.filter(p=>p.sessionId!==id);
-        publish({...overview,projects:project?[project,...rest]:rest});
+        const rest=overview.projects.filter(p=>p.sessionId!==id).map(p=>project?.reviewOwnerId===id&&p.reviewOwnerId===id?
+          {...p,reviewProjectName:project.name}:p);
+        const projects=project?[project,...rest]:rest;
+        const owned=new Set(overview.projectSessionIds||overview.projects.map(p=>p.sessionId));
+        if(project)owned.add(id);else owned.delete(id);
+        publish({...overview,projects,projectSessionIds:[...owned]});
       }
       let opening,previewMode,previewEnabled;
       async function openPreviewProject(preview) {
@@ -217,7 +223,7 @@ window.__ModuleLoader__.load({
           return {id,projects:await action("translationPreviewProjects")};
         },
         login:(username,password)=>action("login",{username,password}),
-        async create(module,name="",groupId,folder) {
+        async create(module,name="",groupId,folder,parent) {
           const selected = module==="feishu"?await action("groupFolder",{groupId,name}):
             folder||await (globalThis.__DSH_DIRECTORY_PICKER__?.pick() ?? ctx.uiWorkspace.pickDirectory());
           if(!selected)return null;
@@ -226,11 +232,13 @@ window.__ModuleLoader__.load({
             ...(["translate","review","preprocess"].includes(module)?{agentPreset:"ptc"}:{})});
           let project;
           try{
-            project=await action("bind",{module,sessionId,name:name.trim()||selected.split(/[\\/]/).filter(Boolean).pop()||selected,groupId});
+            project=parent?await action("bindReviewChat",{module,sessionId,parentSessionId:parent.sessionId}):
+              await action("bind",{module,sessionId,name:name.trim()||selected.split(/[\\/]/).filter(Boolean).pop()||selected,groupId});
           }catch(error){
             // A lost response can follow a successful commit. Never archive a bound session.
             const saved=await action("get",{sessionId});
-            if(saved?.module===module&&saved.groupId===(groupId||null))return saved;
+            if(saved?.module===module&&saved.groupId===(groupId||null)&&
+              (module!=="review"||saved.reviewOwnerId===(parent?.reviewOwnerId||sessionId)))return saved;
             if(!saved&&sessionId===requestedId)await ctx.workspaces.archiveSession(sessionId,{stopActivity:false});
             throw error;
           }
@@ -263,6 +271,8 @@ window.__ModuleLoader__.load({
     }
     function ProjectActions({project,update,onRemove,api}) {
       const [kind,setKind]=useState(""),[name,setName]=useState(project.name),[error,setError]=useState(""),[busy,setBusy]=useState(false);
+      const child=project.module==="review"&&project.reviewOwnerId!==project.sessionId;
+      const item=child?"对话":"项目";
       async function save(){
         setBusy(true);setError("");
         try{
@@ -271,11 +281,12 @@ window.__ModuleLoader__.load({
           else {update(await api.action("rename",{...args,name}));setKind("")}
         }catch(e){setError(e.message)}finally{setBusy(false)}
       }
-      return h("details",{style:{margin:"10px 0"}},h("summary",{style:{cursor:"pointer"}},"管理"+(project.groupId?"群会话":"项目")),
-        !kind?row(!project.groupId&&btn("更改项目名称",()=>{setName(project.name);setKind("rename")}),btn("删除项目",()=>setKind("remove"))):
-          h("div",{className:"yw-block"},kind==="rename"?field("新项目名称",h("input",{autoFocus:true,value:name,maxLength:120,onChange:e=>setName(e.target.value)})):
-            h("p",null,"删除「"+project.name+"」的项目设置、任务和私有缓存，DSH 对话将归档。工作区里的源文件和导出文件会保留。"),
-            row(btn("取消",()=>{setKind("");setError("")},{disabled:busy}),btn(busy?"正在处理…":kind==="remove"?"确认删除项目":"保存名称",save,
+      return h("details",{style:{margin:"10px 0"}},h("summary",{style:{cursor:"pointer"}},"管理"+(project.groupId?"群会话":item)),
+        !kind?row(!project.groupId&&btn("更改"+item+"名称",()=>{setName(project.name);setKind("rename")}),btn("删除"+item,()=>setKind("remove"))):
+          h("div",{className:"yw-block"},kind==="rename"?field("新"+item+"名称",h("input",{autoFocus:true,value:name,maxLength:120,onChange:e=>setName(e.target.value)})):
+            h("p",null,child?"归档「"+project.name+"」并删除本对话的任务和私有缓存。项目审校规则会保留。":
+              "删除「"+project.name+"」的项目设置、任务和私有缓存，DSH 对话将归档。工作区里的源文件和导出文件会保留。"),
+            row(btn("取消",()=>{setKind("");setError("")},{disabled:busy}),btn(busy?"正在处理…":kind==="remove"?"确认删除"+item:"保存名称",save,
               {disabled:busy||(kind==="rename"&&!name.trim()),className:"yw-primary"})),error&&h("p",{role:"alert",className:"yw-notice"},error)));
     }
     function ProjectTools({api,project,onChange,onRemove,renderSlot,renderFactorySlot}) {
@@ -319,12 +330,16 @@ window.__ModuleLoader__.load({
       const snapshot=React.useSyncExternalStore(api.subscribeOverview,api.overview);
       const auth=snapshot?.auth;
       const [username,setUsername]=useState(""),[password,setPassword]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState("");
-      useEffect(()=>{api.refreshOverview()},[api,module]);
+      useEffect(()=>{
+        api.refreshOverview();
+        window.addEventListener("focus",api.refreshOverview);
+        return ()=>window.removeEventListener("focus",api.refreshOverview);
+      },[api,module]);
       async function save(e) {
         e.preventDefault();if(!username.trim()||!password||busy)return;setBusy(true);setError("");
         try{await api.login(username.trim(),password);setPassword("");await api.refreshOverview()}catch(e){setError(e.message)}finally{setBusy(false)}
       }
-      if(!snapshot||auth?.configured)return h(NativeProjects,{...props,api,module,key:module,overview:snapshot});
+      if(!snapshot||auth?.configured)return h(NativeProjects,{...props,api,module,key:module+"/"+(auth?.accountId||""),overview:snapshot});
       return h("div",{className:"yw"},h("style",null,styles),h("div",{className:"yw-inner"},h("div",{className:"yw-empty"},
         h("h1",null,"译禾小助手"),
         auth&&h("form",{className:"yw-block",onSubmit:save},h("h2",null,"登录公司账号"),
@@ -589,6 +604,14 @@ window.__ModuleLoader__.load({
     function NativeProjects({api,module,overview,nativeChat,renderSlot,renderFactorySlot}) {
       const projects=overview?.projects.filter(p=>p.module===module)||[];
       const groups=module==="feishu";
+      const reviewChildren=new Map();
+      if(module==="review")for(const p of projects){
+        if(p.reviewOwnerId===p.sessionId)continue;
+        if(!reviewChildren.has(p.reviewOwnerId))reviewChildren.set(p.reviewOwnerId,[]);
+        reviewChildren.get(p.reviewOwnerId).push(p);
+      }
+      const railProjects=module==="review"?projects.filter(p=>p.sessionId===p.reviewOwnerId)
+        .flatMap(p=>[p,...(reviewChildren.get(p.sessionId)||[])]):projects;
       const [membership,setMembership]=useState([]),[accountRevision,setAccountRevision]=useState(0);
       const [selected,setSelected]=useState(()=>readSelected(module));
       const [busy,setBusy]=useState(false),[error,setError]=useState(""),[tools,setTools]=useState(false);
@@ -645,11 +668,11 @@ window.__ModuleLoader__.load({
           if(p){api.projectChanged(p.sessionId,p);select(p.sessionId)}
         }catch(e){setError(e.message)}finally{setBusy(false)}
       }
-      async function create(folder){
+      async function create(folder,parent){
         if(busy)return;
         setBusy(true);setError("");
         try{
-          const next=await api.create(module,"",undefined,folder);
+          const next=await api.create(module,"",undefined,folder,parent);
           if(next){api.projectChanged(next.sessionId,next);select(next.sessionId)}
         }catch(e){setError(e.message)}finally{setBusy(false)}
       }
@@ -657,17 +680,20 @@ window.__ModuleLoader__.load({
         h("nav",{className:"yt-projects","aria-label":groups?"群会话":modules[module].name+"项目"},
           h("div",{className:"yt-railhead"},h("h2",null,groups?"群聊":"项目会话"),!groups&&btn("+",()=>create(),{"aria-label":"选择项目文件夹",title:"选择项目文件夹",disabled:busy||!overview})),
           groups&&overview&&h(React.Fragment,{key:accountRevision},renderSlot("yeehe.workbench.groups",{...features(api,project),project,selectGroup,onMembership:setMembership,disabled:busy},{only:"feishu"})),
-          ...(groups?[]:projects).map(p=>btn(h(React.Fragment,null,h(icons.IconDataOutlineRegular,{size:15}),h("span",null,p.name)),
-            ()=>select(p.sessionId),{key:p.sessionId,className:"yt-project",title:p.cwd,"aria-current":id===p.sessionId?"page":undefined}))),
+          ...(groups?[]:railProjects).map(p=>btn(h(React.Fragment,null,h(icons.IconDataOutlineRegular,{size:15}),h("span",null,p.name)),
+            ()=>select(p.sessionId),{key:p.sessionId,className:"yt-project",title:p.cwd,
+              style:module==="review"&&p.reviewOwnerId!==p.sessionId?{paddingInlineStart:27}:undefined,"aria-current":id===p.sessionId?"page":undefined}))),
         h(module==="translate"&&project?"div":"main",{className:"yt-main","aria-label":module==="translate"&&project?undefined:modules[module].name+"对话"},
-          (module!=="translate"||!project)&&h("header",{className:"yt-crumb"},modules[module].name,project&&h(React.Fragment,null,"/",h("strong",null,project.name),
-            module==="review"?h("div",{style:{marginInlineStart:"auto",display:"flex",alignItems:"center",gap:4}},
+          (module!=="translate"||!project)&&h("header",{className:module==="review"?"yt-crumb yt-review-head":"yt-crumb"},modules[module].name,project&&h(React.Fragment,null,"/",
+            h("strong",null,module==="review"&&project.reviewOwnerId!==id?project.reviewProjectName+" / "+project.name:project.name),
+            module==="review"?h("div",null,
+              btn("在此项目新建对话",()=>create(project.cwd,project),{disabled:busy}),
               btn("审校规范",()=>toggleReviewPane("rules"),{"aria-expanded":reviewPane==="rules"}),
               btn("历次审校",()=>toggleReviewPane("tasks"),{"aria-expanded":reviewPane==="tasks"}),
               btn("⋯",()=>toggleReviewPane("project"),{"aria-label":"管理当前审校项目","aria-expanded":reviewPane==="project"})):
               module==="preprocess"&&btn(tools?"返回对话":"预处理工具",()=>setTools(v=>!v),{"aria-expanded":tools,style:{marginInlineStart:"auto"}}))),
           error&&h("div",{role:"alert"},failedId===id&&project?"项目对话未能打开。"+error:error,failedId===id&&project&&btn("重试",()=>{setError("");setRetry(n=>n+1)}),
-            !groups&&failedId===id&&project&&btn("在此文件夹新建对话",()=>create(project.cwd),{disabled:busy})),
+            !groups&&module!=="review"&&failedId===id&&project&&btn("在此文件夹新建对话",()=>create(project.cwd),{disabled:busy})),
           !project&&overview&&h("div",{style:{margin:"auto",textAlign:"center"}},groups?"选择群聊后即可发送文件或提出要求。":h(React.Fragment,null,h("h2",null,"选择"+modules[module].name+"项目"),btn("选择项目文件夹",()=>create(),{disabled:busy}))),
           project&&activeSession&&h("div",{style:{display:tools?"none":"flex",flex:"1 1 0",minHeight:0,flexDirection:module==="translate"?"row":"column"}},
             module==="review"&&reviewPane!=="rules"&&report?.owner!==id&&renderSlot("yeehe.workbench.tool",features(api,project,{view:"learning"}),{only:"review"}),

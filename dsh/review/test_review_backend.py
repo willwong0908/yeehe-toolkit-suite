@@ -61,6 +61,8 @@ runpy.run_path({str(HERE/'backend.py')!r},run_name='__main__')
     def call(self,op,**args):
         req = {"workspace":str(self.ws),"sessionId":self.sid,"op":op,"args":args,
                "resources":args.pop("_resources",{})}
+        if "_ruleOwner" in args:
+            req["ruleOwner"] = args.pop("_ruleOwner")
         if op in {"start","next","submit"}:
             req["identity"]=args.pop("_identity",{"key":"fixture-unused","model":"fixture-model"})
         self.p.stdin.write(json.dumps(req)+"\n");self.p.stdin.flush()
@@ -69,6 +71,118 @@ runpy.run_path({str(HERE/'backend.py')!r},run_name='__main__')
         return result["data"]
     def close(self):
         self.p.stdin.close(); self.p.wait(timeout=12)
+
+
+def test_project_rule_receipts_and_budget_are_separate_from_quiet_learning(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    owner = {"sessionId": "root", "workspace": str(workspace), "accountId": "alice"}
+    parent = Worker(tmp_path, workspace, "root")
+    sibling = Worker(tmp_path, workspace, "sibling")
+    same_project_window = Worker(tmp_path, workspace, "root")
+    edit = {"eventId": "turn1", "text": "按钮保留 Quest", "scope": "按钮", "quote": "本项目以后按钮保留 Quest"}
+    try:
+        parent.call("status")  # A different desktop process owns the parent's exclusive task lock.
+        saved = same_project_window.call("saveProjectRule", **edit, _ruleOwner=owner)
+        rule = saved["rule"]
+        assert saved["changed"] and saved["version"] == 1
+        assert not sibling.call("saveProjectRule", **edit, _ruleOwner=owner)["changed"]
+        assert sibling.call("memory", _ruleOwner=owner)["projectRules"] == [rule]
+        # Opening rules first must not initialize the legacy engine in its default
+        # data directory before a later task operation binds the chat's private root.
+        assert len(list((tmp_path / "user").rglob("app.sqlite3"))) == 2
+        assert sibling.call("memory", _ruleOwner={**owner, "accountId": "other"})["projectRules"] == []
+        with pytest.raises(ValueError, match="绑定"):
+            sibling.call("saveProjectRule", **edit)
+        with pytest.raises(ValueError, match="工作区不一致"):
+            sibling.call("saveProjectRule", **edit, _ruleOwner={**owner, "workspace": str(tmp_path)})
+
+        revoke = {"id": rule["id"], "expectedRuleVersion": 1, "eventId": "undo-1"}
+        assert sibling.call("revokeProjectRule", **revoke, _ruleOwner=owner)["version"] == 2
+        with pytest.raises(ValueError, match="操作已失效"):
+            sibling.call("saveProjectRule", **edit, _ruleOwner=owner)
+        assert sibling.call("saveProjectRule", **{**edit, "eventId": "turn2"}, _ruleOwner=owner)["version"] == 3
+        with pytest.raises(ValueError, match="操作已失效"):
+            parent.call("revokeProjectRule", **revoke, _ruleOwner=owner)
+        with pytest.raises(ValueError, match="规范已变化"):
+            parent.call("revokeProjectRule", **{**revoke, "eventId": "late-click"}, _ruleOwner=owner)
+        snapshot = parent.call("listProjectRules", _ruleOwner=owner)
+        assert snapshot["version"] == 3 and snapshot["rules"][0]["active"]
+        # Filling the explicit prompt budget never displaces a previously accepted rule.
+        for index in range(20):
+            text = str(index) + "字" * 590
+            try:
+                parent.call("saveProjectRule", text=text, scope="测试", quote=text, eventId=f"long-{index}", _ruleOwner=owner)
+            except ValueError as error:
+                assert "预算" in str(error)
+                break
+        else:
+            pytest.fail("expected the prompt budget to reject the extra instruction")
+        after = parent.call("memory", _ruleOwner=owner)
+        assert rule["id"] in {r["id"] for r in after["projectRules"]} and after["rules"] == []
+        with pytest.raises(ValueError, match="无法删除"):
+            parent.call("isBusy", _ruleOwner={**owner, "accountId": "bob"})
+    finally:
+        same_project_window.close()
+        sibling.close()
+        parent.close()
+    deletion = Worker(tmp_path, workspace, "root")
+    try:
+        with pytest.raises(ValueError, match="无法删除"):
+            deletion.call("deletePrivateProject", _ruleOwner={**owner, "accountId": "bob"})
+        bob = {**owner, "accountId": "bob"}
+        other = deletion.call("saveProjectRule", **edit, _ruleOwner=bob)["rule"]
+        deletion.call("revokeProjectRule", eventId="bob-revoke", id=other["id"], _ruleOwner=bob)
+        assert deletion.call("deletePrivateProject", _ruleOwner=owner)["removed"]
+    finally:
+        deletion.close()
+    stale = Worker(tmp_path, workspace, "old-window")
+    try:
+        with pytest.raises(ValueError, match="项目已删除"):
+            stale.call("saveProjectRule", **edit, _ruleOwner=owner)
+    finally:
+        stale.close()
+
+
+def test_frozen_explicit_rules_are_scoped_to_language_and_authenticated_run(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "ui.csv").write_text("中文,en,de\n开始,Start,Starten\n", encoding="utf-8-sig")
+    worker = Worker(tmp_path, workspace, "old-local-project")
+    alice = {"sessionId": worker.sid, "workspace": str(workspace), "accountId": "alice"}
+    bob = {**alice, "accountId": "bob"}
+    try:
+        worker.call("options", options={"learning_enabled": False})
+        rule = worker.call("saveProjectRule", _ruleOwner=alice, eventId="chat-a/turn-1",
+                           text="英文技能名保留 Quest", scope="仅限按钮", targetLanguage="en", quote="以后英文技能名保留 Quest")["rule"]
+        resources = {"sourceLanguage": "中文", "targetLanguage": "英语,德语"}
+        file = worker.call("inspect", files=["ui.csv"])["files"][0]
+        run = worker.call("prepare", attachments=[file["attachmentId"]], _resources=resources)["runId"]
+        tasks = worker.call("start", runId=run, mode="agent", _resources=resources, _ruleOwner=alice)["tasks"]
+        english = next(task["task_id"] for task in tasks if task["target_language"] == "英语")
+        with pytest.raises(ValueError, match="其他公司账号"):
+            worker.call("next", runId=run, _ruleOwner=bob)
+        with pytest.raises(ValueError, match="其他公司账号"):
+            worker.call("evidence", taskId=english, resultId="x", kind="rules", query="Quest", _ruleOwner=bob)
+        with pytest.raises(ValueError, match="其他公司账号"):
+            worker.call("export", taskId=english, _ruleOwner=bob)
+        assert english not in {r["id"] for r in worker.call("status", _ruleOwner=bob)["tasks"]}
+        assert rule["active"]
+        worker.call("revokeProjectRule", _ruleOwner=alice, eventId="undo", id=rule["id"], expectedRuleVersion=1)
+        database = next((tmp_path / "user").rglob("app.sqlite3"))
+        with sqlite3.connect(database) as db:
+            snapshots = {lang: json.loads(config)["memory_snapshot"] for lang, config in db.execute("SELECT target_language,config_json FROM review_tasks")}
+        assert snapshots["英语"]["project_rules"][0]["id"] == rule["id"]
+        assert snapshots["英语"]["project_account"] == "alice"
+        assert snapshots["德语"]["project_rules"] == [] and "project_account" not in snapshots["德语"]
+        assert worker.call("memory", _ruleOwner=alice)["projectRules"] == []
+        with pytest.raises(ValueError, match="无法删除"):
+            worker.call("isBusy", _ruleOwner=bob)
+        worker.call("interruptRun", runId=run)
+        with pytest.raises(ValueError, match="其他公司账号"):
+            worker.call("start", runId=run, mode="agent", resume=True, _resources=resources, _ruleOwner=bob)
+    finally:
+        worker.close()
 
 
 def test_project_prompt_settings_stay_with_the_review_session(tmp_path):

@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
 import {Worker} from 'node:worker_threads'
-import {projectAction,requireProject,getProject,beginRemoval,endRemoval,saveExecutionModel} from './projects.mjs'
+import {projectAction,requireProject,getProject,beginRemoval,endRemoval,saveExecutionModel,resolveReviewRuleProject} from './projects.mjs'
 import {validateExecutionSelection} from './execution-model.mjs'
 
 test('session, report, group and resource ownership survive reopen', () => {
@@ -114,4 +114,73 @@ test('specialist reasoning preferences preserve explicit efforts, provider defau
   assert.equal(bind('next-review','review').resources.executionModel,null)
   assert.equal(getProject('second-review').resources.executionModel.reasoningEffort,'off')
   assert.deepEqual(getProject('translation').resources.executionModel,route)
+})
+
+test('review chats share a stable rule owner only with explicitly linked chats',async t=>{
+  const previous=process.env.DSH_HOME
+  const dir=mkdtempSync(join(tmpdir(),'yeehe-review-chats-'))
+  process.env.DSH_HOME=dir
+  t.after(()=>{
+    if(previous===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=previous
+    rmSync(dir,{recursive:true,force:true})
+  })
+  const a='account-a', b='account-b', module='review'
+  const bind=(sessionId,name,account)=>projectAction('bind',{module,sessionId,name},dir,account)
+  const child=(sessionId,parentSessionId,account,cwd=dir)=>projectAction('bindReviewChat',{module,sessionId,parentSessionId},cwd,account)
+  const root=bind('root','游戏',a), other=bind('other','游戏',a), foreign=bind('foreign','游戏',b)
+  assert.equal(root.reviewOwnerId,root.sessionId)
+  assert.equal(other.reviewOwnerId,other.sessionId)
+  assert.equal(other.name,'游戏（2）')
+  assert.equal(foreign.name,'游戏')
+  const chat=child('chat',root.sessionId,a)
+  const second=child('second',chat.sessionId,a)
+  assert.equal(chat.name,'对话 2')
+  assert.equal(second.name,'对话 3')
+  assert.equal(child('chat',root.sessionId,a).sessionId,'chat')
+  assert.throws(()=>child('chat',other.sessionId,a),/绑定/)
+  assert.throws(()=>child('wrong-dir',root.sessionId,a,join(dir,'other')),/目录/)
+  assert.throws(()=>child('wrong-account',root.sessionId,b))
+  assert.throws(()=>child('root',root.sessionId,a))
+  assert.equal(projectAction('get',{sessionId:'chat',reviewAccountId:a},undefined,b),null)
+  assert.deepEqual(projectAction('list',{},undefined,b).map(p=>p.sessionId),['foreign'])
+  assert.throws(()=>projectAction('resources',{...chat,resources:{reviewOwnerId:'foreign'}},undefined,a),/无效/)
+  projectAction('record',{...chat,id:'same',title:'当前对话报告',report:true},undefined,a)
+  assert.deepEqual(projectAction('tasks',second,undefined,a),[])
+  assert.throws(()=>projectAction('tasks',chat,undefined,b))
+  assert.equal(resolveReviewRuleProject('general','游戏',a).sessionId,root.sessionId)
+  assert.equal(resolveReviewRuleProject('general','游戏',b).sessionId,foreign.sessionId)
+  assert.equal(resolveReviewRuleProject('second',undefined,a).reviewOwnerId,root.sessionId)
+  assert.equal(resolveReviewRuleProject('chat','游戏（2）',a).sessionId,other.sessionId)
+  assert.equal(requireProject('chat','review',a).reviewOwnerId,root.sessionId)
+  assert.throws(()=>resolveReviewRuleProject('chat','游戏',b))
+  assert.throws(()=>resolveReviewRuleProject('general','游戏',null))
+  projectAction('rename',{...root,name:'重命名项目'},undefined,a)
+  projectAction('rename',{...other,name:'重命名项目'},undefined,a)
+  assert.throws(()=>resolveReviewRuleProject('general','重命名项目',a),/多个同名/)
+  assert.equal(resolveReviewRuleProject('chat','重命名项目',a).sessionId,chat.sessionId)
+  assert.throws(()=>beginRemoval('root','review',a),/其他对话/)
+  assert.throws(()=>beginRemoval('chat','review',b))
+  beginRemoval('chat','review',a)
+  assert.throws(()=>child('late','chat',a),/正在删除/)
+  endRemoval('chat',true)
+  assert.equal(getProject('second').reviewOwnerId,'root')
+  beginRemoval('second','review',a)
+  endRemoval('second',true)
+  beginRemoval('root','review',a)
+  assert.throws(()=>child('late','root',a),/正在删除/)
+  endRemoval('root',true)
+  assert.equal(getProject('root'),null)
+  assert.equal(getProject('other').reviewOwnerId,'other')
+
+  // Old bindings have no account record. Reading from either account must not
+  // claim the project or expose the other account's private conversations.
+  const legacy=bind('legacy','旧项目')
+  assert.equal(legacy.reviewOwnerId,'legacy')
+  assert.equal(legacy.reviewAccountId,null)
+  assert.equal(resolveReviewRuleProject('legacy',undefined,a).reviewAccountId,a)
+  assert.equal(resolveReviewRuleProject('legacy',undefined,b).reviewAccountId,b)
+  assert.equal(getProject('legacy').reviewAccountId,null)
+  const own=child('own','legacy',a)
+  assert.equal(own.reviewAccountId,a)
+  assert.equal(projectAction('get',own,undefined,b),null)
 })

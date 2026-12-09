@@ -4,8 +4,6 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
-from term_extractor_app.ai_review import workspace_service as planner
-
 
 def selected(value):
     return [s.strip() for s in re.split(r"[,，、]", value or "") if s.strip() not in ("", "auto", "自动检测")]
@@ -40,6 +38,8 @@ def header_key(label, choices):
     if known or text in choices:
         return known or text
     # "English (Source)" and longer localized header names from older workbooks.
+    # The rules-only worker may need aliases before the review database is configured.
+    from term_extractor_app.ai_review import workspace_service as planner
     name = planner._language_from_label(text)
     return language_key(name) if name else ""
 
