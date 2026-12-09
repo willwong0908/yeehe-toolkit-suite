@@ -25,7 +25,7 @@ const ops = {
   importFeedback:['导入本项目已填写 agree/disagree 的审校结果 Excel，理由可选。使用 attached 返回的 fileId。caseOnly 是本次直接记为个案的条数，learningSubmitted 表示已提交后台学习。',{fileId:req}],
   prepare:['冻结并预览多语言审校映射和用户本轮要求。attachments 与 mappings 的 attachment_id 可使用本会话附件列表 id 或识别后的 attachmentId。表格列索引从 0 开始；非表格可用指针。',{attachments:strings,text:str,
     mappings:{type:'array',items:mapping},sourceLanguage:str,targetLanguages:strings,requirements:str,template:str,termBase:str,translationMemory:str,remoteBases:strings}],
-  start:[`对 prepare 返回的 runId 调用一次。传 exportFiles:true 导出 Excel，false 仅要统计；两者都会自动推进整个任务，最多并发 ${parallelBatches} 批。background 时结束本轮等通知，finished 时读取 reports。仅需分步启动时省略 exportFiles。用户明确要求续跑才以原 runId 传 resume:true。`,{runId:req,resume:{type:'boolean'},exportFiles:{type:'boolean'}}],
+  start:[`对 prepare 返回的 runId 调用一次。传 exportFiles:true 导出 Excel，false 仅要统计；两者都会自动推进整个任务，最多并发 ${parallelBatches} 批。background 时结束本轮等通知，finished 时读取 reports。仅需分步启动时省略 exportFiles。用户明确要求续跑时，以原 runId 传 resume:true 补审未成功的条目，保留已审结果。`,{runId:req,resume:{type:'boolean'},exportFiles:{type:'boolean'}}],
   next:['分步启动时，用 start 返回的 runId 调用一次以推进整个任务。background 表示已在后台运行，结束本轮等通知。finished 含各语向统计；需要 Excel 时传 exportFiles:true。',{runId:req,exportFiles:{type:'boolean'}}],
   interruptRun:['停止指定审校任务，保留已提交结果。',{runId:req}],
   submit:['仅在工具返回需要你判断的 packet 时，用其 packetId 回传结构化判断；可用 context_requests 请求额外证据。自动调度的批次由插件提交。',{packetId:req,response:{...object,required:true}}],
@@ -210,7 +210,13 @@ export function apply(ctx) {
         await interrupt(project,packet.runId)
         throw error
       }
-      await pool.call(project,'failExecution',{packetId:packet.packetId})
+      let reason
+      if(error.finishReason==='length')reason='truncated'
+      else if(error.code==='managed_model_settled_incomplete')reason='incomplete'
+      else if(error.code==='managed_service_unavailable')reason='unavailable'
+      else if(error.name==='TimeoutError' || error.code==='ETIMEDOUT')reason='timeout'
+      else if(typeof error.modelReply==='string')reason='invalid_json'
+      await pool.call(project,'failExecution',{packetId:packet.packetId,reason})
       // A settled incomplete reply fails this packet only. The ledger is not
       // holding the account, so the rest of the run continues.
       const settled=error.code==='managed_model_settled_incomplete'

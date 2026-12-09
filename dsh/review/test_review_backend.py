@@ -713,3 +713,66 @@ def test_agent_reads_and_prepares_physical_rows(tmp_path):
             ("sheet:一/cell:B1","星港","Starport"),("sheet:二/cell:A3","月岛","Moon")]
     finally:
         w.close()
+
+
+def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "mixed.csv").write_text("中文,en\n" + "\n".join(
+        f"条目{i},Entry {i}" for i in range(32)), encoding="utf-8-sig")
+    w = Worker(tmp_path, workspace, "partial-review")
+    resources = {"sourceLanguage": "中文", "targetLanguage": "英语"}
+
+    def finish(run_id, reject_first=False):
+        handled = set()
+        requested = set()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            packet = w.call("next", runId=run_id, inFlight=list(handled))
+            if packet["state"] == "waiting" and all(
+                task["status"] in {"completed", "completed_with_errors", "failed"} for task in packet["tasks"]
+            ):
+                return requested
+            if packet["state"] == "packet":
+                rows = input_rows(packet["messages"][-1]["content"])
+                ids = [row["id"] for row in rows]
+                sources = {row["source"] for row in rows}
+                assert not requested.intersection(sources)
+                requested.update(sources)
+                pid = packet["packetId"]
+                if reject_first and not handled:
+                    w.call("failExecution", packetId=pid, reason="truncated")
+                else:
+                    w.call("submit", packetId=pid, response={"items": [
+                        dict(id=i, has_issue=False, issue_type="", issue="", suggestion="") for i in ids
+                    ]})
+                handled.add(pid)
+            else:
+                time.sleep(.05)
+        pytest.fail("审校未完成")
+
+    try:
+        aid = w.call("inspect", files=["mixed.csv"])["files"][0]["attachmentId"]
+        run = w.call("prepare", attachments=[aid], _resources=resources)["runId"]
+        task = w.call("start", mode="agent", runId=run, _resources=resources)["tasks"][0]["task_id"]
+        assert len(finish(run, reject_first=True)) == 32
+        first = w.call("report", taskId=task, limit=100)
+        assert first["status"] == "completed_with_errors"
+        before = {row["item_id"]: row["id"] for row in first["rows"] if row["kind"] == "clean"}
+        failed = {row["source_text"] for row in first["rows"] if row["kind"] == "failed"}
+        assert before and failed
+        assert all("长度上限" in row["error_message"] for row in first["rows"] if row["kind"] == "failed")
+        old_export = w.call("export", taskId=task)["outputFile"]
+        assert w.call("start", mode="agent", runId=run, _resources=resources)["alreadyStarted"]
+        resumed = w.call("start", mode="agent", runId=run, resume=True, _resources=resources)
+        assert resumed["resumed"] and resumed["tasks"][0]["task_id"] == task
+        assert w.call("start", mode="agent", runId=run, resume=True, _resources=resources)["alreadyStarted"]
+        assert finish(run) == failed
+        after = w.call("report", taskId=task, limit=100)
+        assert after["status"] == "completed" and after["counts"] == {"clean": 32}
+        assert all(before.get(row["item_id"], row["id"]) == row["id"] for row in after["rows"])
+        new_export = w.call("export", taskId=task)["outputFile"]
+        assert new_export != old_export and (workspace / new_export).is_file()
+        assert w.call("start", mode="agent", runId=run, resume=True, _resources=resources)["alreadyStarted"]
+    finally:
+        w.close()
