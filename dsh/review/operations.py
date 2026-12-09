@@ -1,5 +1,6 @@
 import json
 import hashlib
+import re
 import shutil
 import threading
 from collections import defaultdict
@@ -293,10 +294,43 @@ class ReviewProject:
                 {k:u.get(k) for k in ("source_file","pointer","source_text","target_text")} for u in t["units"][:2]]} for t in plan["targets"]]}
 
 
-    def run_signature(self):
+    def run_route(self):
         identity = self.engine.identity
-        route = {key: identity.get(key) for key in ("route", "model", "baseURL", "dedicated")}
+        return {key: identity.get(key) for key in ("route", "model", "baseURL", "dedicated")}
+
+    def uses_company_bridge(self, route):
+        url = route["baseURL"] or ""
+        return self.engine.identity.get("provider") == "yeehe-auto" and (
+            url == "https://biz.iyeely.com:28480/model-relay/agent/v1"
+            or re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1", url) is not None
+        )
+
+    @staticmethod
+    def route_signature(route):
         return hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
+
+    def run_signature(self):
+        route = self.run_route()
+        if self.uses_company_bridge(route):
+            route["baseURL"] = "https://biz.iyeely.com:28480/model-relay/agent/v1"
+        return self.route_signature(route)
+
+    def matches_run_signature(self, saved):
+        if saved == self.run_signature():
+            return True
+        route = self.run_route()
+        if not self.uses_company_bridge(route):
+            return False
+        # Older releases hashed the randomly assigned loopback port. Check
+        # those old signatures with the exact same model and selection options.
+        route["baseURL"] = None
+        head, marker, tail = json.dumps(route, sort_keys=True).encode().partition(b'"baseURL": null')
+        if not marker:
+            return False
+        prefix = head + b'"baseURL": "http://127.0.0.1:'
+        suffix = b'/v1"' + tail
+        return any(hashlib.sha256(prefix + str(port).encode() + suffix).hexdigest() == saved
+                   for port in range(1, 65536))
 
     def resume_run(self, run_id):
         from term_extractor_app.ai_review.workflow_service import _monitor_session_tasks
@@ -305,7 +339,7 @@ class ReviewProject:
             while True:
                 db.execute("BEGIN IMMEDIATE")
                 signature = db.execute("SELECT signature FROM dsh_run_routes WHERE run_id=?", (run_id,)).fetchone()
-                if not signature or signature[0] != self.run_signature():
+                if not signature or not self.matches_run_signature(signature[0]):
                     raise ValueError("当前模型与原任务不同，或旧任务缺少恢复记录。请重新发起审校。")
                 links = [dict(row) for row in db.execute("""SELECT t.id AS task_id,t.target_language,t.status,t.failed_count
                     FROM review_tasks t JOIN file_batches b ON b.id=t.batch_id
@@ -327,6 +361,7 @@ class ReviewProject:
                     continue
                 break
             db.execute("UPDATE workspace_runs SET status='ready' WHERE id=? AND session_id=?", (run_id, self.sid))
+            db.execute("UPDATE dsh_run_routes SET signature=? WHERE run_id=?", (self.run_signature(), run_id))
             db.executemany("UPDATE review_tasks SET status='pending',output_path='' WHERE id=?", [(task,) for task in pending])
             self.engine.run_identity[run_id] = dict(self.engine.identity)
             self.engine.expected_tasks[run_id] = pending

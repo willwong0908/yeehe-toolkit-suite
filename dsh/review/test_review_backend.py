@@ -1,4 +1,5 @@
 """Offline integration checks. The agent packet responses below never call a model."""
+import hashlib
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -723,12 +725,16 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
     w = Worker(tmp_path, workspace, "partial-review")
     resources = {"sourceLanguage": "中文", "targetLanguage": "英语"}
 
+    route = {"provider":"yeehe-auto","model":"auto","reasoningEffort":"low"}
+    identity = {"key":"fixture-unused","provider":"yeehe-auto","model":"auto","protocol":"openai-completions",
+                "baseURL":"http://127.0.0.1:62001/v1","route":route,"dedicated":False,"accountId":"fixture"}
+
     def finish(run_id, reject_first=False):
         handled = set()
         requested = set()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            packet = w.call("next", runId=run_id, inFlight=list(handled))
+            packet = w.call("next", runId=run_id, inFlight=list(handled), _identity=identity)
             if packet["state"] == "waiting" and all(
                 task["status"] in {"completed", "completed_with_errors", "failed"} for task in packet["tasks"]
             ):
@@ -744,7 +750,7 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
                 if reject_first and not handled:
                     w.call("failExecution", packetId=pid, reason="truncated")
                 else:
-                    w.call("submit", packetId=pid, response={"items": [
+                    w.call("submit", packetId=pid, _identity=identity, response={"items": [
                         dict(id=i, has_issue=False, issue_type="", issue="", suggestion="") for i in ids
                     ]})
                 handled.add(pid)
@@ -755,7 +761,7 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
     try:
         aid = w.call("inspect", files=["mixed.csv"])["files"][0]["attachmentId"]
         run = w.call("prepare", attachments=[aid], _resources=resources)["runId"]
-        task = w.call("start", mode="agent", runId=run, _resources=resources)["tasks"][0]["task_id"]
+        task = w.call("start", mode="agent", runId=run, _resources=resources, _identity=identity)["tasks"][0]["task_id"]
         assert len(finish(run, reject_first=True)) == 32
         first = w.call("report", taskId=task, limit=100)
         assert first["status"] == "completed_with_errors"
@@ -764,16 +770,27 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
         assert len(before) == 2 and len(failed) == 30
         assert all("长度上限" in row["error_message"] for row in first["rows"] if row["kind"] == "failed")
         old_export = w.call("export", taskId=task)["outputFile"]
-        assert w.call("start", mode="agent", runId=run, _resources=resources)["alreadyStarted"]
-        resumed = w.call("start", mode="agent", runId=run, resume=True, _resources=resources)
+        assert w.call("start", mode="agent", runId=run, _resources=resources, _identity=identity)["alreadyStarted"]
+        # 0.1.18 and older versions persisted the transient desktop bridge URL.
+        w.close()
+        old_route = {key:identity[key] for key in ("route","model","baseURL","dedicated")}
+        old_signature = hashlib.sha256(json.dumps(old_route, sort_keys=True).encode()).hexdigest()
+        with closing(sqlite3.connect(next(tmp_path.rglob("app.sqlite3")))) as db, db:
+            db.execute("UPDATE dsh_run_routes SET signature=? WHERE run_id=?", (old_signature, run))
+        identity["baseURL"] = "http://127.0.0.1:49912/v1"
+        w = Worker(tmp_path, workspace, "partial-review")
+        changed = {**identity,"route":{**route,"reasoningEffort":"high"}}
+        with pytest.raises(ValueError, match="当前模型与原任务不同"):
+            w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=changed)
+        resumed = w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=identity)
         assert resumed["resumed"] and resumed["tasks"][0]["task_id"] == task
-        assert w.call("start", mode="agent", runId=run, resume=True, _resources=resources)["alreadyStarted"]
+        assert w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=identity)["alreadyStarted"]
         assert finish(run) == failed
         after = w.call("report", taskId=task, limit=100)
         assert after["status"] == "completed" and after["counts"] == {"clean": 32}
         assert all(before.get(row["item_id"], row["id"]) == row["id"] for row in after["rows"])
         new_export = w.call("export", taskId=task)["outputFile"]
         assert new_export != old_export and (workspace / new_export).is_file()
-        assert w.call("start", mode="agent", runId=run, resume=True, _resources=resources)["alreadyStarted"]
+        assert w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=identity)["alreadyStarted"]
     finally:
         w.close()
