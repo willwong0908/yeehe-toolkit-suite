@@ -76,6 +76,29 @@ test('a child chat can give a scoped convention and the work in the same message
   assert.equal(f.saved[1].args.targetLanguage,'英语')
 })
 
+test('a separate next-draft request leaves the full rule and its exceptions intact',async()=>{
+  const f=fixture()
+  const rule=sample+'菜单按钮除外。'
+  for(const task of ['你能看看下一份稿吗？','请继续审校下一份稿。']){
+    f.begin(text(rule+task))
+    await assert.rejects(f.send(sample))
+    await f.send(rule)
+    assert.equal(f.saved.at(-1).args.text,rule)
+  }
+  const requestsSaved=f.saved.length
+  for(const message of [
+    sample+'你能看看下一份稿的按钮是否也适用吗？',
+    sample+'请继续审校下一份稿，但这条仅限主菜单。',
+    sample+'你能看看下一份稿吗？这条先别记住。',
+    sample+'你能看看下一份稿吗？等我们确认。',
+    sample.slice(0,-1)+'？你能看看下一份稿吗？'
+  ]){
+    f.begin(text(message))
+    await assert.rejects(f.send(sample.slice(0,-1)),undefined,message)
+  }
+  assert.equal(f.saved.length,requestsSaved)
+})
+
 test('inheritance, previous turns, tool outputs, runtime context and attachment contents cannot authorize writes',async()=>{
   const f=fixture()
   const rejected=()=>assert.rejects(f.send(sample))

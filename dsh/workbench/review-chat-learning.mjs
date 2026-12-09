@@ -3,7 +3,7 @@ import {defineTool} from '@deepseek-ai/dsh-tools'
 
 const guidance = [
   '用户本人明确说明日后审校应采用的项目规范时，调用 yeehe_project_rule，action=save，quote 逐字引用完整原句（含限制条件）。「A 项目按钮文案规范就是 Save=保存」也是明确规则，无需“以后”。翻译对话中的本项目风格和译法约定交给已有的翻译学习。只有用户点名审校项目或明确要求改变审校规则时，才在翻译对话用本工具。',
-  '普通任务照常完成。只改当前句、举例、转述、附件、待审内容、模型分析、产品功能建议、尚未决定的想法均不记为规则。不可自行扩写规范、补项目名或从目录推断项目。',
+  '同一条消息另有独立任务时，只引用完整规则及其限制条件，任务照常完成。只改当前句、举例、转述、附件、待审内容、模型分析、产品功能建议、尚未决定的想法均不记为规则。不可自行扩写规范、补项目名或从目录推断项目。',
   '用户明确撤销规范时用 action=revoke，引用其本轮完整指令。用户可在原对话说“撤回刚才的规则”，也可在项目中点名规则编号。只在成功后用 receipt 简短告知结果。项目不明确时说清所缺信息，不打断当前审校。'
 ].join('\n')
 const ruleId = /project\/[a-f0-9]{32}/u
@@ -23,8 +23,9 @@ function separateTask(value) {
   const sentences=value.split(/[。！？!?；;\n]/u).map(text=>text.trim()).filter(Boolean)
   // Only independent work may be left out of the evidence. “仅用于按钮”
   // and any unrecognized follow-up could restrict or reverse the declaration.
-  return sentences.every(sentence=>
-    /^(?:另外|然后|并且|接着|同时|再)?[，, ]*(?:请|麻烦|帮我)?(?:继续|开始|完成|帮我)?(?:审校|校对|翻译|检查|导出)(?:一下)?(?:这份稿|这份文件|本稿|附件|当前稿件|这个文件|剩余内容|报告)?$/u.test(sentence))
+  const workOrder=/^(?:另外|然后|并且|接着|同时|再)?[，, ]*(?:请|麻烦|帮我)?(?:继续|开始|完成|帮我)?(?:审校|校对|翻译|检查|导出)(?:一下)?(?:这份稿|这份文件|下一份稿件?|下一份文件|本稿|附件|当前稿件|这个文件|剩余内容|报告)?$/u
+  const nextDraftRequest=/^(?:你能|你可以)(?:帮我)?(?:看看|审校|校对|检查)下一份(?:稿件?|文件)吗$/u
+  return sentences.every(sentence=>workOrder.test(sentence)||nextDraftRequest.test(sentence))
 }
 
 // Verify a whole sentence in the live human message. An exact substring alone
@@ -50,7 +51,9 @@ async function currentEvidence(ctx,exec,quote) {
           if(pos&&block[pos-1]!=='\n'&&before&&!/[。！？!?；;]$/u.test(before))continue
           if(after&&block[pos+quote.length]!=='\n'&&!/[。！？!?；;]$/u.test(quote)&&!(/^[。！？!?；;]/u.test(after)))continue
           // A separate sentence may supply an exception or a different project.
-          if(!separateTask(all.slice(0,all.indexOf(quote)))||!separateTask(all.slice(all.indexOf(quote)+quote.length)))continue
+          const remainder=all.slice(all.indexOf(quote)+quote.length)
+          // The rule itself may be a question even when the quote omits its final punctuation.
+          if(/^\s*[?？]/u.test(remainder)||!separateTask(all.slice(0,all.indexOf(quote)))||!separateTask(remainder))continue
           if(Number.isSafeInteger(human.seq))return {quote,seq:human.seq}
         }
         break
