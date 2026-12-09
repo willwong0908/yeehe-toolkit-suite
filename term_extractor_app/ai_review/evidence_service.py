@@ -216,7 +216,7 @@ def suggestion_problem(item: dict, result: dict) -> str:
     return ''
 
 
-async def verify_response(request, response, *, index: EvidenceIndex, send, config: dict, parse, validate, log=lambda message:None, timeout_seconds: float = 90, detached=False):
+async def verify_response(request, response, *, index: EvidenceIndex, send, config: dict, parse, validate, log=lambda message:None, timeout_seconds: float = 90, detached=False, stop_on_unknown_receipt=False):
     """Give each verification call its own provider timeout, including the one allowed retry."""
     from ..models import LLMRequest
     if not response.success:
@@ -275,6 +275,7 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
         log(f'按需查证 {len(remaining_ids)} 条，每次复核限时 {timeout_seconds:g} 秒，最多重试一次。')
     capacity_failure = False
     failure = '复核超时。'
+    receipt_unconfirmed = False
     for attempt in range(2):
         if not remaining_ids:
             break
@@ -298,7 +299,8 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
             if not checked.success:
                 capacity_failure |= checked.error_type not in {'truncated','incomplete','settled','invalid_json','response_validation'}
                 failure = '复核超时。' if checked.error_type == 'timeout' else '模型复核请求失败。'
-                if checked.error_type == 'unconfirmed':
+                if checked.error_type == 'unconfirmed' or (stop_on_unknown_receipt and checked.error_type == 'timeout'):
+                    receipt_unconfirmed = True
                     failure = '复核回执未确认，未自动重发。'
                     break
                 if checked.error_type == 'settled' or (detached and checked.error_type.startswith('http_')):
@@ -360,12 +362,18 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
                     'questions': [q['reason'] for q in requests[id_]], 'reason': reason, 'evidence_refs': used}
                 original[id_] = after
                 remaining_ids.remove(id_)
+            if stop_on_unknown_receipt and checked.response_metadata.get('partial_reason') in {'unconfirmed','timeout'}:
+                receipt_unconfirmed = True
+                capacity_failure |= bool(remaining_ids)
+                failure = '复核回执未确认，未自动重发。'
+                break
             if not remaining_ids or checked.response_metadata.get('partial_reason') == 'settled':
                 break
         except asyncio.TimeoutError:
             capacity_failure = True
             failure = '复核超时。'
-            if detached:
+            if detached or stop_on_unknown_receipt:
+                receipt_unconfirmed = True
                 failure = '复核回执未确认，未自动重发。'
                 break
         except Exception as exc:
@@ -377,5 +385,7 @@ async def verify_response(request, response, *, index: EvidenceIndex, send, conf
     for id_ in remaining_ids:
         original[id_]['_verification'] = {'dependencies': dependencies[id_], 'unresolved': True,
             'status': 'failed', 'failure': failure, 'capacity_failure':capacity_failure, 'questions': [q['reason'] for q in requests[id_]]}
+    if receipt_unconfirmed:
+        response.response_metadata['receipt_unconfirmed'] = True
     response.content=_json({'items':[original[str(item['id'])] for item in parsed['items']]})
     return response

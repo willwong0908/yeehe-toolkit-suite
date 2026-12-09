@@ -119,7 +119,7 @@ export function apply(ctx) {
       try {
         const result=await (batch ? recoverBatch({messages,batch,generate,format,signal}) : generate(messages))
         if((batch?.partialReview || batch?.partialTranslation) && result.partialReason) {
-          const reason={truncated:'output_limit',timeout:'timeout',incomplete:'missing_items',settled:'incomplete'}[result.partialReason]
+          const reason={truncated:'output_limit',unconfirmed:'request_failed',incomplete:'missing_items',settled:'incomplete'}[result.partialReason]
           if(reason)recordFailure(reason)
         }
         return result

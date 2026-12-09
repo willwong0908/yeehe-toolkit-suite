@@ -897,7 +897,8 @@ def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
     finally:
         w.close()
 
-def test_truncated_packet_checkpoints_valid_rows_and_bounds_missing_work(tmp_path):
+@pytest.mark.parametrize("unknown_at", [None, "root", "child"])
+def test_truncated_packet_checkpoints_valid_rows_and_bounds_missing_work(tmp_path, unknown_at):
     workspace = tmp_path / "project"
     workspace.mkdir()
     (workspace / "partial.csv").write_text("中文,en\n" + "\n".join(
@@ -919,15 +920,18 @@ def test_truncated_packet_checkpoints_valid_rows_and_bounds_missing_work(tmp_pat
                     break
                 time.sleep(.05)
                 continue
+            assert unknown_at != "root" or not calls, "unconfirmed parent scheduled a paid child"
+            assert unknown_at != "child" or len(calls) < 2, "unconfirmed child scheduled its sibling"
             batch = input_rows(packet["messages"][-1]["content"])
             labels = [r["source"] for r in batch]
             if len(calls) == 0:
-                response = {"items":[1,2,3,4,4], "partialReason":"truncated"}
+                response = {"items":[1,2,3,4,4], "partialReason":"unconfirmed" if unknown_at == "root" else "truncated"}
             elif len(calls) == 1:
                 # First three unique IDs are durable before any child responds.
                 assert w.call("report", taskId=task)["counts"] == {"clean":3}
                 assert labels == calls[0][3:6]
-                response = {"items":[r["id"] for r in batch]}
+                response = ({"items":[batch[0]["id"]], "partialReason":"unconfirmed"}
+                            if unknown_at == "child" else {"items":[r["id"] for r in batch]})
             else:
                 assert len(calls) == 2 and labels == calls[0][6:]
                 # Both wire rows have all fields. Row 2 lacks a usable full correction.
@@ -943,10 +947,16 @@ def test_truncated_packet_checkpoints_valid_rows_and_bounds_missing_work(tmp_pat
                 time.sleep(.03)
         else:
             pytest.fail("partial recovery did not terminate")
-        assert len(calls) == 3
         report = w.call("report", taskId=task)
-        assert report["counts"] == {"clean":7, "failed":1}
         failed = [row for row in report["rows"] if row["kind"] == "failed"]
-        assert failed[0]["source_text"] == calls[0][-1] and "已经计费" in failed[0]["error_message"]
+        if unknown_at:
+            expected_calls, expected_clean = (1,3) if unknown_at == "root" else (2,4)
+            assert len(calls) == expected_calls
+            assert report["counts"] == {"clean":expected_clean, "failed":8-expected_clean}
+            assert all("回执未确认" in row["error_message"] for row in failed)
+        else:
+            assert len(calls) == 3
+            assert report["counts"] == {"clean":7, "failed":1}
+            assert failed[0]["source_text"] == calls[0][-1] and "已经计费" in failed[0]["error_message"]
     finally:
         w.close()

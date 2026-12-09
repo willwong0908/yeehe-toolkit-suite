@@ -13,7 +13,7 @@ const reviewPacket = {index:0,field:'items',partialReview:true}
 
 test('checkpointed translation only accepts unique complete rows and preserves the input IDs',async()=>{
   const first={id:'1',translation:'Save "], [" as…'}
-  for(const [flags,reason] of [[{finishReason:'length'},'truncated'],[{code:'ETIMEDOUT'},'timeout'],[{finishReason:'stream_interrupted'},'incomplete'],
+  for(const [flags,reason] of [[{finishReason:'length'},'truncated'],[{code:'ETIMEDOUT'},'unconfirmed'],[{finishReason:'stream_interrupted'},'unconfirmed'],
     [{billedPartial:true,finishReason:'length'},'settled']]){
     let calls=0
     const complete=[first,replies[1],replies[1],{id:4,translation:'other'},{id:3,translation:'   '}]
@@ -33,7 +33,7 @@ test('checkpointed translation rejects embedded examples and propagates unknown 
   }
   assert.deepEqual(await recoverBatch({batch:{...batch,partialTranslation:true},messages,format:unexpected,
     generate:async()=>{throw Object.assign(Error(),{finishReason:'stream_interrupted',modelReply:'The answer is…'})}}),
-    {items:[],partialReason:'incomplete'})
+    {items:[],partialReason:'unconfirmed'})
   for(const code of ['managed_model_pending','managed_model_duplicate']){
     const error=Object.assign(Error(),{code,name:'TimeoutError'})
     await assert.rejects(recoverBatch({batch:{...batch,partialTranslation:true},messages,format:unexpected,
@@ -80,7 +80,7 @@ test('partial review excludes duplicate IDs, honors settlement and leaves retrie
   assert.equal(result.partialReason,'settled')
   const timed=await recoverBatch({messages:reviewMessages,batch:reviewPacket,format:unexpected,
     generate:async()=>{throw new DOMException('deadline','TimeoutError')}})
-  assert.deepEqual(timed,{items:[],partialReason:'timeout'})
+  assert.deepEqual(timed,{items:[],partialReason:'unconfirmed'})
 })
 
 test('settlement survives a complete wire schema so downstream quality validation cannot rebill',async()=>{

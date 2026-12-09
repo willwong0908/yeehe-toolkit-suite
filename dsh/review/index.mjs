@@ -220,7 +220,7 @@ export function apply(ctx) {
       else if(error.finishReason==='length')reason='truncated'
       else if(error.code==='model_batch_incomplete')reason='incomplete'
       else if(error.code==='managed_service_unavailable')reason='unavailable'
-      else if(error.name==='TimeoutError' || error.code==='ETIMEDOUT')reason='timeout'
+      else if(error.name==='TimeoutError' || error.code==='ETIMEDOUT' || error.finishReason==='stream_interrupted')reason='unconfirmed'
       else if(typeof error.modelReply==='string')reason='invalid_json'
       await pool.call(project,'failExecution',{packetId:packet.packetId,reason})
       // A settled incomplete reply fails this packet only. The ledger is not

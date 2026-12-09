@@ -262,7 +262,7 @@ class AgentPackets:
         if not isinstance(content, dict) or not isinstance(content.get("items"), list):
             raise ValueError("必须为当前整批提交含 items 的 JSON 对象")
         if "partialReason" in content and (
-            not from_execution_model or content["partialReason"] not in ("truncated","incomplete","timeout","settled")
+            not from_execution_model or content["partialReason"] not in ("truncated","incomplete","timeout","settled","unconfirmed")
         ):
             raise ValueError("无效的部分批次回执")
         encoded = json.dumps(content, ensure_ascii=False)
@@ -287,7 +287,8 @@ class AgentPackets:
             "settled": "此批已经计费，未收到完整结果。",
             "incomplete": "模型回复不完整，恢复后仍有条目无法可靠对应。",
             "invalid_json": "模型回复无法解析为审校结果。",
-            "timeout": "等待模型回复超时。",
+            "timeout": "等待模型回复超时，回执未确认，未自动重发。",
+            "unconfirmed": "模型回执未确认，未自动重发。",
             "unavailable": "暂时无法连接公司模型网关。",
         }
         detail = reasons.get(reason) if isinstance(reason, str) else None

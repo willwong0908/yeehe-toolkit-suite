@@ -135,10 +135,11 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
       if (error?.billedPartial || error?.settled) rebillBlocked = true
       if (error?.finishReason === 'length') hitOutputLimit = true
       const timedOut = error.name === 'TimeoutError' || error.code === 'ETIMEDOUT'
-      if (timedOut) partialReason = 'timeout'
+      const receiptUnknown = timedOut || error.finishReason === 'stream_interrupted'
+      if (receiptUnknown && checkpointed) partialReason = 'unconfirmed'
       const parsed = error?.parsed
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        if (allowTM && Array.isArray(parsed.tm_queries) && !parsed.items) return parsed
+        if (allowTM && !receiptUnknown && Array.isArray(parsed.tm_queries) && !parsed.items) return parsed
         if (Array.isArray(parsed.items)) {
           collect(parsed, allowed)
           return
@@ -151,7 +152,7 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
           return
         }
       }
-      if (checkpointed && (hitOutputLimit || timedOut || error.finishReason === 'stream_interrupted')) return
+      if (checkpointed && (hitOutputLimit || receiptUnknown)) return
       if (checkpointed && rebillBlocked && !error.modelReply) return
       if (typeof error.modelReply !== 'string') throw error
       raw = error.modelReply
@@ -192,7 +193,7 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
   signal?.throwIfAborted()
   // Even a schema-complete result may fail the worker's tag or evidence
   // validation. Carry settlement across that last validation boundary.
-  if (checkpointed && (missing.size || rebillBlocked)) {
+  if (checkpointed && (missing.size || rebillBlocked || partialReason === 'unconfirmed')) {
     return {items:rows.map(row => accepted.get(batchIdKey(row.id))).filter(Boolean),
       ...(contextRequests.length && {context_requests:contextRequests}),
       partialReason:rebillBlocked ? 'settled' : hitOutputLimit ? 'truncated' : partialReason}

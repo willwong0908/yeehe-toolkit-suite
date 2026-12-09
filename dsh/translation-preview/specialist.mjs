@@ -188,7 +188,9 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
       delete draft.hold
       if(response.recovery)recovery=response.recovery
       const reason=response.partialReason||'incomplete'
-      if(incomplete&&(reason==='settled'||selection.provider==='yeehe-managed'))
+      if(incomplete&&['unconfirmed','timeout'].includes(reason))
+        draft.block={reason:'unconfirmed',turn:retry?.turn}
+      else if(incomplete&&(reason==='settled'||selection.provider==='yeehe-managed'))
         draft.block={reason:'settled',turn:retry?.turn}
       if(missing().length)persist()
       return reason

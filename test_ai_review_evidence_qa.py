@@ -120,6 +120,24 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(audit["status"], "failed")
             self.assertIn("回执未确认", audit["failure"])
 
+    def test_routed_evidence_does_not_retry_receipt_loss(self):
+        request = LLMRequest("qa", "candidate_review_batch", "", messages=[{"role":"system", "content":"review"}],
+                             metadata={"package":[self.items[0]]})
+        selector = {"item_id":"a", "kind":"search", "query":"Français", "reason":"核对上下文"}
+        for outcome in ("timeout", "partial", "watchdog"):
+            with self.subTest(outcome=outcome):
+                response = LLMResponse("qa", request.task_type, json.dumps({"items":[result("a")], "context_requests":[selector]}),
+                                       "fixture", "fixture", 1, 1, True)
+                returned = LLMResponse("qa", request.task_type, '{"items":[]}', "fixture", "fixture", 1, 1,
+                                       outcome == "partial", error_type="timeout",
+                                       response_metadata={"partial_reason":"unconfirmed"} if outcome == "partial" else {})
+                send = AsyncMock(side_effect=asyncio.TimeoutError()) if outcome == "watchdog" else AsyncMock(return_value=returned)
+                checked = asyncio.run(evidence.verify_response(request, response, index=self.index, send=send, config=self.config,
+                    parse=review._parse_json_object, validate=review._validate_response_items, stop_on_unknown_receipt=True))
+                self.assertEqual(send.await_count, 1)
+                self.assertTrue(checked.response_metadata["receipt_unconfirmed"])
+                self.assertIn("回执未确认", json.loads(checked.content)["items"][0]["_verification"]["failure"])
+
     def test_official_name_requires_matching_term_not_self_quote(self):
         selector={'item_id':'a','kind':'terms','query':'简体中文','reason':'简体中文是否是项目官方名称？',
                   'requires_project_term':True}

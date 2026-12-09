@@ -143,7 +143,7 @@ async def recover_review_rows(request, config, evidence_index, *, send, build_re
         try:
             response = await asyncio.wait_for(send_packet(call), timeout)
         except asyncio.TimeoutError:
-            reason = "unconfirmed" if detached else "timeout"
+            reason = "unconfirmed"
             response = LLMResponse(call.task_id, call.task_type, "", "", "", int(timeout*1000),
                                    1, False, FAILURES[reason], reason)
         reason = response.error_type
@@ -161,9 +161,19 @@ async def recover_review_rows(request, config, evidence_index, *, send, build_re
         received = {row["id"] for row in rows}
         missing = [item for item in package if item["id"] not in received]
         verification = collect_requests({"context_requests":questions}, package) if config.get("evidence_enabled") else {}
+        # A partial payload is not proof of settlement. Preserve rows that
+        # need no further calls, but do not dispatch evidence or sibling work.
         ready = [row for row in rows if row["id"] not in verification]
         if ready:
             save([by_id[row["id"]] for row in ready], ready)
+        if reason in {"unconfirmed", "timeout"}:
+            unresolved = [item["id"] for item in missing] + list(verification)
+            unresolved.extend(item["id"] for queued, _ in queue for item in queued.metadata["package"])
+            errors.update((id_, FAILURES["unconfirmed"]) for id_ in unresolved)
+            pressure |= bool(unresolved)
+            if unresolved:
+                log(f"第 {package_index} 包有 {len(unresolved)} 条待处理。{FAILURES['unconfirmed']}")
+            break
         if verification:
             pending = [row for row in rows if row["id"] in verification]
             selected = [by_id[row["id"]] for row in pending]
@@ -172,7 +182,7 @@ async def recover_review_rows(request, config, evidence_index, *, send, build_re
             checked = await verify_response(
                 evidence_call, response, index=evidence_index, send=send_packet, config=config,
                 parse=review._parse_json_object, validate=review._validate_response_items, log=log,
-                timeout_seconds=timeout, detached=detached,
+                timeout_seconds=timeout, detached=detached, stop_on_unknown_receipt=True,
             )
             confirmed = []
             for row in review._parse_json_object(checked.content)["items"]:
@@ -184,6 +194,12 @@ async def recover_review_rows(request, config, evidence_index, *, send, build_re
                     confirmed.append(row)
             if confirmed:
                 save([by_id[row["id"]] for row in confirmed], confirmed)
+            if checked.response_metadata.get("receipt_unconfirmed"):
+                unresolved = [item["id"] for item in missing]
+                unresolved.extend(item["id"] for queued, _ in queue for item in queued.metadata["package"])
+                errors.update((id_, FAILURES["unconfirmed"]) for id_ in unresolved)
+                pressure |= bool(unresolved)
+                break
 
         if not missing:
             continue
@@ -191,7 +207,7 @@ async def recover_review_rows(request, config, evidence_index, *, send, build_re
         pressure |= reason not in {"truncated", "incomplete", "settled", "invalid_json"}
         # A single item cannot be split. After accepting a valid prefix we may
         # still retry one missing singleton, since it is a smaller request.
-        if allow_split and len(package) > 1 and reason in {"truncated", "incomplete", "timeout", "invalid_json"}:
+        if allow_split and len(package) > 1 and reason in {"truncated", "incomplete", "invalid_json"}:
             half = (len(missing) + 1) // 2
             for start in range(0, len(missing), half):
                 queue.append((build_request(package_index, missing[start:start+half]), False))

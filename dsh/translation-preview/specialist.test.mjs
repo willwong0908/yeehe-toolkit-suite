@@ -160,6 +160,27 @@ test('translation checkpoints complete items, preserves destination coordinates 
   assert.equal(drafts.size,0)
 })
 
+test('an unconfirmed native translation keeps valid rows but needs explicit resume before filling holes',async()=>{
+  const {options,drafts}=recoveryJob()
+  const calls=[]
+  const run=(turn,explicitResume=false)=>translateBatch({...options,
+    selection:{provider:'yeehe-auto',model:'auto'},
+    retry:{...options.retry,turn,explicitResume},generate:async (_,messages)=>{
+      const ids=packetIds(messages)
+      calls.push(ids)
+      return calls.length===1?{partialReason:'unconfirmed',items:outputs([1,4])}:{items:outputs(ids)}
+    }})
+  const partial=await run('t1')
+  assert.equal(partial.reason,'unconfirmed')
+  assert.equal(partial.translated,2)
+  assert.deepEqual(Object.keys([...drafts.values()][0].translations),['1','4'])
+  assert.deepEqual(await run('t1',true),partial)
+  assert.deepEqual(await run('background'),partial)
+  assert.deepEqual(calls,[[1,2,3,4,5,6]])
+  assert.equal((await run('t2',true)).rows.length,6)
+  assert.deepEqual(calls,[[1,2,3,4,5,6],[2,3,5,6]])
+})
+
 test('a settled partial translation is available after restart, and only explicit user resume spends on holes',async()=>{
   const {options,completed}=recoveryJob()
   const calls=[]
