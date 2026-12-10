@@ -33,7 +33,15 @@ def language(value):
 
 def compatible(requested, declared):
     left, right = requested.casefold(), declared.casefold()
-    return not left or not right or left == right or left == right.split("-")[0] or right == left.split("-")[0]
+    if not left or not right or left == right or left == right.split("-")[0] or right == left.split("-")[0]:
+        return True
+    # CAT tools may label Chinese with a script rather than a region. Accept
+    # a script-only declaration without treating two explicit regions as equal.
+    script_locales = {
+        "zh-hans": {"zh-cn", "zh-sg", "zh-hans-cn", "zh-hans-sg"},
+        "zh-hant": {"zh-tw", "zh-hk", "zh-mo", "zh-hant-tw", "zh-hant-hk", "zh-hant-mo"},
+    }
+    return right in script_locales.get(left, ()) or left in script_locales.get(right, ())
 
 
 def layout(element, book):

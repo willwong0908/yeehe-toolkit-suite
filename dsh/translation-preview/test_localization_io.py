@@ -30,6 +30,22 @@ class LocalizationTest(unittest.TestCase):
         return run({"op": "export", "input": self.source, "output": self.output, "expectedHash": read["hash"],
                     "translations": translations, **kwargs})
 
+    def test_chinese_script_metadata_matches_only_compatible_locale(self):
+        units = '<trans-unit id="a"><source>Play</source></trans-unit>'
+        source = xliff1(units, target="zh-Hans").replace('source-language="zh-CN"', 'source-language="en"')
+        read = self.read(source, sourceLanguage="en", targetLanguage="zh-CN")
+        row, = read["segments"]
+        self.export(read, {row["id"]: "开始"}, sourceLanguage="en", targetLanguage="zh-CN")
+        out = etree.parse(str(self.output))
+        ns = "{" + NS1 + "}"
+        self.assertEqual(out.find(".//" + ns + "file").get("target-language"), "zh-Hans")
+        self.assertEqual(out.find(".//" + ns + "target").text, "开始")
+        for declared, selected in [("zh-Hans", "zh-TW"), ("zh-Hant", "zh-CN"), ("zh-HK", "zh-TW")]:
+            with self.subTest(declared=declared, selected=selected), self.assertRaisesRegex(ValueError, "目标语言"):
+                self.read(xliff1(units, target=declared), targetLanguage=selected)
+        traditional = self.read(xliff1(units, target="zh-Hant"), targetLanguage="zh-TW")
+        self.assertEqual(traditional["targetLanguage"], "zh-Hant")
+
     def test_memoq_12_native_codes_locks_and_modes(self):
         text = xliff1('''<trans-unit id="a" mq:status="NotStarted"><source>点<g id="1">这里</g><x id="2"/>！</source></trans-unit>
 <trans-unit id="b" mq:locked="locked"><source>锁定</source></trans-unit>
