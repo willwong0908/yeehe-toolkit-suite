@@ -596,7 +596,7 @@ window.__ModuleLoader__.load({
       return {current:()=>busy,subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn)},
         dispose(){life.abort();clearTimeout(retry);stop();listeners.clear()}}
     }
-    const emptyView={phase:'idle',tasks:[],files:[]}
+    const emptyView={phase:'idle',tasks:[],filesVersion:0}
     function sessionViews(ctx){
       const entries=new Map()
       return id=>{
@@ -609,19 +609,13 @@ window.__ModuleLoader__.load({
           return r.value
         }
         async function watch(signal){
-          let revision,filesVersion
+          let revision
           while(!signal.aborted){
             try{
               const v=await rpc('taskView',{revision},signal)
               if(signal.aborted)return
               if(v.revision!==revision){
-                revision=v.revision;snapshot={...v,files:snapshot.files}
-                for(const f of listeners)f()
-              }
-              if(filesVersion!==v.filesVersion){
-                const files=await rpc('deliveryFiles',{},signal)
-                if(signal.aborted)return
-                filesVersion=v.filesVersion;snapshot={...snapshot,files}
+                revision=v.revision;snapshot=v
                 for(const f of listeners)f()
               }
             }catch{if(!signal.aborted)await new Promise(done=>setTimeout(done,1500))}
@@ -686,28 +680,35 @@ window.__ModuleLoader__.load({
       const blank=React.useSyncExternalStore(fn=>list.subscribe(fn),()=>list.getSnapshot().byId[sessionId]?.blank!==false)
       return blank?null:h(Dock,{views,sessionId,key:sessionId})
     }
-    function ResultLinks({sessionId,turn,views,openFile}){
-      const source=views(sessionId),snapshot=React.useSyncExternalStore(source.subscribe,source.read)
-      const [error,setError]=React.useState('')
-      const files=snapshot.files.filter(f=>f.turn===turn.turn)
-      if(!files.length)return null
-      async function open(file){
-        setError('')
-        try{
-          if(file.seq==null){await openFile(file.path);return}
-          const url='api/present.open?'+new URLSearchParams({sessionId,seq:file.seq,index:file.idx})
-          const res=await fetch(url,{method:'POST'})
-          if(!res.ok)throw Error('暂时无法打开结果文件')
-        }catch(e){setError(e.message)}
+    // Background exports can arrive after DSH has finished rendering the turn.
+    // Subscribe the original file card to delivery receipts, keeping its preview and action menu.
+    function liveDeliveryCards(ctx,views){
+      const slot='conversation.chat.turnTail',wrapped=new Map()
+      function attach(){
+        for(const entry of ctx.slots.entries(slot)){
+          if(entry.locale!=='deliverables'||wrapped.has(entry))continue
+          const Native=entry.component
+          function LiveCards(props){
+            const view=views(props.sessionId)
+            React.useSyncExternalStore(view.subscribe,()=>view.read().filesVersion)
+            return h(Native,{...props})
+          }
+          wrapped.set(entry,{Native,LiveCards})
+          entry.component=LiveCards
+        }
       }
-      return h('div',{className:'yh-result-links'},...files.map(file=>h('button',{key:file.path,type:'button',onClick:()=>open(file)},file.path.split(/[\\/]/).pop())),
-        error&&h('span',{role:'alert'},error))
+      const stop=ctx.slots.subscribe(slot,attach)
+      attach()
+      return ()=>{
+        stop()
+        for(const [entry,{Native,LiveCards}] of wrapped)if(entry.component===LiveCards)entry.component=Native
+      }
     }
     function apply(ctx){
       const views=sessionViews(ctx)
       ctx.effect(()=>ctx.slots.registerFactory({name:'yeehe.mascot.dock',scope:'root'},props=>h(Dock,{...props,views})),'会话小鸟')
       ctx.slots.inject('conversation.session.header.actions',()=>ctx.slots.register({name:'conversation.session.header.actions',id:'yeehe-bird',inject:sessionId=>({sessionId,ctx,views})},GeneralDock))
-      ctx.slots.inject('conversation.chat.turnTail',()=>ctx.slots.register({name:'conversation.chat.turnTail',id:'yeehe-result-files',inject:sessionId=>({sessionId,views})},ResultLinks))
+      ctx.effect(()=>liveDeliveryCards(ctx,views),'会话结果文件')
 
       const busy=observeActivity(ctx)
       ctx.on('dispose',()=>busy.dispose())
@@ -726,7 +727,6 @@ window.__ModuleLoader__.load({
           .yh-task-line progress::-webkit-progress-value{background:#df5969;border-radius:3px;transition:width .18s}
           .yh-task-line progress:indeterminate{appearance:auto}
           @media(prefers-reduced-motion:reduce){.yh-task-line progress::-webkit-progress-value{transition:none}}
-          .yh-result-links button{display:block;margin-block:6px;background:none;border:0;cursor:pointer;color:var(--dsw-alias-label-link,LinkText);font:inherit;text-decoration:underline;text-align:start;overflow-wrap:anywhere}
           .yh-pet{display:block;width:56px;height:52px;cursor:pointer;-webkit-app-region:no-drag;background:url("${markURL}") center/contain no-repeat}
           .yh-pet[data-ready]{background:none}
           [data-sidebar-toggle] .yh-pet{width:24px;height:24px}
