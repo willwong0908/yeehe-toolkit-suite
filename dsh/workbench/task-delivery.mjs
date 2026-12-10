@@ -86,7 +86,10 @@ export function taskDelivery(ctx, project, title, sendNotice=notify, monitor, sa
   let last='', ended=false
   function append(type,data) {
     if(!session || !(turn>=1))return
-    try { return session.append(type,{turn,...data}) } catch(e) { ctx.logger.warn(e.message) }
+    try {
+      // A successful append need not return a receipt on every supported host.
+      return {seq:session.append(type,{turn,...data})?.seq}
+    } catch(e) { ctx.logger.warn(e.message) }
   }
   function update(stage,done,total,state='running') {
     if(ended)return
@@ -111,11 +114,18 @@ export function taskDelivery(ctx, project, title, sendNotice=notify, monitor, sa
     if(files.length!==expected.size){state='failed';stage='部分结果文件不可用'}
     if(files.length){
       const receipt=append('deliverables/presented',{callId:id,files})
+      let available=Boolean(receipt)
       if(turn>=1 && saveFiles){
         try {
-          saveFiles(project.sessionId,turn,files,receipt?.seq)
-          monitor?.delivered(project.sessionId)
+          // -1 marks a backup link only; native event sequence numbers are nonnegative.
+          saveFiles(project.sessionId,turn,files,receipt ? receipt.seq : -1)
+          available=true
         }catch(e){ctx.logger.warn('记录交付文件失败：'+e.message)}
+      }
+      if(available)monitor?.delivered(project.sessionId)
+      else{
+        if(state==='completed')state='partial'
+        stage='文件已导出，但未能添加到会话，请查看项目输出目录'
       }
     }
     update(stage,undefined,undefined,state)

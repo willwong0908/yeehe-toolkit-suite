@@ -55,3 +55,40 @@ test('background export belongs to its original turn and notifies once after the
   assert.ok(warnings.length)
   assert.match(notices.at(-1),/不可用/)
 })
+
+test('native card refresh is independent from history and backup links are used only on append failure',async t=>{
+  const temp=await mkdtempDisposable(join(tmpdir(),'yeehe-delivery-'))
+  t.after(()=>temp.remove())
+  const file=join(temp.path,'导出.xlsx')
+  await writeFile(file,'fixture')
+  for(const [native,history,version,expectedSeq] of [
+    ['ok','fail',1,undefined],
+    ['void','ok',1,undefined],
+    ['fail','ok',1,-1],
+    ['fail','fail',0,undefined],
+  ]){
+    const events=[],saved=[],notices=[]
+    const session={append:(type,row)=>{
+      if(native==='fail')throw Error('native fixture')
+      events.push([type,row])
+      if(native==='ok')return {seq:42}
+    }}
+    const ctx={agents:{get:()=>({session}),turnBoundaryOf:()=>({lastTurn:3})},
+      on(){},logger:{warn(){}}}
+    const monitor=taskMonitor(ctx)
+    const delivery=taskDelivery(ctx,{sessionId:'fixture',cwd:temp.path},'翻译',
+      notice=>notices.push(notice),monitor,(...args)=>{
+        if(history==='fail')throw Error('history fixture')
+        saved.push(args)
+      })
+    delivery.finish('已导出',[file])
+    delivery.finish('已导出',[file])
+    assert.equal((await monitor.read('fixture',null,new AbortController().signal)).filesVersion,version)
+    assert.equal(events.length,native==='fail'?0:1)
+    assert.equal(saved.length,history==='fail'?0:1)
+    if(saved.length)assert.equal(saved[0][3],expectedSeq)
+    assert.equal(notices.length,1)
+    if(version)assert.match(notices[0],/已导出$/)
+    else assert.match(notices[0],/未能添加到会话.*项目输出目录/)
+  }
+})

@@ -596,7 +596,7 @@ window.__ModuleLoader__.load({
       return {current:()=>busy,subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn)},
         dispose(){life.abort();clearTimeout(retry);stop();listeners.clear()}}
     }
-    const emptyView={phase:'idle',tasks:[],filesVersion:0}
+    const emptyView={phase:'idle',tasks:[],filesVersion:0,fallbackFiles:[]}
     function sessionViews(ctx){
       const entries=new Map()
       return id=>{
@@ -609,13 +609,20 @@ window.__ModuleLoader__.load({
           return r.value
         }
         async function watch(signal){
-          let revision
+          let revision,fallbackVersion
           while(!signal.aborted){
             try{
               const v=await rpc('taskView',{revision},signal)
               if(signal.aborted)return
               if(v.revision!==revision){
-                revision=v.revision;snapshot=v
+                revision=v.revision;snapshot={...v,fallbackFiles:snapshot.fallbackFiles}
+                for(const f of listeners)f()
+              }
+              if(fallbackVersion!==v.filesVersion){
+                const rows=await rpc('deliveryFiles',{},signal)
+                if(signal.aborted)return
+                fallbackVersion=v.filesVersion
+                snapshot={...snapshot,fallbackFiles:rows.filter(file=>file.seq===-1)}
                 for(const f of listeners)f()
               }
             }catch{if(!signal.aborted)await new Promise(done=>setTimeout(done,1500))}
@@ -704,11 +711,28 @@ window.__ModuleLoader__.load({
         for(const [entry,{Native,LiveCards}] of wrapped)if(entry.component===LiveCards)entry.component=Native
       }
     }
+    function FallbackLinks({sessionId,turn,views,openFile}){
+      const view=views(sessionId)
+      const files=React.useSyncExternalStore(view.subscribe,()=>view.read().fallbackFiles)
+      const [error,setError]=React.useState('')
+      const visible=files.filter(file=>file.turn===turn.turn)
+      if(!visible.length)return null
+      async function open(path){
+        setError('')
+        try{await openFile(path)}catch{setError('暂时无法打开结果文件，请查看项目输出目录。')}
+      }
+      return h('div',{className:'yh-result-links'},...visible.map(file=>h('button',{
+        key:file.path,type:'button',onClick:()=>open(file.path)
+      },file.path.split(/[\\/]/).pop())),error&&h('span',{role:'alert'},error))
+    }
     function apply(ctx){
       const views=sessionViews(ctx)
       ctx.effect(()=>ctx.slots.registerFactory({name:'yeehe.mascot.dock',scope:'root'},props=>h(Dock,{...props,views})),'会话小鸟')
       ctx.slots.inject('conversation.session.header.actions',()=>ctx.slots.register({name:'conversation.session.header.actions',id:'yeehe-bird',inject:sessionId=>({sessionId,ctx,views})},GeneralDock))
       ctx.effect(()=>liveDeliveryCards(ctx,views),'会话结果文件')
+      ctx.slots.inject('conversation.chat.turnTail',()=>ctx.slots.register({
+        name:'conversation.chat.turnTail',id:'yeehe-result-fallback',inject:sessionId=>({sessionId,views})
+      },FallbackLinks))
 
       const busy=observeActivity(ctx)
       ctx.on('dispose',()=>busy.dispose())
@@ -727,6 +751,7 @@ window.__ModuleLoader__.load({
           .yh-task-line progress::-webkit-progress-value{background:#df5969;border-radius:3px;transition:width .18s}
           .yh-task-line progress:indeterminate{appearance:auto}
           @media(prefers-reduced-motion:reduce){.yh-task-line progress::-webkit-progress-value{transition:none}}
+          .yh-result-links button{display:block;margin-block:6px;background:none;border:0;cursor:pointer;color:var(--dsw-alias-label-link,LinkText);font:inherit;text-decoration:underline;text-align:start;overflow-wrap:anywhere}
           .yh-pet{display:block;width:56px;height:52px;cursor:pointer;-webkit-app-region:no-drag;background:url("${markURL}") center/contain no-repeat}
           .yh-pet[data-ready]{background:none}
           [data-sidebar-toggle] .yh-pet{width:24px;height:24px}
