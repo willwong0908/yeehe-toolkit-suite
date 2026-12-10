@@ -8,6 +8,7 @@ import {companyAccount} from './company-account.mjs'
 import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.mjs'
 import {taskMonitor,taskDelivery} from './task-delivery.mjs'
 import {createActivity} from './activity.mjs'
+import {installOfficePreviewRetention} from './office-preview-retention.mjs'
 import {sidebarInstalls} from './sidebar-installs.mjs'
 import {installHelp} from './help.mjs'
 import {installIncidents} from './plugin-incidents.mjs'
@@ -23,6 +24,7 @@ export {getProject, requireProject}
 export const name = 'yeehe-workbench'
 export const inject = ['llm','settings','credentials','agents','tools','systemPrompt','sessionProjections','sessionQuery','approval','sandboxPolicy']
 export function apply(ctx) {
+  installOfficePreviewRetention(ctx)
   let receiveSlots
   ctx.inject(['profileContext','pluginManager'], scope => {
     const receive = sidebarInstalls(scope)
