@@ -163,11 +163,15 @@ def render_preset_limits(originals):
             raise ValueError("当前 DSH 预设的上下文配置与源码版本不匹配")
         marker = lines[0]
         indent = marker[:len(marker) - len(marker.lstrip())]
-        # Keep the vendor defaults for its two 1M-token official models.
+        # Match company Auto’s 8K output allowance; preserve small custom model defaults.
         config = """config:
   headroomTokens: 2048
   maxTokens: 2048
   modelPolicies:
+    - provider: yeehe-auto
+      model: auto
+      headroomTokens: 8192
+      maxTokens: 8192
     - provider: deepseek-official
       model: deepseek-flash
       headroomTokens: 65536
@@ -188,24 +192,26 @@ def prepare_desktop_profile(profile, program):
     reader = """const fs = require('node:fs'), p = require('node:path');
     const [modules, profile] = process.argv.slice(1);
     const presets = p.join(modules, 'dsh-web-app/presets');
-    const adapter = 'dsh-llm-pi-ai/lib/index.js';
-    const source = fs.readFileSync(p.join(modules, adapter));
+    const adapted = ['dsh-llm-pi-ai/lib/index.js', 'dsh-compaction-basic/lib/index.js'];
     const readMeta = file => JSON.parse(fs.readFileSync(p.join(p.dirname(file), '../package.json'), 'utf8'));
-    const vendor = readMeta(p.join(modules, adapter));
     const root = fs.realpathSync(profile);
-    for (const scope of ['node_modules', 'node_modules/@yeehe/node_modules']) {
-      const file = p.join(profile, scope, '@deepseek-ai', adapter);
-      if (!fs.existsSync(file)) continue;
-      const relative = p.relative(root, fs.realpathSync(file));
-      if (relative.startsWith('..' + p.sep) || p.isAbsolute(relative)) continue;
-      if (fs.readFileSync(file).equals(source)) continue;
-      const installed = readMeta(file);
-      if (installed.name !== vendor.name || installed.version !== vendor.version) continue;
-      const tmp = file + '.' + require('node:crypto').randomUUID() + '.tmp';
-      try {
-        fs.writeFileSync(tmp, source, {flag:'wx'});
-        fs.renameSync(tmp, file);
-      } finally { fs.rmSync(tmp, {force:true}); }
+    for (const module of adapted) {
+      const source = fs.readFileSync(p.join(modules, module));
+      const vendor = readMeta(p.join(modules, module));
+      for (const scope of ['node_modules', 'node_modules/@yeehe/node_modules']) {
+        const file = p.join(profile, scope, '@deepseek-ai', module);
+        if (!fs.existsSync(file)) continue;
+        const relative = p.relative(root, fs.realpathSync(file));
+        if (relative.startsWith('..' + p.sep) || p.isAbsolute(relative)) continue;
+        if (fs.readFileSync(file).equals(source)) continue;
+        const installed = readMeta(file);
+        if (installed.name !== vendor.name || installed.version !== vendor.version) continue;
+        const tmp = file + '.' + require('node:crypto').randomUUID() + '.tmp';
+        try {
+          fs.writeFileSync(tmp, source, {flag:'wx'});
+          fs.renameSync(tmp, file);
+        } finally { fs.rmSync(tmp, {force:true}); }
+      }
     }
     console.log(JSON.stringify(fs.readdirSync(presets).filter(f=>f.endsWith('.patch.yml')).sort()
         .map(f=>fs.readFileSync(p.join(presets,f),'utf8'))));"""
