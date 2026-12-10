@@ -43,14 +43,14 @@ test('registered tools use the project directory, accept scope revisions and exp
   const oldLocal = process.env.LOCALAPPDATA
   process.env.LOCALAPPDATA = join(root, 'data')
   t.after(() => { if (oldLocal === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = oldLocal })
-  const registered = new Map(), questions = []
+  const registered = new Map(), questions = [], progress=[]
   let accept = false, sessionEvent, cleanup
   const ctx = {
     effect() {}, on(event,fn) {if(event==='session/event')sessionEvent=fn;if(event==='dispose')cleanup=fn}, inject() {},
     tools:{register(tool) { registered.set(tool.name, tool) }},
     skills:{registerProvider() {}},
     sandboxPolicy:{resolve:() => ({mode:'workspace-write'})},
-    yeeheWorkbench:{requireKey:async()=>{},requireProject:async () => ({cwd}), recordTask() {}, legacyRoute:route=>legacyRoute(ctx,route),
+    yeeheWorkbench:{taskDelivery:()=>({update:(...args)=>progress.push(args),finish(){}}),requireKey:async()=>{},requireProject:async () => ({cwd}), recordTask() {}, legacyRoute:route=>legacyRoute(ctx,route),
       projectModel:async (id,module) => {
         assert.equal(id,'offline-test')
         assert.equal(module,'preprocess')
@@ -98,6 +98,7 @@ test('registered tools use the project directory, accept scope revisions and exp
   assert.match(questions.at(-1), /导出前自动复核已提取术语/)
   assert.equal(report.review.checked, 0)
   assert.equal(report.review.planned, 1)
+  assert.ok(progress.some(([stage,done,total])=>stage==='正在复核交付内容'&&done===0&&total===1))
   assert.ok(registered.has('yeehe_preprocess_review_step'))
   assert.equal((await run('finish', task)).outputFile, undefined)
   await assert.rejects(access(join(cwd, '译禾输出')))

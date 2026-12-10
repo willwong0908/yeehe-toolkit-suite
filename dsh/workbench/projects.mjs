@@ -19,6 +19,7 @@ function database() {
       session_id TEXT PRIMARY KEY, module TEXT NOT NULL, name TEXT NOT NULL, cwd TEXT NOT NULL,
       group_id TEXT UNIQUE, resources TEXT NOT NULL DEFAULT '{}', mode TEXT NOT NULL,
       updated INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS deliveries(session_id TEXT NOT NULL, turn INTEGER NOT NULL, path TEXT NOT NULL, seq INTEGER, idx INTEGER NOT NULL, PRIMARY KEY(session_id,turn,path));
     CREATE TABLE IF NOT EXISTS deleting(session_id TEXT PRIMARY KEY,owner INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS module_models(module TEXT PRIMARY KEY, selection TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS execution_defaults(module TEXT PRIMARY KEY, selection TEXT NOT NULL);
@@ -52,6 +53,17 @@ function guard(db, id, module) {
   return value
 }
 export function getProject(id) { return withDatabase(db => project(db,id)) }
+export function saveDelivery(sessionId,turn,files,seq) {
+  withDatabase(db=>{
+    db.exec('BEGIN IMMEDIATE')
+    const insert=db.prepare('INSERT OR REPLACE INTO deliveries VALUES(?,?,?,?,?)')
+    files.forEach((file,index)=>insert.run(sessionId,turn,file.path,seq??null,index))
+    db.exec('COMMIT')
+  })
+}
+export function deliveryFiles(sessionId) {
+  return withDatabase(db=>db.prepare('SELECT turn,path,seq,idx FROM deliveries WHERE session_id=? ORDER BY turn,idx').all(sessionId))
+}
 export function moduleModel(module) {
   return withDatabase(db => {
     const row=db.prepare('SELECT selection FROM module_models WHERE module=?').get(module)
@@ -96,6 +108,7 @@ export function endRemoval(id,complete) {
     db.exec('BEGIN IMMEDIATE')
     if(!db.prepare('SELECT 1 FROM deleting WHERE session_id=? AND owner=?').get(id,process.pid))throw Error('项目删除锁已经改变。')
     if(complete){
+      db.prepare('DELETE FROM deliveries WHERE session_id=?').run(id)
       db.prepare('DELETE FROM tasks WHERE session_id=?').run(id)
       db.prepare('DELETE FROM projects WHERE session_id=?').run(id)
     }

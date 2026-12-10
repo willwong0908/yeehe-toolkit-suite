@@ -672,6 +672,8 @@ class ReviewProject:
             active_tasks = [dict(r) for r in rows]
             result = self.engine.next({t["id"] for t in active_tasks}, a.get("inFlight", ()))
             result["runId"] = run_id
+            result["progress"] = {"done":sum(t["completed_count"] for t in active_tasks),
+                                  "total":sum(t["total_count"] for t in active_tasks)}
             if result["state"] == "waiting":
                 result["tasks"] = active_tasks
             elif result.get("route"):

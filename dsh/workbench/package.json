@@ -13,6 +13,7 @@
   "files": [
     "index.mjs",
     "activity.mjs",
+    "task-delivery.mjs",
     "help.mjs",
     "sidebar-installs.mjs",
     "plugin-repair.mjs",

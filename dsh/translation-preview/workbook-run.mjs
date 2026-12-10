@@ -16,6 +16,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
   const src = languages.sourceLanguages.filter(v => !automatic(v)).map(languageCode)
   const dst = languages.targetLanguages.filter(v => !automatic(v)).map(languageCode)
   if (!dst.length) return {state:'needs_mapping',reason:'请先确定目标语种，再使用整表翻译。'}
+  progress('正在读取工作表')
   const sheets = await timed('scanMs', scan)
   const directions = new Map()
   const warnings = new Set()
@@ -84,7 +85,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
   const coordinates = batches.flatMap(batch=>batch.rows.map(({sheet,excelRow,targetCol})=>({sheet,excelRow,targetCol})))
   checkpoint?.plan(batches,coordinates)
   let cursor = 0, finished = 0, failure
-  progress('已定位 ' + count + ' 个待译单元格')
+  progress('正在翻译',0,count)
   async function worker() {
     while (!failure && cursor < batches.length) {
       const i = cursor++, {sourceLanguage,targetLanguage,rows} = batches[i]
@@ -94,7 +95,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
         if(saved){
           ids[i]=saved
           finished+=rows.length
-          progress('已翻译 ' + finished + '/' + count)
+          progress('正在翻译',finished,count)
           continue
         }
         let evidence
@@ -109,7 +110,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
         if(batch.state==='incomplete'){
           finished+=batch.translated
           incompleteBatches.push({batch:i+1,remaining:batch.remaining,reason:batch.reason})
-          progress('已翻译 ' + finished + '/' + count)
+          progress('正在翻译',finished,count)
           continue
         }
         if(!batch.generationId)throw Error('翻译批次没有可交付的译文编号。')
@@ -117,7 +118,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
         ids[i] = batch.generationId
         checkpoint?.save(i,batch.generationId)
         finished += rows.length
-        progress('已翻译 ' + finished + '/' + count)
+        progress('正在翻译',finished,count)
       } catch (e) { failure ??= e }
     }
   }
@@ -127,6 +128,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
   if(incompleteBatches.length)return {state:'incomplete',translated:finished,remaining:count-finished,batches:batches.length,
     incompleteBatches:incompleteBatches.sort((a,b)=>a.batch-b.batch),warnings:[...warnings],
     timings:{...timings,elapsedMs:Math.round(performance.now()-start)}}
+  progress('正在写入译文')
   const receipt = await timed('exportMs', () => deliver(ids,coordinates))
   if(!receipt.written)throw Error('本次写入 0 个待译单元格，不能作为已完成的翻译交付。')
   if(receipt.written+(receipt.preserved?.length||0)!==count)throw Error('导出覆盖不全，不能交付整表。')

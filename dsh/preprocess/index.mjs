@@ -145,7 +145,17 @@ function invokeBackend(op, args, sessionId, workspace, signal, identity, attachm
 }
 
 function historyTracking(ctx) {
-  const known = new Map(), timers = new Map()
+  const known = new Map(), timers = new Map(), deliveries = new Map()
+  function startDelivery(sessionId,workspace,id) {
+    const key=sessionId+'/'+id
+    if(known.get(key)?.startsWith('completed/'))return
+    if(!deliveries.has(key)){
+      const project=ctx.yeeheWorkbench.getProject?.(sessionId) || {sessionId,cwd:workspace,name:'文件预处理'}
+      const delivery=ctx.yeeheWorkbench.taskDelivery?.(project,'文件预处理')
+      if(delivery)deliveries.set(key,delivery)
+    }
+    return deliveries.get(key)
+  }
   const running = new Map(), launching = new Set()
   const abort = new AbortController()
   ctx.on('dispose',()=>{abort.abort();for(const timer of timers.values())clearTimeout(timer)})
@@ -154,6 +164,12 @@ function historyTracking(ctx) {
     const stopped=event.type==='turn/end'&&['aborted','cancelled','canceled','interrupted'].includes(event.data.reason?.kind)
     const readOnly=event.type==='sandbox/mode'&&ctx.sandboxPolicy.resolve({session}).mode==='read-only'
     if(!stopped&&!readOnly&&event.type!=='model/selection')return
+    for(const [key,delivery] of deliveries){
+      if(key.startsWith(session.id+'/')&&!key.startsWith(session.id+'/classic-')){
+        delivery.finish('已暂停',[],'stopped')
+        deliveries.delete(key)
+      }
+    }
     for(const launch of launching)if(launch.sessionId===session.id)launch.cancelled=true
     const job=running.get(session.id)
     if(job)await runBackend('classic_stop',{job:job.id},session.id,job.workspace,abort.signal)
@@ -161,10 +177,25 @@ function historyTracking(ctx) {
   function record(sessionId,workspace,item) {
     const classic=Boolean(item.job)
     const rawId=item.job || item.taskId
+    const key=sessionId+'/'+(classic?'classic-'+rawId:rawId)
+    const delivery=deliveries.get(key)
+    if(delivery){
+      if(['finished','failed','stopped'].includes(item.status)){
+        const done=item.status==='finished'
+        delivery.finish(done?'提取结果已导出':item.status==='failed'?'提取失败':'已停止',
+          done?[item.outputFile]:[],done?'completed':item.status==='failed'?'failed':'stopped')
+        deliveries.delete(key)
+      }else if(item.status==='reviewing'){
+        delivery.update('正在复核交付内容',item.review?.checked,item.review?.planned)
+      }else if(classic){
+        delivery.update(item.message||'正在批量提取',item.progress,item.total)
+      }else if(Number.isInteger(item.offset)){
+        delivery.update('正在提取',item.offset,item.total)
+      }
+    }
     const status=({confirmed:'pending',reviewing:'running',running:'running',finished:'completed',failed:'failed',stopped:'interrupted'})[item.status]
     if (!rawId || !status) return
     const id=classic?'classic-'+rawId:rawId
-    const key=sessionId+'/'+id
     const title=(classic?'批量提取':'术语提取')+(item.file?' · '+item.file:'')
     const signature=status+'/'+title
     if(known.get(key)!==signature){
@@ -203,8 +234,13 @@ function historyTracking(ctx) {
     signal?.throwIfAborted()
     const launch=starting?{sessionId,cancelled:false}:null
     if(launch)launching.add(launch)
+    const interactive=['confirm','batch','advance','commit','finish','review_step'].includes(op)&&args.taskId
+    const delivery=interactive?startDelivery(sessionId,workspace,args.taskId):null
+    if(op==='confirm')delivery?.update('正在准备提取')
+    if(op==='finish')delivery?.update('正在整理提取结果')
     try{
       const value=await runBackend(op,args,sessionId,workspace,launch?undefined:signal,identity,attachments)
+      if(starting&&value.job)startDelivery(sessionId,workspace,'classic-'+value.job)
       for(const item of (op==='history'?value.items:[value]))record(sessionId,workspace,item)
       if(launch && value.status==='running' && (signal?.aborted||launch.cancelled)){
         const result=await runBackend('classic_stop',{job:value.job},sessionId,workspace)
@@ -212,6 +248,12 @@ function historyTracking(ctx) {
         return result
       }
       return value
+    }catch(error){
+      if(delivery){
+        delivery.finish(signal?.aborted?'已停止':'本批未完成',[],'stopped')
+        deliveries.delete(sessionId+'/'+args.taskId)
+      }
+      throw error
     }finally{if(launch)launching.delete(launch)}
   }
 }

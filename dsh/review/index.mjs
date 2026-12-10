@@ -257,18 +257,35 @@ export function apply(ctx) {
       let result
       try{result=await driver.poll(sessionId,runId,async runSignal=>{
         runSignal.throwIfAborted()
-        const response=await pool.call(project,op,args,model)
-        const finished=await advanceReview(response,{
-          signal:runSignal,runId,next:(runId,inFlight)=>pool.call(project,'next',{runId,inFlight}),
-          judge:(packet,signal)=>judgePacket(project,packet,signal)
-        })
-        runSignal.throwIfAborted()
-        if(finished.tasks)publish(sessionId,finished.tasks)
-        if(finished.state==='finished'){
-          const summary=await pool.call(project,'finishSummary',{runId,exportFiles:args.exportFiles===true})
-          return {state:'finished',runId,reports:summary.reports,tasks:finished.tasks}
+        const delivery=ctx.yeeheWorkbench.taskDelivery?.(project,'AI 审校')
+        const track=value=>{
+          delivery?.update('正在审校',value.progress?.done,value.progress?.total)
+          return value
         }
-        return finished
+        try {
+          const response=track(await pool.call(project,op,args,model))
+          const finished=await advanceReview(response,{
+            signal:runSignal,runId,next:async(runId,inFlight)=>track(await pool.call(project,'next',{runId,inFlight})),
+            judge:(packet,signal)=>judgePacket(project,packet,signal)
+          })
+          runSignal.throwIfAborted()
+          if(finished.tasks)publish(sessionId,finished.tasks)
+          if(finished.state==='finished'){
+            delivery?.update(args.exportFiles?'正在导出报告':'正在汇总结果')
+            const summary=await pool.call(project,'finishSummary',{runId,exportFiles:args.exportFiles===true})
+            const failed=summary.reports.reduce((sum,row)=>sum+(row.counts.failed||0),0)
+            const exportError=summary.reports.some(row=>row.exportError)
+            const files=summary.reports.map(row=>row.outputFile).filter(Boolean)
+            delivery?.finish(exportError?'报告导出异常':failed?'已结束，'+failed+' 条请求失败':files.length?'报告已导出':'审校已完成',
+              files,exportError||failed?'partial':'completed')
+            return {state:'finished',runId,reports:summary.reports,tasks:finished.tasks}
+          }
+          delivery?.finish(finished.state==='packet'?'等待提交判定':'本轮已结束',[],'stopped')
+          return finished
+        } catch(error) {
+          delivery?.finish(runSignal.aborted?'已中止':'审校失败',[],runSignal.aborted?'stopped':'failed')
+          throw error
+        }
       },pending=>registerBackground(project,runId,pending,turn)).catch(async error=>{
         if(driver.current(sessionId)===runId)await interrupt(project,runId,{block:false})
         throw error
@@ -280,6 +297,7 @@ export function apply(ctx) {
       return result
     }
     const response = await pool.call(project,op,args,model)
+    if(op==='export'&&response.outputFile)ctx.yeeheWorkbench.taskDelivery?.(project,'AI 审校')?.finish('报告已导出',[response.outputFile])
     if (response.tasks) publish(sessionId,response.tasks)
     if(op==='start'&&args.mode==='agent'){
       driver.bind(sessionId,args.runId)

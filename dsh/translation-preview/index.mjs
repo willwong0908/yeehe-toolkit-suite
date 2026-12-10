@@ -549,6 +549,7 @@ export function apply(ctx) {
     const call=(tool,input)=>{signal.throwIfAborted();return handlers.get('yeehe_translation_'+tool)(id,input,dispatch)}
     const run={session:id,turn,fileKey,jobId:null,receipt:null}
     const jobId=ctx.jobs.start({owner:id,kind:'translation',label:'翻译 '+ref.name,toolCall:{callId:exec.callId,rootCallId:exec.rootCallId},run:job=>{
+      const delivery=ctx.yeeheWorkbench.taskDelivery?.(scope(id),'翻译 '+ref.name)
       const work=async()=>{
         // No dedicated execution model still uses the chat model for the workbook.
         // A direct batch call without this route follows the chat and translates in the conversation.
@@ -579,7 +580,10 @@ export function apply(ctx) {
             store(db=>db.prepare('INSERT OR REPLACE INTO workbook_batches VALUES(?,?,?,?)').run(id,progress.id,index,batch))
           }
         }
-        const receipt=await runWorkbook({selected,languages,languageCode,options,signal,checkpoint,progress:line=>job.updateProgress(line),
+        const receipt=await runWorkbook({selected,languages,languageCode,options,signal,checkpoint,progress:(stage,done,total)=>{
+          job.updateProgress(total?stage+' '+done+'/'+total:stage)
+          delivery?.update(stage,done,total)
+        },
           scan:()=>tableData(ref,{scope:languages,columnHints,mappedSheets:Object.values(columnHints||{}).some(h=>h.targets),bulk:true,sheet:options.sheet,firstRow:options.firstRow,lastRow:options.lastRow},signal),
           lookup:(texts,source,target)=>call('references',{texts,source,target}),
           generate:(batch,batchNo)=>handlers.get('yeehe_translation_batch')(id,{...batch,fileId:ref.attachmentId},
@@ -594,12 +598,16 @@ export function apply(ctx) {
       }
       const done=work().then(receipt=>{
         run.receipt=receipt
+        if(receipt.state==='completed')delivery?.finish('已写入 '+receipt.written+' 条译文',[receipt.file])
+        else if(receipt.state==='incomplete')delivery?.finish('已保存 '+receipt.translated+' 条，剩余 '+receipt.remaining+' 条',[],'partial')
+        else delivery?.finish(receipt.reason||'没有待译内容',[],'stopped')
         if(receipt.state==='incomplete'){
           const detail='译文已保存 '+receipt.translated+' 条，剩余 '+receipt.remaining+' 条待续译。用户确认继续后按原任务续跑。'
           return {status:'failed',detail,result:JSON.stringify(receipt)}
         }
         return {status:'completed',result:JSON.stringify(receipt)}
       },error=>{
+        delivery?.finish(signal.aborted?'已停止':'翻译失败',[],signal.aborted?'stopped':'failed')
         const hold=error.code==='managed_model_pending'||error.code==='managed_model_duplicate'
         const upstream=error.gatewayRejected&&['managed_upstream_credentials','managed_upstream_quota'].includes(error.code)
         const advice=hold?' 请先核对网关回执，沿用原任务编号。':upstream?' 修复上游配置后用原任务续跑。':''
@@ -734,6 +742,7 @@ export function apply(ctx) {
       if(samples.length)store(db=>queueDrafts(db,id,task,samples,Date.now(),db=>
         !!db.prepare("SELECT 1 FROM previews WHERE id=? AND json_extract(data,'$.state.guide.autoOptimize')=1").get(id)))
     }
+    if(!exec.snapshot && receipt.written)ctx.yeeheWorkbench.taskDelivery?.(scope(id),'AI 翻译')?.finish('译文已导出',[output])
     return {file:output,...receipt}
   })
   register('yeehe_translation_learn_style','先读取 context，对照手写及已学风格的语向、场景、例外。已覆盖的长期偏好传 reuseId；新增偏好才写入。quote 须逐字引用本轮明确的长期要求，冲突请询问用户。',{

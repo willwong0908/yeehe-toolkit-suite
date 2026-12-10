@@ -21,10 +21,11 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   const ref={name:'demo.csv',attachmentId:'sha256:'+'a'.repeat(64)}
   writeFileSync(join(dir,ref.name),'中文,英语\n打开,Open\n')
   let stream, endpoint, service, sessionEvent, mode='workspace-write'
+  const updates=[],deliveries=[]
   const modelRequests=[]
   let holdModel,partialReply
   const jobs=new Map()
-  apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
+  apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{taskDelivery:()=>({update:(...args)=>updates.push(args),finish:(...args)=>deliveries.push(args)}),getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
     executionJson:async (_route,_id,messages)=>{
       const request=JSON.parse(messages.at(-1).content)
       modelRequests.push(request)
@@ -125,7 +126,10 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   const completed=await inProgress
   assert.equal(completed.state,'completed',JSON.stringify(completed))
   assert.equal(completed.written,210)
+  assert.ok(updates.some(([stage,count,total])=>stage==='正在翻译'&&count>0&&total>=count))
+  assert.equal(deliveries.filter(([,files])=>files?.includes(completed.file)).length,1)
   assert.equal((await workbook({resume:true})).file,completed.file)
+  assert.equal(deliveries.filter(([,files])=>files?.includes(completed.file)).length,1)
   execFileSync(python,['-c',[
     'from openpyxl import load_workbook','import sys','s=load_workbook(sys.argv[1]).active',
     'assert all(s.cell(i,3).value=="Open" and s.cell(i,4).value is None for i in range(2,212))',

@@ -355,7 +355,7 @@ window.__ModuleLoader__.load({
       const factory=useRef(renderFactorySlot);
       factory.current=renderFactorySlot;
       const views=React.useMemo(()=>function ProjectTranscript({renderSlot}) {
-        return h(React.Fragment,null,blank&&h(React.Fragment,null,factory.current("yeehe.mascot.flight",{}),h("h1",{className:"yt-question"},"要翻译哪些文本？")),renderSlot("conversation.session",{view:"chat"}),
+        return h(React.Fragment,null,blank&&h(React.Fragment,null,factory.current("yeehe.mascot.flight",{sessionId}),h("h1",{className:"yt-question"},"要翻译哪些文本？")),renderSlot("conversation.session",{view:"chat"}),
           factory.current("yeehe.translation-preview.activity",{}));
       },[sessionId,blank]);
       useEffect(()=>{
@@ -365,6 +365,7 @@ window.__ModuleLoader__.load({
       },[sessionId]);
       return h(React.Fragment,null,h("main",{className:"yt-main","aria-label":"AI 翻译对话"},
         h("header",{className:"yt-crumb"},h("span",null,"AI 翻译"),h("span",{"aria-hidden":true},"/"),h("strong",null,project.name)),
+        !blank&&renderFactorySlot("yeehe.mascot.dock",{sessionId}),
         renderFactorySlot("conversation.content",{variant:"embedded",phase:blank?"hero":"active",hero:false},{slots:{views}})),
         guide&&h("aside",{className:"yt-guide-editor","data-ytp-guide-aside":"","aria-label":"编辑风格指南"},
           renderFactorySlot("yeehe.translation-preview.guide-editor",{example:guide.example,close:()=>setGuide(null)})));
@@ -382,11 +383,11 @@ window.__ModuleLoader__.load({
       const groupControls=React.useMemo(()=>group?{project,rpc:features(api,project).rpc}:null,[api,group,project.sessionId]);
       const views=React.useMemo(()=>({renderSlot})=>h(React.Fragment,null,
         blank&&(group?h("p",{className:"yt-group-hint"},"拖入文件可直接发到群里，也可以在这里描述要创建的表格或文档。"):
-          h(React.Fragment,null,factory.current("yeehe.mascot.flight",{}),h("h1",{className:"yt-question"},project.module==="review"?"要审校哪些文本？":"要预处理哪些文件？"))),
+          h(React.Fragment,null,factory.current("yeehe.mascot.flight",{sessionId}),h("h1",{className:"yt-question"},project.module==="review"?"要审校哪些文本？":"要预处理哪些文件？"))),
         // DSH binds the composer draft to this session even while its transcript is empty.
         renderSlot("conversation.session",{view:"chat"}),
         group&&factory.current("yeehe.feishu.activity",groupControls)),[project.module,blank,group,groupControls]);
-      return renderFactorySlot("conversation.content",{variant:"embedded",phase:blank?"hero":"active",hero:false},{slots:{views}});
+      return h(React.Fragment,null,!blank&&renderFactorySlot("yeehe.mascot.dock",{sessionId}),renderFactorySlot("conversation.content",{variant:"embedded",phase:blank?"hero":"active",hero:false},{slots:{views}}));
     }
     function registerGroupTemplates(ctx,api){
       const templates=[

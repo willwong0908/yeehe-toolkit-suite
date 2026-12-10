@@ -1,4 +1,4 @@
-import {getProject, requireProject, projectAction, beginRemoval, endRemoval, saveExecutionModel} from './projects.mjs'
+import {saveDelivery,deliveryFiles,getProject, requireProject, projectAction, beginRemoval, endRemoval, saveExecutionModel} from './projects.mjs'
 import {batchTracing,batchFailureReason} from './batch-trace.mjs'
 import {recoverBatch} from './batch-recovery.mjs'
 import {requestExecutionJson,validateExecutionSelection} from './execution-model.mjs'
@@ -6,6 +6,7 @@ import {createManagedModels,gatewayHoldCodes,managedProvider,gatewayRequest,mana
 import {legacyRoute} from './legacy-route.mjs'
 import {companyAccount} from './company-account.mjs'
 import {installModelScopes,pinProjectModel,projectModel} from './scoped-models.mjs'
+import {taskMonitor,taskDelivery} from './task-delivery.mjs'
 import {createActivity} from './activity.mjs'
 import {sidebarInstalls} from './sidebar-installs.mjs'
 import {installHelp} from './help.mjs'
@@ -35,6 +36,7 @@ export function apply(ctx) {
   registerHelp('产品建议', '在通用对话或项目对话中直接说出希望小助手怎么改。',
     '例如「希望审校报告支持按问题类型排序」。小助手将功能名称和建议摘要提交到维护团队的反馈清单。发送前会显示飞书反馈表和实际摘要，确认后才提交，与会话审批模式无关。在对话中查看反馈记录编号。', {inGeneralChat:true})
   ctx.inject(['sandboxPolicy','approval'],installPluginRepair)
+  const monitor=taskMonitor(ctx)
   const activity=createActivity()
   ctx.on('dispose',activity.dispose)
   installPreviewModel(ctx)
@@ -132,6 +134,7 @@ export function apply(ctx) {
       if(selection.provider==='yeehe-auto')route.accountId=(await auth()).accountId
       return route
     },
+    taskDelivery:(project,title)=>taskDelivery(ctx,project,title,undefined,monitor,saveDelivery),
     isTaskRunning:()=>activity.running, onTaskActivity:activity.subscribe,
     duringTask:activity.during, recordTask(sessionId,module,task) {
     const result=projectAction('record',{...task,sessionId,module})
@@ -149,6 +152,8 @@ export function apply(ctx) {
         try {
           const {op,...args} = msg.payload
           if(op==='sidebarSlots') { if (!receiveSlots) throw Error('插件服务尚未就绪'); await receiveSlots(args); return reply({ok:true,value:true}) }
+          if(op==='taskView' && typeof args.sessionId==='string')
+            return reply({ok:true,value:await monitor.read(args.sessionId,args.revision,request.signal)})
           if(op==='activity')return reply({ok:true,value:await activity.read(args.revision,request.signal)})
           if (op === 'translationPreview') return reply({ok:true,value:previewProject()})
           if (op === 'translationPreviewProjects') return reply({ok:true,value:previewProjects()})
@@ -163,6 +168,7 @@ export function apply(ctx) {
               ...(account.configured?{}:{projectSessionIds:projects.map(p=>p.sessionId)})}})
           }
           await requireAccount()
+          if(op==='deliveryFiles')return reply({ok:true,value:deliveryFiles(args.sessionId)})
           if(op==='managedModels')return reply({ok:true,value:await managed.list(modelPurpose(requireProject(args.sessionId,args.module).module))})
           if(op==='setExecutionModel'){
             const projectModule=requireProject(args.sessionId,args.module).module

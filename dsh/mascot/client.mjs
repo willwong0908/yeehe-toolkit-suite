@@ -410,8 +410,21 @@ window.__ModuleLoader__.load({
         h('span',{className:'yh-guide-title'},'我能做什么？'),
         bank(topics.slice(0,4),'left'),bank(topics.slice(4),'right'))
     }
-    function Flight({home=false,onPick}){
+    let departing=null
+    function Flight({home=false,onPick,sessionId}){
+
       const root=useRef(null)
+      React.useLayoutEffect(()=>{
+        const el=root.current.querySelector('[data-flight-sprite]')
+        let position
+        function capture(){
+          const r=el.getBoundingClientRect()
+          if(r.width&&r.height)position={x:r.left+r.width*.5,y:r.top+r.height*.56,size:r.width*.32}
+        }
+        capture()
+        const resize=new ResizeObserver(capture);resize.observe(el)
+        return ()=>{capture();resize.disconnect();if(position)departing={...position,sessionId,time:performance.now()}}
+      },[sessionId])
       useEffect(()=>mountFlight(root.current),[])
       return h('span',{ref:root,className:'yh-flight','data-yh-flight':home?'home':'project'},
         h('canvas',{'data-flight-ground':'',width:260,height:120,'aria-hidden':true}),
@@ -583,7 +596,119 @@ window.__ModuleLoader__.load({
       return {current:()=>busy,subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn)},
         dispose(){life.abort();clearTimeout(retry);stop();listeners.clear()}}
     }
+    const emptyView={phase:'idle',tasks:[],files:[]}
+    function sessionViews(ctx){
+      const entries=new Map()
+      return id=>{
+        if(entries.has(id))return entries.get(id)
+        let snapshot=emptyView,life
+        const listeners=new Set()
+        const rpc=async(op,args,signal)=>{
+          const r=await ctx.connection.rpc.call('/api','yeehe/workbench',{op,sessionId:id,...args},signal)
+          if(!r.ok)throw Error(r.error.message)
+          return r.value
+        }
+        async function watch(signal){
+          let revision,filesVersion
+          while(!signal.aborted){
+            try{
+              const v=await rpc('taskView',{revision},signal)
+              if(signal.aborted)return
+              if(v.revision!==revision){
+                revision=v.revision;snapshot={...v,files:snapshot.files}
+                for(const f of listeners)f()
+              }
+              if(filesVersion!==v.filesVersion){
+                const files=await rpc('deliveryFiles',{},signal)
+                if(signal.aborted)return
+                filesVersion=v.filesVersion;snapshot={...snapshot,files}
+                for(const f of listeners)f()
+              }
+            }catch{if(!signal.aborted)await new Promise(done=>setTimeout(done,1500))}
+          }
+        }
+        const entry={read:()=>snapshot,subscribe:fn=>{
+          listeners.add(fn)
+          if(!life){entries.set(id,entry);life=new AbortController();watch(life.signal)}
+          return ()=>{
+            listeners.delete(fn)
+            if(!listeners.size){life.abort();life=null;entries.delete(id)}
+          }
+        }}
+        entries.set(id,entry)
+        return entry
+      }
+    }
+    function DeskBird({phase,sessionId}){
+      const canvas=useRef(null)
+      React.useLayoutEffect(()=>{
+        const el=canvas.current,from=departing
+        if(!from||performance.now()-from.time>800||(from.sessionId&&from.sessionId!==sessionId))return
+        departing=null
+        if(reduced.matches)return
+        const r=el.getBoundingClientRect()
+        const dx=from.x-r.x-r.width/2,dy=from.y-r.y-r.height/2
+        const flight=el.animate([{transform:'translate('+dx+'px,'+dy+'px) scale('+bound(from.size/r.width,1,4)+')'},
+          {transform:'none'}],{duration:420,easing:'cubic-bezier(.22,.68,.18,1)'})
+        return ()=>flight.cancel()
+      },[sessionId])
+      useEffect(()=>{
+        const g=canvas.current.getContext('2d')
+        const loop=animationClock(now=>{
+          const t=reduced.matches?0:now/1000,beat=Math.sin(t*(phase==='speaking'?12:4))
+          const working=phase==='executing',talk=phase==='speaking'
+          const flap=working?[0,1,2,1][Math.floor(t*7)%4]:0
+          const look=phase==='thinking'?'wide':working?'effort':talk?'happy':t%4>3.8?'blink':'calm'
+          g.clearRect(0,0,64,50);g.imageSmoothingEnabled=false;g.save()
+          g.translate(32,29+(working?-Math.abs(beat)*3:beat*.6))
+          g.rotate(phase==='thinking'?-.10+.025*beat:working?-.08:0)
+          g.drawImage(birdFrame(look,flap,false).art,-pivot.x,-pivot.y)
+          if(talk&&beat>=0){g.fillStyle=birdInk.i;g.fillRect(14-pivot.x,24-pivot.y,4,2)}
+          g.restore()
+          if(phase==='thinking'){g.fillStyle=birdInk.gold;for(let i=0;i<=Math.floor(t*3)%3;i++)g.fillRect(47+i*4,9-i,2,2)}
+        })
+        return loop.dispose
+      },[phase])
+      const label=({idle:'待机',thinking:'思考中',executing:'执行中',speaking:'回复中'})[phase]
+      return h('canvas',{ref:canvas,width:64,height:50,role:'img','aria-label':'译禾小鸟 · '+label,title:label})
+    }
+    function Dock({sessionId,views}){
+      const source=views(sessionId)
+      const snapshot=React.useSyncExternalStore(source.subscribe,source.read)
+      const phase=snapshot.phase==='idle'&&snapshot.tasks.length?'executing':snapshot.phase
+      return h('div',{className:'yh-task-dock'},h(DeskBird,{sessionId,phase}),snapshot.tasks.length>0&&h('div',{className:'yh-task-lines'},...snapshot.tasks.map(row=>
+        h('div',{key:row.id,className:'yh-task-line'},h('span',{title:row.title},row.stage),
+          row.total>0&&h('span',null,row.done+' / '+row.total),
+          h('progress',{'aria-label':row.stage,max:row.total||1,...(row.total>0&&{value:row.done})})))))
+    }
+    function GeneralDock({sessionId,ctx,views}){
+      const list=ctx.sessions.list
+      const blank=React.useSyncExternalStore(fn=>list.subscribe(fn),()=>list.getSnapshot().byId[sessionId]?.blank!==false)
+      return blank?null:h(Dock,{views,sessionId,key:sessionId})
+    }
+    function ResultLinks({sessionId,turn,views,openFile}){
+      const source=views(sessionId),snapshot=React.useSyncExternalStore(source.subscribe,source.read)
+      const [error,setError]=React.useState('')
+      const files=snapshot.files.filter(f=>f.turn===turn.turn)
+      if(!files.length)return null
+      async function open(file){
+        setError('')
+        try{
+          if(file.seq==null){await openFile(file.path);return}
+          const url='api/present.open?'+new URLSearchParams({sessionId,seq:file.seq,index:file.idx})
+          const res=await fetch(url,{method:'POST'})
+          if(!res.ok)throw Error('暂时无法打开结果文件')
+        }catch(e){setError(e.message)}
+      }
+      return h('div',{className:'yh-result-links'},...files.map(file=>h('button',{key:file.path,type:'button',onClick:()=>open(file)},file.path.split(/[\\/]/).pop())),
+        error&&h('span',{role:'alert'},error))
+    }
     function apply(ctx){
+      const views=sessionViews(ctx)
+      ctx.effect(()=>ctx.slots.registerFactory({name:'yeehe.mascot.dock',scope:'root'},props=>h(Dock,{...props,views})),'会话小鸟')
+      ctx.slots.inject('conversation.session.header.actions',()=>ctx.slots.register({name:'conversation.session.header.actions',id:'yeehe-bird',inject:sessionId=>({sessionId,ctx,views})},GeneralDock))
+      ctx.slots.inject('conversation.chat.turnTail',()=>ctx.slots.register({name:'conversation.chat.turnTail',id:'yeehe-result-files',inject:sessionId=>({sessionId,views})},ResultLinks))
+
       const busy=observeActivity(ctx)
       ctx.on('dispose',()=>busy.dispose())
       ctx.slots.inject('sidebar.brand.mark',()=>ctx.slots.register({name:'sidebar.brand.mark',priority:-10},()=>h(Pet,{busy})))
@@ -592,6 +717,16 @@ window.__ModuleLoader__.load({
       ctx.effect(()=>{
         const css=document.createElement('style')
         css.textContent=`
+          .yh-task-dock{flex:none;display:grid;row-gap:3px;justify-items:center;align-content:center;font:inherit;color:var(--dsw-alias-label-secondary,GrayText)}
+          .yh-task-dock canvas{display:block;width:70px;height:54px;image-rendering:pixelated;position:relative;z-index:1}
+          .yh-task-lines{max-height:76px;max-width:100%;overflow:auto}
+          .yh-task-line{width:min(190px,100%);min-width:140px;display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;font-size:12px;line-height:1.25;margin:0 0 5px}
+          .yh-task-line progress{appearance:none;width:100%;height:4px;border:0;border-radius:3px;overflow:hidden;accent-color:#df5969}
+          .yh-task-line progress::-webkit-progress-bar{background:var(--dsw-alias-border-l3,#dedada)}
+          .yh-task-line progress::-webkit-progress-value{background:#df5969;border-radius:3px;transition:width .18s}
+          .yh-task-line progress:indeterminate{appearance:auto}
+          @media(prefers-reduced-motion:reduce){.yh-task-line progress::-webkit-progress-value{transition:none}}
+          .yh-result-links button{display:block;margin-block:6px;background:none;border:0;cursor:pointer;color:var(--dsw-alias-label-link,LinkText);font:inherit;text-decoration:underline;text-align:start;overflow-wrap:anywhere}
           .yh-pet{display:block;width:56px;height:52px;cursor:pointer;-webkit-app-region:no-drag;background:url("${markURL}") center/contain no-repeat}
           .yh-pet[data-ready]{background:none}
           [data-sidebar-toggle] .yh-pet{width:24px;height:24px}
