@@ -3,9 +3,7 @@ const charsPerBatch = 6000
 const rowsPerBatch = 32
 export const parallelBatches = 4
 
-// The workbook and its evidence stay in the plugin. Only the current batch goes to the translator.
-export async function runWorkbook({scan, lookup, generate, deliver, selected, languages, languageCode, options, signal,
-  progress = () => {}, checkpoint}) {
+export function translationTimer(signal) {
   const timings = {scanMs:0, lookupMs:0, modelMs:0, exportMs:0}
   const start = performance.now()
   async function timed(key, fn) {
@@ -13,16 +11,13 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
     const before = performance.now()
     try { return await fn() } finally { timings[key] += Math.round(performance.now() - before) }
   }
-  const src = languages.sourceLanguages.filter(v => !automatic(v)).map(languageCode)
-  const dst = languages.targetLanguages.filter(v => !automatic(v)).map(languageCode)
-  if (!dst.length) return {state:'needs_mapping',reason:'请先确定目标语种，再使用整表翻译。'}
-  progress('正在读取工作表')
-  const sheets = await timed('scanMs', scan)
-  const directions = new Map()
-  const warnings = new Set()
+  return {timed,timings,start}
+}
+
+export function resourceLanguageResolver(selected) {
   const resources = [...selected.tm, ...selected.tb]
   const known = new Set(resources.flatMap(r => r.languages || []))
-  function resourceCode(code,side,other) {
+  return function resourceCode(code,side,other) {
     if (known.has(code) || code.includes('-')) return code
     const tmCodes = new Set(selected.tm.map(r=>r.languages || []).filter(pair=>pair.length===2 &&
       (pair[1-side]===other || pair[1-side].split('-')[0]===other.split('-')[0])).map(pair=>pair[side]).filter(v=>v.split('-')[0]===code))
@@ -30,6 +25,19 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
     const matches = [...known].filter(v => v.split('-')[0] === code)
     return matches.length === 1 ? matches[0] : code
   }
+}
+
+// The workbook and its evidence stay in the plugin. Only the current batch goes to the translator.
+export async function runWorkbook({scan, lookup, generate, deliver, selected, languages, languageCode, options, signal,
+  progress = () => {}, checkpoint}) {
+  const {timed,timings,start}=translationTimer(signal)
+  const src = languages.sourceLanguages.filter(v => !automatic(v)).map(languageCode)
+  const dst = languages.targetLanguages.filter(v => !automatic(v)).map(languageCode)
+  if (!dst.length) return {state:'needs_mapping',reason:'请先确定目标语种，再使用整表翻译。'}
+  progress('正在读取工作表')
+  const sheets = await timed('scanMs', scan)
+  const directions = new Map()
+  const resourceCode=resourceLanguageResolver(selected)
   let count = 0, matchedSheets = 0
   const recognized = new Set()
   for (const sheet of sheets) {
@@ -66,6 +74,13 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
   const absent = dst.filter(target => ![...recognized].some(code => code === target || code?.split('-')[0] === target))
   if (!matchedSheets || absent.length) return {state:'needs_mapping',reason:'找不到所选语种对应列，请在对话中说明工作表及目标列。',languages:absent}
   if (!count) return {state:'nothing_to_translate',written:0}
+  return runTranslationBatches({directions,count,options,signal,checkpoint,progress,lookup,generate,deliver,
+    hasResources:Boolean(selected.tm.length||selected.tb.length),timed,timings,start,coordinate:({sheet,excelRow,targetCol})=>({sheet,excelRow,targetCol})})
+}
+
+export async function runTranslationBatches({directions,count,options,signal,checkpoint,progress,lookup,generate,deliver,
+  hasResources,timed,timings,start,coordinate}) {
+  const warnings = new Set()
   const batches = []
   for (const {sourceLanguage,targetLanguage,rows} of directions.values()) {
     let batch, size = 0
@@ -82,7 +97,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
   }
   const recoveries = [], incompleteBatches = []
   const ids = new Array(batches.length)
-  const coordinates = batches.flatMap(batch=>batch.rows.map(({sheet,excelRow,targetCol})=>({sheet,excelRow,targetCol})))
+  const coordinates = batches.flatMap(batch=>batch.rows.map(row=>coordinate(row,batch.targetLanguage)))
   checkpoint?.plan(batches,coordinates)
   let cursor = 0, finished = 0, failure
   progress('正在翻译',0,count)
@@ -99,7 +114,7 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
           continue
         }
         let evidence
-        if (resources.length && !checkpoint?.hasDraft?.(i)) {
+        if (hasResources && !checkpoint?.hasDraft?.(i)) {
           evidence = await timed('lookupMs', () => lookup(rows.map(r => r.source), sourceLanguage,targetLanguage))
           for (const item of evidence.errors || []) warnings.add(String(item.library || item.kind) + '：' + item.error)
         }
@@ -130,9 +145,9 @@ export async function runWorkbook({scan, lookup, generate, deliver, selected, la
     timings:{...timings,elapsedMs:Math.round(performance.now()-start)}}
   progress('正在写入译文')
   const receipt = await timed('exportMs', () => deliver(ids,coordinates))
-  if(!receipt.written)throw Error('本次写入 0 个待译单元格，不能作为已完成的翻译交付。')
-  if(receipt.written+(receipt.preserved?.length||0)!==count)throw Error('导出覆盖不全，不能交付整表。')
-  return {state:'completed',file:receipt.file,written:receipt.written,preserved:receipt.preserved?.length || 0,
+  if(!receipt.written)throw Error('本次写入 0 条译文，不能作为已完成的翻译交付。')
+  if((receipt.covered??receipt.written)+(receipt.preserved?.length||0)!==count)throw Error('导出覆盖不全，不能交付译文。')
+  return {state:'completed',file:receipt.file,...(receipt.files&&{files:receipt.files}),written:receipt.written,preserved:receipt.preserved?.length || 0,
     ...(recoveries.length && {recoveries:recoveries.sort((a,b)=>a.batch-b.batch)}),
     warnings:[...warnings],batches:batches.length,timings:{...timings,elapsedMs:Math.round(performance.now()-start)}}
 }

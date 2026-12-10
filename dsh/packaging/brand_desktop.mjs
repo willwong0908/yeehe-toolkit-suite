@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { Readable } from 'node:stream'
 import { companyAutoProfile } from '../workbench/company-auto.mjs'
 import { patchCompanyWelcome, patchWelcomePreload } from './company-welcome.mjs'
+import { patchAutoContextGuard, patchPressureBackoff } from './pressure-backoff.mjs'
 import { brandUpdates, brandUpdatePreload } from './update-patch.mjs'
 
 const [source, output, toolkit, assets, icon, appVersion, dshVersion] = process.argv.slice(2)
@@ -90,9 +91,13 @@ adapter = one(adapter, 'for (const [provider, profile] of profiles) declare(prov
 // Discoverable before sign-in. Inference still resolves the company credential.
 adapter = one(adapter, 'await this.config.resolveApiKey(provider, profile);',
   'if (provider !== "yeehe-auto") await this.config.resolveApiKey(provider, profile);')
-adapter = companyAutoProfile.toString() + '\n' + adapter
+adapter = companyAutoProfile.toString() + '\n' + patchAutoContextGuard(adapter, one)
 add(adapterPath, adapter)
 adaptedFiles.set(adapterPath, adapter)
+const compactionPath = 'dsh/node_modules/@deepseek-ai/dsh-compaction-basic/lib/index.js'
+const compaction = patchPressureBackoff(asar.extractFile(source, normalize(compactionPath)).toString('utf8'), one)
+add(compactionPath, compaction)
+adaptedFiles.set(compactionPath, compaction)
 
 // DSH retains the general chat as mainView behind every plugin panel. Actions
 // that change the general chat must only resolve while that chat is visible.

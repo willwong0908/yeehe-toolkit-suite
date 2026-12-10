@@ -13,6 +13,7 @@
   "files": [
     "index.mjs",
     "activity.mjs",
+    "office-preview-retention.mjs",
     "task-delivery.mjs",
     "help.mjs",
     "sidebar-installs.mjs",
