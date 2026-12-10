@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import tempfile
-from contextlib import closing
+from contextlib import closing, nullcontext
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -114,6 +114,29 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException):
             specialist_payload({**body,"max_tokens":8,"max_completion_tokens":9},route)
 
+    def test_usage_range_shares_snapshot_between_user_and_model_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Ledger(Path(tmp) / "usage.db")
+            day = "2026-12-10"
+            call = db.begin("fixture", "Fixture", "mock", "review", day)
+            snapshot_db = db.db
+            writes = []
+
+            def settle_before_model_query(statement):
+                if "FROM calls WHERE day BETWEEN" in statement and not writes:
+                    writes.append(call)
+                    db.settle(call, 17, 2_000_000)
+
+            with snapshot_db() as conn:
+                conn.set_trace_callback(settle_before_model_query)
+                with patch.object(db, "db", side_effect=lambda: nullcontext(conn) if not writes else snapshot_db()):
+                    current = db.summary(day, "2026-01-01", day)
+
+            self.assertEqual(writes, [call])
+            self.assertEqual((current["tokens"], current["models"][0]["tokens"]), (0, 0))
+            later = db.summary(day, "2026-01-01", day)
+            self.assertEqual((later["tokens"], later["models"][0]["tokens"]), (17, 17))
+
     async def test_auth_dispatch_budget_and_outbox(self):
         with tempfile.TemporaryDirectory() as tmp:
             master="f"*40
@@ -177,6 +200,21 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                     summary=(await client.get("/admin/usage",headers=admin)).json()
                     self.assertEqual(summary['users'][0]['estimated_cost'],100.000001)
                     db=Ledger(env['RELAY_DB'])
+                    for day, tokens in [("2026-01-01", 4), ("2026-12-06", 8),
+                                        ("2026-12-07", 16), ("2026-12-10", 32)]:
+                        rid=db.begin("range-fixture","Range fixture",m,"review",day)
+                        db.settle(rid,tokens,0)
+                    with patch("services.model_relay.server.today", return_value="2026-12-10"):
+                        for period, start, tokens in [
+                            ("day","2026-12-10",32), ("week","2026-12-07",48),
+                            ("month","2026-12-01",56), ("year","2026-01-01",60),
+                        ]:
+                            res=await client.get("/admin/usage",headers=admin,params={"period":period})
+                            self.assertEqual(res.status_code,200)
+                            usage=res.json()
+                            self.assertEqual((usage["start_date"],usage["end_date"]),(start,"2026-12-10"))
+                            self.assertEqual(next(u["tokens"] for u in usage["users"] if u["id"]=="range-fixture"),tokens)
+                            self.assertEqual(sum(u["tokens"] for u in usage["users"]),sum(model["tokens"] for model in usage["models"]))
                     alert=db.next_alert()
                     self.assertIsNotNone(alert)
                     self.assertIsNone(db.next_alert())

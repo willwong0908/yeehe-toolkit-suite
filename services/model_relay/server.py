@@ -10,7 +10,8 @@ import os
 import secrets
 import time
 from contextlib import asynccontextmanager
-from datetime import date
+from calendar import monthrange
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -318,9 +319,25 @@ def create_app():
         return {"id":model,**opts}
 
     @app.get("/admin/usage")
-    async def usage(req:Request,day:date=None):
+    async def usage(req:Request,day:date=None,period:str="day"):
         await administrator(req)
-        result = db.summary(day.isoformat() if day else today())
+        current = date.fromisoformat(today())
+        anchor = day or current
+        if period not in ("day", "week", "month", "year") or anchor > current:
+            raise HTTPException(422,"请选择有效的统计周期和日期。")
+        start = end = anchor
+        if period == "week":
+            start = anchor - timedelta(days=anchor.weekday())
+            end = start + timedelta(days=6)
+        elif period == "month":
+            start = anchor.replace(day=1)
+            end = anchor.replace(day=monthrange(anchor.year, anchor.month)[1])
+        elif period == "year":
+            start = anchor.replace(month=1, day=1)
+            end = anchor.replace(month=12, day=31)
+        end = min(end, current)
+        result = await asyncio.to_thread(db.summary, anchor.isoformat(), start.isoformat(), end.isoformat())
+        result.update(period=period,start_date=start.isoformat(),end_date=end.isoformat())
         names = {row["uid"]:row["name"] for row in directory.listing()["users"]}
         for row in result["users"]:
             row["name"] = names.get(row["id"],row["name"])
