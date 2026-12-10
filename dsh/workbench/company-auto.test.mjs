@@ -38,7 +38,7 @@ test('the default Auto wire payload has no local output ceiling and preserves me
   const wire=runtime.payload(payload)
   assert.equal(wire.max_tokens,undefined)
   assert.equal(wire.max_completion_tokens,undefined)
-  assert.equal(wire._yeehe_output_policy,'upstream')
+  assert.equal(wire._yeehe_output_policy,undefined)
   assert.deepEqual(wire.messages,payload.messages)
   assert.equal(payload.max_tokens,131072)
 })

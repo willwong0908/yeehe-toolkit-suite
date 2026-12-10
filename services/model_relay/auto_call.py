@@ -196,12 +196,6 @@ async def forward_provider(provider, settings, body, account, client, ledger, ro
             raise ProviderUnavailable(503, f"{label}共享 Key 尚未配置")
         rates = native_rate(model, period(now, settings["holidays"])) if provider == "deepseek" else PLAN_RATE
         body = {**body, "model":model}
-        policy = body.pop("_yeehe_output_policy", None)
-        if policy not in (None, "upstream"):
-            raise HTTPException(400,"无效的输出策略")
-        if policy == "upstream":
-            body.pop("max_tokens",None)
-            body.pop("max_completion_tokens",None)
         try:
             limits = capacity(base,model,getattr(routing,"capacities",None))
             # Auto's descriptor may have been cached before an operator changed

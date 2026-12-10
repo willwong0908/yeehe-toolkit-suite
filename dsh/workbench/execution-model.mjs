@@ -27,9 +27,8 @@ export async function requestExecutionJson(llm,selection,sessionId,messages,purp
   // Native pi-ai already watches stream inactivity. A healthy, actively
   // streaming workbook batch may take longer than an ordinary tool call.
   const deadline=AbortSignal.timeout(batch ? 10*60_000 : 180_000)
-  const route={...selection}
-  if(route.provider==='yeehe-auto'&&route.model==='auto'&&[8192,32768].includes(route.maxTokens))delete route.maxTokens
-  const options={...route,sessionId,system,messages:content,purpose,
+  // Existing saved values do not distinguish a user cap from a historical default.
+  const options={...selection,sessionId,system,messages:content,purpose,
     signal:signal?AbortSignal.any([signal,deadline]):deadline}
   let text='',finish,streamError
   try{

@@ -27,12 +27,11 @@ export async function legacyRoute(ctx,selection) {
   const key=reference&&(await ctx.credentials.resolve(credentialRef(reference)))?.value
   if(!key)throw Error(selection.provider==='yeehe-auto'?'请先登录公司账号后使用 Auto。':'请为当前模型提供方配置 API Key 后重试。')
   const modelProfile=profile.models?.find(entry=>entry.id===selection.model)
-  const oldAuto=selection.provider==='yeehe-auto'&&[8192,32768].includes(selection.maxTokens)
   const info=await ctx.llm.resolveModelInfo?.(selection.provider,selection.model)
-  const maxTokens=(oldAuto?undefined:selection.maxTokens)??modelProfile?.maxTokens??profile.maxTokens??info?.maxOutputTokens??info?.defaultMaxTokens
-  const upstream=selection.provider==='yeehe-auto'&&(oldAuto||selection.maxTokens==null)
+  const maxTokens=selection.maxTokens??modelProfile?.maxTokens??profile.maxTokens??info?.maxOutputTokens??info?.defaultMaxTokens
+  const upstream=selection.provider==='yeehe-auto'&&selection.maxTokens==null
   const maxTokensField=modelProfile?.compat?.maxTokensField??profile.compat?.maxTokensField
   return {provider:selection.provider,model:selection.model,protocol,baseURL:url.href.replace(/\/+$/,''),key,
-    ...(upstream?{outputPolicy:'upstream'}:Number.isSafeInteger(maxTokens)&&maxTokens>0?{maxTokens}:{}),
+    ...(!upstream&&Number.isSafeInteger(maxTokens)&&maxTokens>0?{maxTokens}:{}),
     ...(protocol==='openai-completions' && ['max_tokens','max_completion_tokens'].includes(maxTokensField) && {maxTokensField})}
 }

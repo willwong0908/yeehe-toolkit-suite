@@ -95,11 +95,11 @@ def test_messages_without_a_verified_budget_never_sends_an_arbitrary_default():
 
 def test_auto_default_budget_is_resolved_by_the_gateway():
     settings=DshProviderSettings.from_identity(dict(key="fixture",model="auto",provider="yeehe-auto",
-        protocol="openai-completions",baseURL="https://fixture.invalid/v1",outputPolicy="upstream"))
+        protocol="openai-completions",baseURL="https://fixture.invalid/v1"))
     def handle(request):
         body=json.loads(request.content)
         assert "max_tokens" not in body and "max_completion_tokens" not in body
-        assert body["_yeehe_output_policy"]=="upstream"
+        assert "_yeehe_output_policy" not in body
         return httpx.Response(200,json={"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]})
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:

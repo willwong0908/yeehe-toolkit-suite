@@ -52,7 +52,7 @@ export function companyModelRuntime(catalog,request=globalThis.fetch){
     return task.promise
   }
   function payload(value){
-    const result={...value,_yeehe_output_policy:'upstream'}
+    const result={...value}
     delete result.max_tokens
     delete result.max_completion_tokens
     return result

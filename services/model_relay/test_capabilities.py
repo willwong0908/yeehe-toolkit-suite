@@ -73,8 +73,7 @@ class CapabilityTests(unittest.TestCase):
                     response=await forward_auto({"model":"auto","messages":[{"role":"user","content":"fixture"}],
                         "max_tokens":393216},{"id":"u","name":"Fixture"},client,ledger,routing)
                     self.assertEqual(response.status_code,200)
-                    response=await forward_auto({"model":"auto","messages":[{"role":"user","content":"fixture"}],
-                        "max_tokens":8192,"_yeehe_output_policy":"upstream"},{"id":"u","name":"Fixture"},client,ledger,routing)
+                    response=await forward_auto({"model":"auto","messages":[{"role":"user","content":"fixture"}]},{"id":"u","name":"Fixture"},client,ledger,routing)
                     self.assertEqual(response.status_code,200)
                     response=await forward_auto({"model":"auto","messages":[{"role":"user","content":"fixture"}],
                         "max_tokens":512},{"id":"u","name":"Fixture"},client,ledger,routing)
