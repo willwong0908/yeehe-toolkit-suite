@@ -176,21 +176,23 @@ class Ledger:
                 c.execute("INSERT OR IGNORE INTO alerts(day,uid,name,amount,id) VALUES(?,?,?,?,?)",
                           (*row,total,str(uuid.uuid4())))
 
-    def summary(self, day):
+    def summary(self, day, start=None, end=None):
+        bounds = (start or day, end or day)
         with self.db() as c:
             rows = c.execute("""
               SELECT c.uid AS id,MAX(c.name) AS name,SUM(tokens) AS tokens,
                 SUM(c.amount)/1000000.0 AS estimated_cost,COUNT(*) AS requests,
                 SUM(c.state IN ('pending','cancelled_pending')) AS pending,
                 SUM(c.state='cancelled_pending') AS stopped_pending,
-                SUM(c.budget_hold)/1000000.0 AS reserved_cost,MAX(a.state) AS alert_status
+                SUM(c.budget_hold)/1000000.0 AS reserved_cost,MAX(a.state) AS alert_status,
+                COUNT(DISTINCT a.day) AS alert_days
               FROM calls c LEFT JOIN alerts a ON c.uid=a.uid AND c.day=a.day
-              WHERE c.day=? GROUP BY c.uid ORDER BY SUM(c.amount) DESC
-            """,(day,)).fetchall()
+              WHERE c.day BETWEEN ? AND ? GROUP BY c.uid ORDER BY SUM(c.amount) DESC
+            """,bounds).fetchall()
             models = [dict(r) for r in c.execute("""
                 SELECT model,COUNT(*) AS requests,SUM(tokens) AS tokens,SUM(amount)/1000000.0 AS estimated_cost,
                        COUNT(latency_ms) AS timed,AVG(latency_ms) AS latency_ms,AVG(queue_ms) AS queue_ms
-                FROM calls WHERE day=? GROUP BY model ORDER BY SUM(amount) DESC,model""",(day,))]
+                FROM calls WHERE day BETWEEN ? AND ? GROUP BY model ORDER BY SUM(amount) DESC,model""",bounds)]
         users = [dict(r) for r in rows]
         return dict(day=day,currency="CNY",limit=100,users=users,models=models,tokens=sum(r["tokens"] for r in users),
                     estimated_cost=round(sum(r["estimated_cost"] for r in users),6))

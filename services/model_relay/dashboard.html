@@ -23,6 +23,7 @@
     .summary{gap:52px;align-items:baseline;margin-bottom:14px}
     .summary span,.bar small,.stamp,.note{color:var(--muted);font-size:13px}
     .summary strong{display:block;font-size:28px}.summary div:first-child strong{font-size:34px}
+    #usage-range{color:var(--muted);margin:0 0 8px}#usage-range:empty{display:none}
     #monitor-frame{display:block;width:100%;height:calc(100vh - 185px);min-height:420px;background:white;border:1px solid var(--edge);border-radius:12px}
     .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:12px;margin:16px 0}.fields label{display:grid;gap:4px}select{font:inherit;color:inherit;padding:6px;background:white;border:1px solid var(--edge);border-radius:5px}.picker-list{max-height:42vh;overflow:auto}.picker-list input[type=number]{width:80px}article+article{margin-top:12px}
     .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;margin-top:9px}
@@ -48,7 +49,7 @@
 <body>
 <header><strong>译禾小助手</strong><span>管理台</span></header>
 <main>
-  <div class="head"><h1 id="view-title">用量与费用</h1><label id="date-label">北京时间 <input type="date" id="day"></label></div>
+  <div class="head"><h1 id="view-title">用量与费用</h1><div id="date-label" class="bar"><select id="period" aria-label="统计周期"><option value="day">日</option><option value="week">周</option><option value="month">月</option><option value="year">年</option></select><label>北京时间 <input type="date" id="day"></label></div></div>
   <nav aria-label="管理视图">
     <button aria-controls="monitor" id="monitor-tab" aria-pressed="false">服务器监控</button>
     <button aria-controls="usage" id="usage-tab" aria-pressed="true">用量与费用</button>
@@ -57,14 +58,19 @@
   </nav>
   <section id="monitor" hidden><iframe title="服务器监控" id="monitor-frame"></iframe></section>
   <section id="usage">
+    <p id="usage-range" class="note" aria-live="polite"></p>
     <div class="summary">
       <div><span>预估花费</span><strong id="cost">—</strong></div>
       <div><span>总 token</span><strong id="tokens">—</strong></div>
     </div>
-    <article><div class="bar"><h2 id="detail-title">各模型用量</h2><select aria-label="统计维度" id="dimension"><option value="model">按模型</option><option value="user">按人员</option></select><small id="limit"></small></div>
-      <div class="scroll" id="model-table"><table><thead><tr><th>模型</th><th>请求数</th><th>Token</th><th>预估花费</th><th>平均响应</th><th>平均排队</th><th>计时样本</th></tr></thead><tbody id="model-stats"></tbody></table><small>响应时间按成功请求从发出到完整返回计时，历史未计时的请求仅计入用量。</small></div>
-      <div class="scroll" id="user-table" hidden><table><thead><tr><th scope="col">姓名</th><th scope="col">总 token</th><th scope="col">预估花费</th><th scope="col">飞书提醒</th></tr></thead><tbody id="users"></tbody></table></div>
+    <article aria-labelledby="user-usage-title">
+      <div class="bar"><h2 id="user-usage-title">每人用量</h2><small id="limit"></small></div>
+      <div class="scroll" id="user-table"><table><thead><tr><th scope="col">姓名</th><th scope="col">总 token</th><th scope="col">预估花费</th><th scope="col">飞书提醒</th></tr></thead><tbody id="users"></tbody></table></div>
       <p id="pending" class="note" hidden></p>
+    </article>
+    <article aria-labelledby="model-usage-title">
+      <h2 id="model-usage-title">各模型用量</h2>
+      <div class="scroll" id="model-table"><table><thead><tr><th>模型</th><th>请求数</th><th>Token</th><th>预估花费</th><th>平均响应</th><th>平均排队</th><th>计时样本</th></tr></thead><tbody id="model-stats"></tbody></table><small>响应时间按成功请求从发出到完整返回计时，历史未计时的请求仅计入用量。</small></div>
     </article>
   </section>
   <section id="staff" hidden>
@@ -75,7 +81,7 @@
   <section id="models" hidden>
     <article><div class="bar"><h2>Agent Auto 路由</h2><button id="auto-edit" disabled class="reload">配置路由</button></div>
     <div id="route-list" class="route-list"></div>
-    <small>翻译和审校选择「跟随对话模型」时使用同一路由。</small></article>
+    <small>全天按此顺序尝试。翻译和审校选择「跟随对话模型」时使用同一路由。</small></article>
     <article><div class="bar"><h2>模型来源</h2><button id="add-key" class="reload">配置来源 / 添加 Key</button></div>
     <div id="editor" hidden><div class="fields"><label>来源<select id="source"></select></label><label>兼容接口基站<input type="url" id="base"></label><label>API Key<input type="password" autocomplete="off" id="source-key"></label></div>
     <button id="pull" class="reload">拉取模型</button><p class="note" id="source-info" role="status"></p>
@@ -105,7 +111,7 @@
 <script>
 'use strict';
 const el = id => document.getElementById(id);
-const dateField = el('day');
+const dateField = el('day'), periodField = el('period');
 const dateFormatter = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
 const currentDay = () => dateFormatter.format(new Date());
 const clock = new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
@@ -137,12 +143,6 @@ function messageRow(table,message) {
 }
 function textCell(row,value) { const cell=row.insertCell();cell.textContent=value;return cell; }
 let sources=[], discovery=null, discoveryVersion=0;
-function usageView(){
-  const byModel=el('dimension').value==='model';
-  el('user-table').hidden=byModel; el('model-table').hidden=!byModel;
-  el('detail-title').textContent=byModel?'各模型用量':'每人用量';
-}
-el('dimension').onchange=usageView;
 function elapsed(ms){return ms==null?'—':(ms/1000).toLocaleString('zh-CN',{maximumFractionDigits:2})+' 秒'}
 function modelStats(data){
   const body=el('model-stats');body.replaceChildren();
@@ -150,8 +150,7 @@ function modelStats(data){
     const tr=body.insertRow();
     for(const value of [m.model,m.requests,format(m.tokens,counts),format(m.estimated_cost,money),elapsed(m.latency_ms),elapsed(m.queue_ms),m.timed])textCell(tr,value);
   }
-  if(!body.rows.length)messageRow(body,'当天还没有调用。');
-  usageView();
+  if(!body.rows.length)messageRow(body,'所选日期范围内暂无调用。');
 }
 function invalidate(){discoveryVersion++;discovery=null;el('picker').hidden=true;el('publish').disabled=true;el('pull').disabled=false;el('picker-body').replaceChildren()}
 function sourceChanged(){
@@ -213,7 +212,8 @@ el('publish').onclick=async()=>{
   catch(e){el('source-info').textContent=e.message;el('publish').disabled=false}
 };
 function showUsage(data) {
-  if(data.day!==dateField.value || data.currency!=='CNY' || !Array.isArray(data.users)) throw Error('用量回执格式异常。');
+  if(data.day!==dateField.value || data.period!==periodField.value || data.currency!=='CNY' || !Array.isArray(data.users)) throw Error('用量回执格式异常。');
+  el('usage-range').textContent=data.start_date===data.end_date ? data.start_date : data.start_date+' 至 '+data.end_date;
   modelStats(data);
   el('cost').textContent=format(data.estimated_cost,money);
   el('tokens').textContent=format(data.tokens,counts);
@@ -226,10 +226,11 @@ function showUsage(data) {
     textCell(row,format(user.tokens,counts));
     textCell(row,format(user.estimated_cost,money));
     const alertStates={pending:'私聊待发送',urgent_pending:'私聊已发送 · 待加急',urgent_sent:'已应用内加急',sent:'私聊已发送',retry:'待重试',failed:'发送失败',sending:'发送中',none:'—'};
-    const alert=textCell(row,alertStates[user.alert_status]??(user.alert_status?'状态待核对':'—'));
-    if(user.alert_status && user.alert_status!=='none') alert.className='warn';
+    const daily=data.period==='day';
+    const alert=textCell(row,daily ? (alertStates[user.alert_status]??(user.alert_status?'状态待核对':'—')) : (user.alert_days ? user.alert_days+' 天触发' : '—'));
+    if(daily ? user.alert_status && user.alert_status!=='none' : user.alert_days>0) alert.className='warn';
   }
-  if(!users.length) messageRow(tbody,'当天还没有调用。');
+  if(!users.length) messageRow(tbody,'所选日期范围内暂无调用。');
   const pending=users.reduce((n,u)=>n+(Number(u.pending)||0),0);
   el('pending').hidden=pending===0;
   const stopped=users.reduce((n,u)=>n+(Number(u.stopped_pending)||0),0);
@@ -366,7 +367,7 @@ async function refresh() {
   if(saving || view==='monitor')return;
   const ticket=++generation;
   try {
-    const result=await api(view==='usage'?'/admin/usage?day='+encodeURIComponent(dateField.value):view==='staff'?'/admin/staff':'/admin/models');
+    const result=await api(view==='usage'?'/admin/usage?'+new URLSearchParams({day:dateField.value,period:periodField.value}):view==='staff'?'/admin/staff':'/admin/models');
     if(ticket!==generation)return;
     if(view==='usage')showUsage(result);else if(view==='staff')showStaff(result);else showModels(result);
     authFailed=false;status('更新于 '+clock.format(new Date())+' · 每 30 秒刷新');
@@ -389,9 +390,9 @@ function selectView(name) {
 }
 function clearDay() {
   for(const id of ['tokens','cost'])el(id).textContent='—';
-  el('model-stats').replaceChildren();el('users').replaceChildren();el('pending').hidden=true;
+  el('model-stats').replaceChildren();el('users').replaceChildren();el('pending').hidden=true;el('usage-range').textContent='';
 }
-dateField.onchange=()=>{if(!dateField.value || !dateField.validity.valid)dateField.value=currentDay();clearDay();status('正在读取…');refresh();};
+periodField.onchange=dateField.onchange=()=>{if(!dateField.value || !dateField.validity.valid)dateField.value=currentDay();clearDay();status('正在读取…');refresh();};
 el('monitor-tab').onclick=()=>selectView('monitor');
 el('usage-tab').onclick=()=>selectView('usage');
 el('models-tab').onclick=()=>selectView('models');

@@ -151,6 +151,24 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
                                                    (slot,)).fetchone()
                 self.assertEqual((state,tokens,hold), ("interrupted",9,0))
 
+    async def test_primary_uses_ark_in_offpeak_even_with_legacy_slot_configuration(self):
+        self.routing.save({**DEFAULTS,"keys":{"ark":"fixture-ark","deepseek":"fixture-ds"}})
+        with self.ledger.db() as db:
+            db.execute("UPDATE auto_config SET settings=?", (json.dumps({**DEFAULTS,
+                       "peak":"deepseek","offpeak":"deepseek"}),))
+        addresses = []
+        def reply(request):
+            addresses.append(request.url.host)
+            return httpx.Response(200,json={"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+            with patch("services.model_relay.auto_call.datetime") as clock:
+                for hour in (8, 10, 19):
+                    clock.now.return_value = datetime(2026,12,10,hour,tzinfo=BEIJING)
+                    body = {"messages":[{"role":"user","content":"fixture"}]}
+                    result = await forward_auto(body,{"id":"fixture","name":"Fixture"},client,self.ledger,self.routing)
+                    self.assertEqual(result.status_code,200)
+        self.assertEqual(addresses,["ark.cn-beijing.volces.com"]*3)
+
     async def test_primary_failover_boundaries(self):
         self.routing.save({**DEFAULTS, "keys":{"ark":"fixture-ark","deepseek":"fixture-ds"}})
         staff = {"id":"fixture","name":"Fixture"}

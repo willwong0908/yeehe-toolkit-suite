@@ -177,6 +177,21 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                     summary=(await client.get("/admin/usage",headers=admin)).json()
                     self.assertEqual(summary['users'][0]['estimated_cost'],100.000001)
                     db=Ledger(env['RELAY_DB'])
+                    for day, tokens in [("2026-01-01", 4), ("2026-12-06", 8),
+                                        ("2026-12-07", 16), ("2026-12-10", 32)]:
+                        rid=db.begin("range-fixture","Range fixture",m,"review",day)
+                        db.settle(rid,tokens,0)
+                    with patch("services.model_relay.server.today", return_value="2026-12-10"):
+                        for period, start, tokens in [
+                            ("day","2026-12-10",32), ("week","2026-12-07",48),
+                            ("month","2026-12-01",56), ("year","2026-01-01",60),
+                        ]:
+                            res=await client.get("/admin/usage",headers=admin,params={"period":period})
+                            self.assertEqual(res.status_code,200)
+                            usage=res.json()
+                            self.assertEqual((usage["start_date"],usage["end_date"]),(start,"2026-12-10"))
+                            self.assertEqual(next(u["tokens"] for u in usage["users"] if u["id"]=="range-fixture"),tokens)
+                            self.assertEqual(sum(u["tokens"] for u in usage["users"]),sum(model["tokens"] for model in usage["models"]))
                     alert=db.next_alert()
                     self.assertIsNotNone(alert)
                     self.assertIsNone(db.next_alert())
