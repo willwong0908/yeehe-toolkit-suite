@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 repo = Path(os.environ.get("YEEHE_DSH_REPO") or HERE.parents[1])
 sys.path.insert(0, str(repo))
 sys.path.insert(0, str(HERE))
+from document_sources import ADAPTERS, ALLOWED, cache_document, check_conversion, file_suffix, open_snapshot
 if (HERE / "excel_streaming.py").is_file():
     # The standalone plugin includes a copy of the toolkit's streaming reader.
     sys.path.insert(0, str(HERE))
@@ -54,8 +55,8 @@ def scoped_directory(workspace, session):
 
 def source_file(workspace, value):
     relative = Path(value)
-    if relative.anchor or ".." in relative.parts or relative.suffix.lower() not in {".xlsx", ".xlsm", ".xls", ".csv", ".xliff", ".xlf"}:
-        raise ValueError("请使用项目内 Excel、CSV 或 XLIFF 文件的相对路径")
+    if relative.anchor or ".." in relative.parts or relative.suffix.lower() not in ALLOWED:
+        raise ValueError("请使用项目内受支持源文件的相对路径或聊天附件 ID")
     path = (workspace / relative).resolve()
     if not path.is_relative_to(workspace) or not path.is_file():
         raise ValueError("所选 Excel 文件不在工作区内或已经移走")
@@ -68,8 +69,11 @@ def request_source(request, workspace, directory):
         from classic import attachment_map, attachment_path
         item = attachment_map(request).get(value)
         if item:
-            return attachment_path(item, directory), item["name"], True
+            path = attachment_path(item, directory)
+            check_conversion(path, item["name"])
+            return path, value if item.get("projectSource") else item["name"], True
     path = source_file(workspace, value)
+    check_conversion(path, value)
     return path, path.relative_to(workspace).as_posix(), False
 
 
@@ -152,6 +156,14 @@ def store_meta(db, meta):
 
 @contextmanager
 def source_rows(path, selected):
+    if path.suffix == ".yhsegments":
+        if selected and selected != "文档":
+            raise ValueError("找不到指定的文档表。")
+        with closing(open_snapshot(path)) as db:
+            values = ((n, (text, location, context)) for n, text, location, context in
+                      db.execute("SELECT n,source,location,context FROM segments ORDER BY n"))
+            yield ["文档"], "文档", chain([(0, ("原文","段落标识","上下文"))], values)
+        return
     if path.suffix.lower() not in (".xlf", ".xliff"):
         with source_table_rows(path, selected) as source:
             yield source
@@ -172,8 +184,18 @@ def file_stamp(path):
 def preview(request, workspace, directory):
     path, filename, attached = request_source(request, workspace, directory)
     stamp = file_stamp(path)
-    with source_rows(path, request.get("sheet")) as (sheets, sheet, rows):
-        header_row = request.get("headerRow", 0 if sheet == "XLIFF" and path.suffix.lower() in (".xlf", ".xliff") else 1)
+    table = path
+    warnings = []
+    if file_suffix(filename) in ADAPTERS:
+        table, selection = cache_document(directory, path, filename, request)
+        if table is None:
+            return selection
+        with closing(open_snapshot(table)) as cache:
+            warnings = json.loads(cache.execute("SELECT warnings FROM metadata").fetchone()[0])
+        if request.get("column", "A").upper() != "A":
+            raise ValueError("文档按原文提取；段落位置和上下文是参考信息。")
+    with source_rows(table, request.get("sheet")) as (sheets, sheet, rows):
+        header_row = request.get("headerRow", 0 if table != path else 1)
         start = request.get("dataStartRow", header_row + 1)
         labels, rows = data_rows(rows, header_row, start)
         header = [cell_text(v).strip() for v in labels]
@@ -204,6 +226,11 @@ def preview(request, workspace, directory):
             "scope": "", "total": total, "offset": 0, "status": "preview",
             "samples": samples, "previewLimited": limited, "previewRows": scanned,
             "schemaVersion": 2, "fileStamp": stamp, "headerRow": header_row, "dataStartRow": start}
+    if table != path:
+        meta["document"] = True
+        meta["warnings"] = warnings
+    if attached:
+        meta["sourceRef"] = request["file"]
     directory.mkdir(parents=True, exist_ok=True)
     database = directory / (task_id + ".pending")
     try:
@@ -212,6 +239,13 @@ def preview(request, workspace, directory):
             db.execute("CREATE TABLE attachment_source(path TEXT NOT NULL)")
             if attached:
                 db.execute("INSERT INTO attachment_source VALUES (?)", (str(path),))
+                original = next((f for f in request.get("_attachments",[]) if f["id"] == request["file"] and f.get("originalPath")),None)
+                if original:
+                    db.execute("CREATE TABLE office_source(path TEXT, version TEXT)")
+                    db.execute("INSERT INTO office_source VALUES (?,?)",(original["originalPath"], original["version"]))
+            if table != path:
+                db.execute("CREATE TABLE document_snapshot(path TEXT NOT NULL)")
+                db.execute("INSERT INTO document_snapshot VALUES (?)", (str(table),))
             store_meta(db, meta)
         database.replace(database.with_suffix(".sqlite"))
         return meta
@@ -228,6 +262,11 @@ def snapshot(workspace, db, meta):
     has_source = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachment_source'").fetchone()
     saved = db.execute("SELECT path FROM attachment_source").fetchone() if has_source else None
     path = Path(saved[0]) if saved else source_file(workspace, meta["file"])
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='office_source'").fetchone():
+        original, version = db.execute("SELECT path,version FROM office_source").fetchone()
+        with open(original, "rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != version:
+                raise ValueError("预览后源文件已变化，请重新预览再确认范围")
     def check_stamp():
         if file_stamp(path) != meta["fileStamp"]:
             raise ValueError("预览后文件已变化，请重新预览再确认范围")
@@ -242,8 +281,9 @@ def snapshot(workspace, db, meta):
     ):
         db.execute(ddl)
     index = column_index_from_string(meta["column"]) - 1
-    is_xliff = path.suffix.casefold() in {".xliff", ".xlf"}
-    with source_rows(path, meta["sheet"]) as (_, _, rows):
+    is_xliff = meta.get("document") or path.suffix.casefold() in {".xliff", ".xlf"}
+    table = Path(db.execute("SELECT path FROM document_snapshot").fetchone()[0]) if meta.get("document") else path
+    with source_rows(table, meta["sheet"]) as (_, _, rows):
         header_row = meta.get("headerRow", 0 if is_xliff else 1)
         labels, rows = data_rows(rows, header_row, meta.get("dataStartRow", header_row + 1))
         header = [cell_text(v).strip() for v in labels]
@@ -481,7 +521,7 @@ def finish(workspace, db, meta):
         export_table(workbook, "术语", ["术语原文", "术语分类", "命中行数"], db.execute(
             "SELECT term,group_concat(DISTINCT nullif(category,'')),COUNT(*) FROM terms "
             "GROUP BY term ORDER BY COUNT(*) DESC,term"))
-        locations = Path(meta["file"]).suffix.lower() in (".xlf",".xliff")
+        locations = meta.get("document") or Path(meta["file"]).suffix.lower() in (".xlf",".xliff")
         headers = ["术语原文", "术语分类", "来源文件", "工作表", "列", "段落序号" if locations else "行号", "原文"]
         sql = "SELECT t.term,t.category,?,?,?,t.row_num,s.value"
         if locations:
@@ -601,9 +641,14 @@ def dispatch(request):
             return classic.dispatch(request, workspace, directory)
         return learn_from_task(request, directory, classic)
     if op == "read_rows":
-        path, _, _ = request_source(request, workspace, directory)
+        path, filename, _ = request_source(request, workspace, directory)
+        if file_suffix(filename) in ADAPTERS:
+            path, selection = cache_document(directory, path, filename, request)
+            if path is None:
+                return selection
         with source_rows(path, request.get("sheet")) as (sheets, sheet, rows):
-            return {"sheets": sheets, "sheet": sheet, **page(rows, request.get("offset", 0), request.get("limit", 20))}
+            return {"sheets": sheets, "sheet": sheet, **page(rows, request.get("offset", 0), request.get("limit", 20),
+                    column_offset=request.get("columnOffset", 0), cell_offset=request.get("cellOffset", 0))}
     if op == "preview":
         return preview(request, workspace, directory)
     if op == "status" and request.get("taskId") is None:

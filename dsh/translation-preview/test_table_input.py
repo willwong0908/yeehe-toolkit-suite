@@ -82,3 +82,21 @@ def test_bulk_scans_beyond_page_and_respects_formula_cells_and_row_range(tmp_pat
     assert [r["excelRow"] for r in sheet["pending"]] == [2, *range(4, 652)]
     ranged, = inspect(path, {**options, "firstRow":648, "lastRow":650})
     assert [r["excelRow"] for r in ranged["pending"]] == [648, 649, 650]
+
+
+def test_context_pages_long_cells_wide_rows_and_other_sheets(tmp_path):
+    from openpyxl import Workbook
+    book = Workbook()
+    book.active.append(["a"*150]+list(range(1,16)))
+    for i in range(41):
+        book.create_sheet("page"+str(i)).append(["b"*900])
+    path = tmp_path/"wide.xlsx"
+    book.save(path)
+    query = {"physical":True, "paged":True}
+    page = inspect(path, query)
+    assert len(page)==40 and page[1]=={"name":"page0","selectBy":"sheet"}
+    assert len(page[0]["rows"][0][0])==128 and page[0]["nextColumnOffset"]==12
+    assert inspect(path, dict(query,cellOffset=128))[0]["rows"][0][0]=="a"*22
+    assert inspect(path, dict(query,columnOffset=12))[0]["rows"][0]==[12,13,14,15]
+    assert inspect(path, dict(query,sheetOffset=40))[0]["name"]=="page39"
+    assert inspect(path, dict(query,sheet="page12"))[0]["rows"][0][0]=="b"*128

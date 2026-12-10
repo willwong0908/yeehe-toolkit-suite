@@ -1,5 +1,5 @@
 import {registerHooks} from 'node:module'
-import {mkdtempSync, writeFileSync} from 'node:fs'
+import {mkdtempSync, readFileSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
@@ -217,6 +217,55 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   assert.equal(modelRequests.length-before,2)
   assert.deepEqual((await wordTask({resume:true})).files,word.files)
   assert.equal(modelRequests.length-before,2)
+  project.resources.targetLanguage='英语'
+  const attachFile=(name,turnId)=>Array.fromAsync(stream({messages:[{...message,id:turnId,
+    content:[{type:'text',text:'翻译 @"'+name+'"'}]}],sessionId:id},async function*(){}))
+  const fileTask=(args={})=>tools.yeehe_translation_file.execute(args,exec)
+  for(const [name,source,options,expected] of [
+    ['greeting.txt','开始\r\n开始\r\n',{},'Open\r\nOpen\r\n'],
+    ['captions.srt','1\n00:00:01,000 --> 00:00:02,000\n按钮\n',{},'1\n00:00:01,000 --> 00:00:02,000\nOpen\n'],
+    ['menu.json','{"key":"keep","button":"继续"}',{fields:['/button']},'{"key":"keep","button":"Open"}'],
+    ['labels.csv','开始,\r\n结束,Keep Me\r\n',{layouts:[{sheet:'table',headerRow:0,dataStartRow:1,
+      sourceCol:1,sourceLanguage:'中文',targets:[{column:2,language:'英语'}]}]},'开始,Open\r\n结束,Keep Me\r\n'],
+  ]){
+    writeFileSync(join(dir,name),source)
+    await attachFile(name,name)
+    if(name.endsWith('.json')){
+      const before=modelRequests.length
+      assert.equal((await tools.yeehe_translation_context.execute({},exec)).state,'needs_selection')
+      assert.equal((await fileTask()).state,'needs_selection')
+      assert.equal(modelRequests.length,before)
+    }
+    const receipt=await fileTask(options)
+    assert.equal(receipt.state,'completed',JSON.stringify(receipt))
+    assert.equal(readFileSync(receipt.file,'utf8'),expected)
+    assert.equal(readFileSync(join(dir,name),'utf8'),source)
+  }
+  writeFileSync(join(dir,'same-bytes.txt'),readFileSync(join(dir,'labels.csv')))
+  await attachFile('same-bytes.txt','different-file-type')
+  assert.equal((await fileTask({resume:true})).state,'no_checkpoint')
+  const bilingual='game.xlf'
+  const xml='<xliff xmlns="urn:oasis:names:tc:xliff:document:1.2" version="1.2"><file original="game" datatype="plaintext" source-language="zh" target-language="en"><body>'+
+    '<trans-unit id="1"><source>领取</source></trans-unit><trans-unit id="2"><source>你好 <x id="p"/></source></trans-unit>'+
+    '<trans-unit id="3"><source>返回</source><target>Keep</target></trans-unit></body></file></xliff>'
+  writeFileSync(join(dir,bilingual),xml)
+  project.resources.sourceLanguage='auto';project.resources.targetLanguage='auto'
+  await attachFile(bilingual,'bilingual')
+  const failed=await fileTask()
+  assert.equal(failed.state,'incomplete',JSON.stringify(failed))
+  assert.equal(failed.remaining,1)
+  const calls=modelRequests.length
+  await attachFile(bilingual,'repair-marker')
+  partialReply=req=>({items:req.rows.map(({id,source})=>({id,translation:source.replace('你好','Hello')}))})
+  const repaired=await fileTask({resume:true})
+  partialReply=undefined
+  assert.equal(repaired.state,'completed',JSON.stringify(repaired))
+  assert.equal(repaired.written,2)
+  assert.deepEqual(modelRequests.slice(calls).map(r=>r.rows.length),[1])
+  const translated=readFileSync(repaired.file,'utf8')
+  assert.match(translated,/>Keep<\/target>/)
+  assert.match(translated,/Hello/)
+  assert.equal(readFileSync(join(dir,bilingual),'utf8'),xml)
   project.module='review'
   await send('review')
   assert.deepEqual(service.reviewAttachments(id).map(f=>[f.name,f.path,'mapping' in f]),[[ref.name,join(dir,ref.name),false]])

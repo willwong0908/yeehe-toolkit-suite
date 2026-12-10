@@ -9,7 +9,8 @@ from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 from engine import AgentPackets
-from language_scope import language_key, scoped_table_mappings, selected
+from document_readers import JsonLinesReader, block_excerpt, excerpt, jsonl_page, manifest_preview, review_registry, validate_jsonl_map
+from language_scope import declared_language_choice, language_key, scoped_table_mappings, selected
 from translation_memory import search_tmx
 import migration
 from term_extractor_app.ai_review import learning_service as learning
@@ -21,7 +22,7 @@ from term_extractor_app.ai_review.prompt_service import list_prompt_templates, g
 from term_extractor_app.ai_review.prompt_service import save_prompt_template
 from term_extractor_app.ai_review import memoq_service as memoq
 from term_extractor_app.ai_review.memoq_references import main as memoq_references
-from term_extractor_app.ai_review.readers import ExcelReader, DelimitedReader, build_default_registry, physical_table_page
+from term_extractor_app.ai_review.readers import ExcelReader, DelimitedReader, physical_table_page
 from term_extractor_app.ai_review.term_base_service import list_term_bases, upload_term_base, get_term_base, match_terms
 from term_extractor_app.ai_review.workflow_service import start_session_review
 
@@ -112,27 +113,30 @@ class ReviewProject:
                 "remoteBases":session["memoq_term_base_ids"],"tasks":tasks,"run":dict(run) if run else None,
                 "questions":learning_qa.questions(self.sid),"memoryVersion":learning.memory_snapshot(self.sid)["version"]}
 
-    def inspect(self, files, staged_name=None, physical=False):
+    def inspect(self, files, staged_name=None, physical=False, adapter_name=None):
         if not isinstance(files,list) or not 1 <= len(files) <= 50:
             raise ValueError("请添加 1 至 50 个工作区文件")
-        registry = build_default_registry()
+        registry = review_registry()
         files = [self.workspace_path(f) for f in files] if staged_name is None else [Path(f) for f in files]
         result = []
         for path in files:
             filename = staged_name or path.name
             with path.open("rb") as stream:
-                attachment = store.add_attachment_stream(self.sid,filename,stream)
+                attachment = store.add_attachment_stream(self.sid,filename,stream,stored_filename=adapter_name)
             try:
-                suffix = Path(filename).suffix.lower()
+                reader_name = adapter_name or filename
+                hint = {"adapterName": adapter_name} if adapter_name else {}
+                suffix = Path(reader_name).suffix.lower()
                 if physical and suffix in ExcelReader.extensions + DelimitedReader.extensions:
-                    content = physical_table_page(Path(attachment["stored_path"]), filename)
+                    content = physical_table_page(Path(attachment["stored_path"]), reader_name)
                     kind = "excel" if suffix in ExcelReader.extensions else suffix[1:]
-                    manifest = {"filename": filename, "file_type": kind, **content}
+                    manifest = {"filename": filename, "file_type": kind, **hint, **content}
                     store.update_attachment(attachment["id"],status="ready",file_type=kind,manifest_json=manifest)
                     result.append({"attachmentId": attachment["id"], **manifest})
                     continue
-                doc = registry.read(Path(attachment["stored_path"]),filename)
-                manifest = doc.to_manifest(sample_limit=6)
+                doc = registry.read(Path(attachment["stored_path"]),reader_name)
+                doc.filename = filename
+                manifest = {**manifest_preview(doc.to_manifest(sample_limit=6)), **hint}
                 store.update_attachment(attachment["id"],status="ready",file_type=doc.file_type,manifest_json=manifest)
             except Exception:
                 store.delete_pending_attachment(self.sid,attachment["id"])
@@ -151,7 +155,8 @@ class ReviewProject:
                 raise ValueError("附件不属于此项目或原文已释放，请重新读取")
             layouts = None
             mapped = [m for m in args.get("mappings", []) if m.get("attachment_id") == key]
-            tabular = Path(item["original_filename"]).suffix.lower() in ExcelReader.extensions + DelimitedReader.extensions
+            reader_name = (item["manifest"] or {}).get("adapterName") or item["original_filename"]
+            tabular = Path(reader_name).suffix.lower() in ExcelReader.extensions + DelimitedReader.extensions
             if tabular and (args.get("physical") or any("data_start_row" in m for m in mapped)):
                 layouts = {}
                 if not mapped:
@@ -170,7 +175,10 @@ class ReviewProject:
                     ):
                         raise ValueError("请为每张待审表提供有效的原译列坐标")
                     layouts[sheet] = layout
-            docs[key] = build_default_registry(layouts).read(Path(item["stored_path"]),item["original_filename"])
+            docs[key] = review_registry(layouts).read(Path(item["stored_path"]),reader_name)
+            docs[key].filename = item["original_filename"]
+            if docs[key].file_type == "jsonl":
+                validate_jsonl_map(docs[key], mapped)
             if layouts:
                 actual = {s["name"] for s in docs[key].structure["sheets"]} if docs[key].file_type == "excel" else {"table"}
                 if not layouts.keys() <= actual:
@@ -207,18 +215,22 @@ class ReviewProject:
             raise ValueError("映射缺少有效的附件")
         for key, doc in docs.items():
             proposed = [m for m in proposals if m["attachment_id"]==key]
-            if doc.file_type=="xliff" and (selected_sources or selected_targets):
+            if doc.file_type in {"xliff", "gettext"}:
                 file_source = doc.structure.get("source_language")
                 file_target = doc.structure.get("target_language")
-                if selected_targets and file_target and language_key(file_target) not in selected_targets:
+                wanted_targets = selected(",".join(targets))
+                matched_target = declared_language_choice(file_target, wanted_targets) if file_target else None
+                if wanted_targets and file_target and matched_target is None:
                     handled.add(key)
                     continue
-                if selected_sources and file_source and language_key(file_source) not in selected_sources and source!="none":
+                wanted_sources = selected(",".join(source_choices or candidates))
+                if wanted_sources and file_source and source!="none" and not declared_language_choice(file_source, wanted_sources):
                     raise ValueError(f"{doc.filename} 中声明的原文语种与所选源语种不一致。")
-                if selected_targets and file_target:
-                    proposed = [{**m,"language":selected_targets[language_key(file_target)]} for m in proposed]
-                    if not proposed:
-                        proposed = [{"attachment_id":key,"target_pointer":"*","language":selected_targets[language_key(file_target)]}]
+                if matched_target:
+                    proposed = [{**m,"language":matched_target} for m in proposed]
+                if not proposed and (matched_target or doc.file_type == "gettext"):
+                    label = matched_target or file_target or (wanted_targets[0] if len(wanted_targets) == 1 else "auto")
+                    proposed = [{"attachment_id":key,"target_pointer":"*","language":label}]
             if target_choices and doc.file_type in {"excel","csv","tsv"} and not any("data_start_row" in m for m in proposed):
                 raw.extend(scoped_table_mappings(doc,key,proposed,source_choices,target_choices))
                 handled.add(key)
@@ -291,7 +303,8 @@ class ReviewProject:
         return {"runId":run["id"],"hasTM":bool(tm or remote_tms),
                 "targetsWithoutRows":[name for name in target_choices if language_key(name) not in planned],
                 "targets":[{"language":t["language"],"total":len(t["units"]),"samples":[
-                {k:u.get(k) for k in ("source_file","pointer","source_text","target_text")} for u in t["units"][:2]]} for t in plan["targets"]]}
+                excerpt({k:u.get(k) for k in ("source_file","pointer","source_text","target_text")},
+                        ("source_text","target_text")) for u in t["units"][:2]]} for t in plan["targets"]]}
 
 
     def run_route(self):
@@ -580,16 +593,21 @@ class ReviewProject:
                 return {"kind":"feedbackWorkbook","filename":a["name"]}
             chat_id = a.get("chatFileId")
             if not chat_id:
-                return self.inspect([a["path"]], a["name"], physical=a.get("physical", False))
-            stat = Path(a["path"]).stat()
-            stamp = json.dumps([a["path"], a["name"], stat.st_size, stat.st_mtime_ns])
+                return self.inspect([a["path"]], a["name"], physical=a.get("physical", False), adapter_name=a.get("adapterName"))
+            if a.get("originalVersion"):
+                stamp = json.dumps([a["name"], a["originalVersion"]])
+            else:
+                stat = Path(a["path"]).stat()
+                stamp = json.dumps([a["path"], a["name"], stat.st_size, stat.st_mtime_ns])
             with get_connection() as db:
                 row = db.execute("SELECT attachment_id FROM dsh_chat_inputs WHERE file_id=? AND stamp=?", (chat_id,stamp)).fetchone()
             if row:
                 item = store.get_attachment(row[0])
                 if item and item["session_id"] == self.sid and Path(item["stored_path"]).is_file():
-                    return {"files":[{"attachmentId":row[0], **item["manifest"]}]}
-            result = self.inspect([a["path"]], a["name"], physical=True)
+                    return {"files":[{"attachmentId":row[0], **manifest_preview(item["manifest"])}]}
+            if a.get("onlyCached"):
+                return {"files":[]}
+            result = self.inspect([a["path"]], a["name"], physical=True, adapter_name=a.get("adapterName"))
             with get_connection() as db:
                 db.execute("INSERT OR REPLACE INTO dsh_chat_inputs VALUES (?,?,?)",(chat_id,stamp,result["files"][0]["attachmentId"]))
             return result
@@ -613,13 +631,26 @@ class ReviewProject:
             item=store.get_attachment(a["id"])
             if item["sent_at"] or not item["manifest"] or not Path(item["stored_path"]).is_file():
                 raise ValueError("此附件已使用或未完整读取，请重新选择文件")
-            return {"attachmentId":a["id"],**item["manifest"]}
+            return {"attachmentId":a["id"],**manifest_preview(item["manifest"])}
         if op == "readRows":
             item = store.get_attachment(a["attachmentId"])
             if not item or item["session_id"] != self.sid:
                 raise ValueError("附件不属于当前项目")
-            return physical_table_page(Path(item["stored_path"]), item["original_filename"], a.get("sheet"),
-                                       a.get("offset", 0), a.get("limit", 20))
+            reader_name = (item["manifest"] or {}).get("adapterName") or item["original_filename"]
+            ext = Path(reader_name).suffix.lower()
+            if ext not in ExcelReader.extensions + DelimitedReader.extensions + JsonLinesReader.extensions:
+                if a.get("sheet"):
+                    raise ValueError("此文件按段落读取，请省略工作表名")
+                doc = review_registry().read(Path(item["stored_path"]),reader_name)
+                offset = max(0, int(a.get("offset", 0)))
+                limit = min(20, max(1, int(a.get("limit", 8))))
+                text_offset = max(0, int(a.get("textOffset", 0)))
+                return {"filename":item["original_filename"],"total":len(doc.blocks),
+                        "blocks":[block_excerpt(b.to_dict(),text_offset) for b in doc.blocks[offset:offset+limit]],
+                        "nextOffset":offset+limit if offset+limit<len(doc.blocks) else None}
+            read_page = jsonl_page if ext in JsonLinesReader.extensions else physical_table_page
+            return read_page(Path(item["stored_path"]), reader_name, a.get("sheet"),
+                             a.get("offset", 0), a.get("limit", 20))
         if op == "inspect":
             return self.inspect(a["files"], physical=a.get("physical", False))
         if op == "prepare":

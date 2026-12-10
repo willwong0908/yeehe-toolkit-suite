@@ -15,7 +15,7 @@ APP_VERSION = "0.1.20"
 BIRD_PNG = PACKAGING / "yeehe-bird.png"
 BIRD_ICO = PACKAGING / "yeehe-bird.ico"
 SHELL_FILES = (
-    "brand_desktop.mjs", "pressure-backoff.mjs", "desktop-entry.mjs", "yeehe-updates.mjs", "update-patch.mjs",
+    "brand_desktop.mjs", "pressure-backoff.mjs", "context-budget.mjs", "desktop-entry.mjs", "yeehe-updates.mjs", "update-patch.mjs",
     "company-bridge.mjs", "company-welcome.mjs", "welcome.html", "welcome.css", "welcome.js", "yeehe-bird.png", "yeehe-bird.ico",
 )
 

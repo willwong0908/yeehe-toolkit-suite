@@ -1,17 +1,18 @@
 """Read physical worksheet coordinates or apply the agent's per-sheet layout."""
-import csv
 import json
 import sys
 from contextlib import contextmanager, ExitStack
 from itertools import islice
 from pathlib import Path
 
+from delimited_io import read_delimited
 from language_scope import ALIASES, resolve_columns, vacant
 
 
 @contextmanager
-def table(path, sheet, headers_only, bulk_options=None):
-    if path.suffix.lower() in ('.xlsx', '.xlsm'):
+def table(path, sheet, headers_only, bulk_options=None, filename=None):
+    suffix = Path(filename or path).suffix.lower()
+    if suffix in ('.xlsx', '.xlsm'):
         from openpyxl import load_workbook
         with ExitStack() as stack:
             book = load_workbook(stack.enter_context(path.open('rb')), read_only=True, data_only=not bulk_options)
@@ -62,12 +63,25 @@ def table(path, sheet, headers_only, bulk_options=None):
                     raise ValueError('指定的工作表不存在于当前范围')
                 sheets = [ws for ws in sheets if ws.title in names]
             yield [(s.title, values(s) if bulk_options else s.iter_rows(values_only=True)) for s in sheets]
-    elif path.suffix.lower() in ('.csv', '.tsv'):
-        with path.open('rb') as stream:
-            prefix = stream.read(4)
-        encoding = 'utf-16' if prefix.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
-        with path.open(encoding=encoding, newline='') as stream:
-            yield [('table', csv.reader(stream, delimiter='\t' if path.suffix.lower()=='.tsv' else ','))]
+    elif suffix in ('.csv', '.tsv'):
+        if sheet and sheet != 'table':
+            raise ValueError('文本表格应选择 table')
+        records, _, _, _ = read_delimited(path, filename or path)
+        if bulk_options:
+            hints = (bulk_options.get('columnHints') or {}).get('table')
+            if not hints:
+                raise ValueError('缺少 table 的原译列映射')
+            header, start = hints['headerRow'], hints['dataStartRow']
+            if not 0 <= header < start <= len(records)+1:
+                raise ValueError('表头或正文起始行超出记录范围')
+            width = max((len(row) for row, _ in records), default=0)
+            labels = list(records[header-1][0]) if header else []
+            labels.extend([''] * (width-len(labels)))
+            from itertools import chain
+            rows = chain([labels], (row for row, _ in islice(records, start-1, None)))
+        else:
+            rows = (row for row, _ in records)
+        yield [('table', rows)]
     else:
         raise ValueError('此格式请使用原生文件读取工具。')
 
@@ -81,7 +95,37 @@ def inspect(path, options):
     bulk = bool(scoped and options.get('bulk'))
     remaining = limit
     physical = options.get('physical', False)
-    with table(path, options.get('sheet'), physical or headers_only or bool(scoped), options if scoped else None) as sheets:
+    with table(path, options.get('sheet'), physical or headers_only or bool(scoped), options if scoped else None, options.get('fileName')) as sheets:
+        if physical and options.get("paged"):
+            # Only materialize one sheet. The other names are an index into it.
+            sheet_offset = 0 if options.get("sheet") else max(0, int(options.get("sheetOffset") or 0))
+            column = max(0, int(options.get("columnOffset") or 0))
+            text_offset = max(0, int(options.get("cellOffset") or 0))
+            limit = min(limit, 16)
+            page = sheets[sheet_offset:sheet_offset+40]
+            for idx, (name, records) in enumerate(page):
+                if idx:
+                    result.append({"name":name, "selectBy":"sheet"})
+                    continue
+                selected = list(islice(records, offset, offset + limit + 1))
+                rows, clipped = [], []
+                more_columns = False
+                for number, record in enumerate(selected[:limit], offset + 1):
+                    row = []
+                    more_columns |= len(record) > column + 12
+                    for col, value in enumerate(record[column:column+12], column + 1):
+                        if isinstance(value, str):
+                            if len(value) > text_offset + 128:
+                                clipped.append([number, col])
+                            value = value[text_offset:text_offset+128]
+                        row.append(value)
+                    rows.append(row)
+                result.append({"name":name, "firstRow":offset+1,"firstColumn":column+1,"rows":rows,
+                    "nextOffset":offset+limit if len(selected)>limit else None,
+                    "nextColumnOffset":column+12 if more_columns else None,
+                    **({"clippedCells":clipped, "nextCellOffset":text_offset+128} if clipped else {}),
+                    **({"nextSheetOffset":sheet_offset+40} if sheet_offset+40<len(sheets) else {})})
+            return result
         for name, records in sheets:
             if physical:
                 rows = list(islice(records, offset, offset + limit + 1))

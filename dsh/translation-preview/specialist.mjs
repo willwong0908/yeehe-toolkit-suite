@@ -73,7 +73,7 @@ function preparePacket(rows,sourceLanguage,targetLanguage,requirements,guide,use
   return {messages,deliveryRows,promptLimits,directId}
 }
 
-export async function translateBatch({selection,fileKey,args,guide,userText,evidenceFor,generate,save,retry,signal}){
+export async function translateBatch({selection,fileKey,args,guide,userText,evidenceFor,generate,save,retry,signal,validate}){
   signal?.throwIfAborted()
   if(!selection)throw Error('请先选择翻译模型。')
   const {rows,sourceLanguage,targetLanguage,requirements}=args
@@ -180,6 +180,7 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
         // also rejects longer cells. Catch these before checkpointing a row.
         if(/[^\u{9}\u{a}\u{d}\u{20}-\u{d7ff}\u{e000}-\u{fffd}\u{10000}-\u{10ffff}]/u.test(translation) ||
             (translation.length>32767&&Array.from(translation).length>32767))continue
+        if(validate&&!validate(rows[id-1].source,translation))continue
         draft.translations[id]=translation
       }
       const incomplete=ids.some(id=>draft.translations[id]===undefined)

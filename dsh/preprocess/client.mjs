@@ -71,6 +71,8 @@ window.__ModuleLoader__.load({
       const [files, setFiles] = useState(null);
       const [page, setPage] = useState(null);
       const [termsByRow, setTermsByRow] = useState({});
+      const [selection, setSelection] = useState(null);
+      const [fields, setFields] = useState([]);
       const [busy, setBusy] = useState("正在读取任务");
       const [error, setError] = useState("");
       const mounted = useRef(false);
@@ -79,7 +81,7 @@ window.__ModuleLoader__.load({
       function showTask(data) {
         if (data.status === "empty") return;
         setTask(current => current?.taskId === data.taskId ? {...current, ...data} : data);
-        setFile(data.file);
+        setFile(data.sourceRef || data.file);
         setScope(data.scope || "");
       }
       useEffect(() => {
@@ -101,18 +103,21 @@ window.__ModuleLoader__.load({
       }
       function chooseFile(value) {
         setFile(value);
+        setSelection(null); setFields([]);
         setTask(null);
         setPage(null);
         setTermsByRow({});
         setError("");
       }
       function preview(sheet, column, fullSample = false) {
-        return run("正在读取工作簿", async () => {
+        return run("正在读取源文件", async () => {
           const args = {file:file.trim()};
+          if (fields.length) args.fields = fields;
           if (sheet) args.sheet = sheet;
           if (column) args.column = column;
           if (fullSample) args.fullSample = true;
           const next = await call("preview", args);
+          if (next.state === "needs_selection") {setSelection(next); return}
           showTask(next);
           if (fullSample) setScope(scope);
         });
@@ -121,7 +126,7 @@ window.__ModuleLoader__.load({
         return run("正在查找工作簿", async () => {
           const found = await call("inspect_source", {includeHeaders:false});
           if (!mounted.current) return;
-          setFiles(found.files.map(f => f.path));
+          setFiles(found.files);
         });
       }
       function reviewAndExport() {
@@ -173,14 +178,22 @@ window.__ModuleLoader__.load({
       const hasDraft = Object.values(termsByRow).some(v => v.trim());
       return h(React.Fragment, null,
         !confirmed && !finished && !reviewing && h("section", null,
-          h("h2", null, "工作簿"),
+          h("h2", null, "源文件"),
           field("工作区相对路径", h("input", {value:file, disabled, placeholder:"例如 本地化/游戏文本.xlsx", onChange:e => chooseFile(e.target.value)})),
-          actions(button("选择工作区文件", listFiles, disabled), button("读取工作簿", () => preview(), disabled || !file.trim(), true)),
-          files !== null && files.length > 0 && field("找到的工作簿", h("select", {value:files.includes(file) ? file : "", disabled,
-            onChange:e => chooseFile(e.target.value)}, option("", "请选择文件"), ...files.map(p => option(p))))),
+          actions(button("选择工作区文件", listFiles, disabled), button("读取文件", () => preview(), disabled || !file.trim() || Boolean(selection && !fields.length), true)),
+          selection && h("fieldset",null,h("legend",null,"提取正文的字段"),
+            ...selection.fields.map(({path})=>h("label",{key:path},h("input",{type:"checkbox",checked:fields.includes(path),disabled,onChange:e=>{
+              const checked=e.target.checked;setFields(old=>checked?[...old,path]:old.filter(item=>item!==path));setTask(null)
+            }}),path)),
+            selection.nextOffset!=null && button("更多字段",()=>run("正在读取字段",async()=>{
+              const next=await call("read_rows",{file:file.trim(),fieldOffset:selection.nextOffset})
+              setSelection({...next,fields:[...selection.fields,...next.fields]})
+            }),disabled)),
+          files !== null && files.length > 0 && field("找到的文件", h("select", {value:files.some(f => f.path === file) ? file : "", disabled,
+            onChange:e => chooseFile(e.target.value)}, option("", "请选择文件"), ...files.map(f => option(f.path, f.fileId ? f.name : f.path))))),
         isPreview && h("section", null,
           h("h2", null, "预览原文"),
-          h("div", {className:"yh-pair"},
+          !task.document && h("div", {className:"yh-pair"},
             field("工作表", h("select", {value:task.sheet, disabled, onChange:e => preview(e.target.value)}, ...(task.sheets || [task.sheet]).map(s => option(s)))),
             field("原文列", h("select", {value:task.column, disabled, onChange:e => preview(task.sheet, e.target.value)},
               !task.column && option("", "选择原文列"), ...(task.columns || [{column:task.column}]).map(c => option(c.column, c.column + (c.header ? " · " + c.header : "")))))),
@@ -248,20 +261,26 @@ window.__ModuleLoader__.load({
         for(const f of data.files)choices[f.path]=f.headers.filter(s=>/^(?:原文|源文|源文本|文本|source(?: text)?)$/i.test(s.trim()));
         setFiles(data.files);setHeaders(choices);
       }
-      const requests=files.filter(f=>f.type==="xliff"||headers[f.path]?.length).map(f=>({path:f.path,headers:headers[f.path]||[]}));
+      const requests=files.filter(f=>f.type==="document" && f.state!=="needs_selection" || headers[f.path]?.length)
+        .map(f=>f.state==="needs_selection"?{path:f.path,fields:headers[f.path]}:{path:f.path,headers:headers[f.path]||[]});
       const disabled=busy||running;
       const labels={empty:"",running:"正在提取",failed:"提取失败",finished:"提取完成",stopped:"已停止"};
       return h("div",null,h("section",null,h("h2",null,"批量提取"),
         field("源文件或目录",h("input",{value:path,disabled,placeholder:"工作区相对路径",onChange:e=>choosePath(e.target.value)})),
         actions(field("文件类型",h("select",{value:suffix,disabled,onChange:e=>{setSuffix(e.target.value);setPaths(null)}},
-          ...[".xlsx",".xlsm",".xls",".csv",".xlf",".xliff"].map(s=>option(s)))),button("查找项目文件",()=>advance(async()=>{
+          ...[".xlsx",".xlsm",".xls",".ods",".csv",".tsv",".docx",".doc",".odt",".pptx",".ppt",".odp",".pdf",".txt",".md",".markdown",".srt",".vtt",".json",".jsonl",".ndjson",".html",".htm",".xml",".resx",".xlf",".xliff",".mqxliff",".sdlxliff",".po",".pot"].map(s=>option(s)))),button("查找项目文件",()=>advance(async()=>{
           const data=await findFiles(suffix);setPaths(data.matches.filter(f=>f.type==="file"&&f.path.toLowerCase().endsWith(suffix)&&!/(?:^|\/)~\$/.test(f.path)).map(f=>f.path));
         }),disabled),button("使用整个工作区",()=>choosePath("."),disabled),button("读取表头",()=>advance(inspect),disabled||!path.trim(),true)),
         paths&&field("工作区文件",h("select",{disabled,value:paths.includes(path)?path:"",onChange:e=>choosePath(e.target.value)},
           option("","请选择文件"),...paths.map(p=>option(p)))),
         files.length>0&&h("div",{className:"yw-block"},h("h3",null,"按文件选择表头"),
           ...files.map(f=>h("fieldset",{key:f.path,style:{border:"1px solid var(--yw-edge)",borderRadius:8,padding:"7px 10px"}},
-            h("legend",null,f.path),f.type==="xliff"&&meta("读取 XLIFF 源文。"),h("div",{className:"yw-inline"},...f.headers.map(header=>h("label",{key:header,style:{display:"inline-flex",gap:4,alignItems:"center"}},
+            h("legend",null,f.fileId ? f.name : f.path),f.type==="document"&&meta(f.state==="needs_selection"?"选择要提取的正文字段。":"读取文档原文。"),
+            f.nextOffset!=null && button("更多字段",()=>advance(async()=>{
+              const next=await call("read_rows",{file:f.path,fieldOffset:f.nextOffset});
+              setFiles(old=>old.map(item=>item.path===f.path?{...item,fields:[...item.fields,...next.fields],nextOffset:next.nextOffset}:item));
+            }),disabled),
+            h("div",{className:"yw-inline"},...(f.fields?.map(item=>item.path)||f.headers).map(header=>h("label",{key:header,style:{display:"inline-flex",gap:4,alignItems:"center"}},
               h("input",{type:"checkbox",checked:(headers[f.path]||[]).includes(header),disabled,style:{width:"auto"},onChange:e=>{
                 const checked=e.target.checked;setHeaders(old=>({...old,[f.path]:checked?[...(old[f.path]||[]),header]:(old[f.path]||[]).filter(x=>x!==header)}));
               }}),header))))),

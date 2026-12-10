@@ -163,15 +163,13 @@ def render_preset_limits(originals):
             raise ValueError("当前 DSH 预设的上下文配置与源码版本不匹配")
         marker = lines[0]
         indent = marker[:len(marker) - len(marker.lstrip())]
-        # Match company Auto’s 8K output allowance; preserve small custom model defaults.
+        # The native capacity adapter scales these ceilings to the routed model.
         config = """config:
-  headroomTokens: 2048
-  maxTokens: 2048
+  auto: true
+  thresholdRatio: 0.70
+  headroomTokens: 8192
+  maxTokens: 8192
   modelPolicies:
-    - provider: yeehe-auto
-      model: auto
-      headroomTokens: 8192
-      maxTokens: 8192
     - provider: deepseek-official
       model: deepseek-flash
       headroomTokens: 65536
@@ -188,24 +186,33 @@ def prepare_desktop_profile(profile, program):
     # A profile's hoisted npm dependencies take precedence over the shell.
     # Keep product-owned adapter copies aligned even after pnpm reinstalls
     # them. Use the preset reader's Electron process for both resources.
-    modules = program.parent / "resources/app.asar/dsh/node_modules/@deepseek-ai"
+    modules = program.parent / "resources/app.asar/dsh/node_modules"
     reader = """const fs = require('node:fs'), p = require('node:path');
     const [modules, profile] = process.argv.slice(1);
-    const presets = p.join(modules, 'dsh-web-app/presets');
-    const adapted = ['dsh-llm-pi-ai/lib/index.js', 'dsh-compaction-basic/lib/index.js'];
-    const readMeta = file => JSON.parse(fs.readFileSync(p.join(p.dirname(file), '../package.json'), 'utf8'));
-    const root = fs.realpathSync(profile);
-    for (const module of adapted) {
-      const source = fs.readFileSync(p.join(modules, module));
-      const vendor = readMeta(p.join(modules, module));
-      for (const scope of ['node_modules', 'node_modules/@yeehe/node_modules']) {
-        const file = p.join(profile, scope, '@deepseek-ai', module);
+    const presets = p.join(modules, '@deepseek-ai/dsh-web-app/presets');
+    const adapted = [['@deepseek-ai/dsh-llm-pi-ai','lib/index.js'],
+                     ['@deepseek-ai/dsh-compaction-basic','lib/index.js'],
+                     ['@earendil-works/pi-ai','dist/api/simple-options.js']];
+    const readMeta = dir => JSON.parse(fs.readFileSync(p.join(dir, 'package.json'), 'utf8'));
+    const root = fs.realpathSync(profile), adapters = new Set();
+    for (const [pkg, module] of adapted) {
+      const source = fs.readFileSync(p.join(modules, pkg, module));
+      const vendor = readMeta(p.join(modules, pkg));
+      const dirs = new Set(['node_modules', 'node_modules/@yeehe/node_modules'].map(scope=>p.join(profile,scope,pkg)));
+      // pnpm can expose the SDK only inside the adapter's private dependency tree.
+      if (pkg === '@earendil-works/pi-ai') for (const adapter of adapters) {
+        for (const scope of require('node:module').createRequire(adapter).resolve.paths(pkg) || [])
+          dirs.add(p.join(scope,pkg));
+      }
+      for (const installedDir of dirs) {
+        const file = p.join(installedDir, module);
         if (!fs.existsSync(file)) continue;
         const relative = p.relative(root, fs.realpathSync(file));
         if (relative.startsWith('..' + p.sep) || p.isAbsolute(relative)) continue;
-        if (fs.readFileSync(file).equals(source)) continue;
-        const installed = readMeta(file);
+        const installed = readMeta(installedDir);
         if (installed.name !== vendor.name || installed.version !== vendor.version) continue;
+        if (pkg === '@deepseek-ai/dsh-llm-pi-ai') adapters.add(fs.realpathSync(file));
+        if (fs.readFileSync(file).equals(source)) continue;
         const tmp = file + '.' + require('node:crypto').randomUUID() + '.tmp';
         try {
           fs.writeFileSync(tmp, source, {flag:'wx'});

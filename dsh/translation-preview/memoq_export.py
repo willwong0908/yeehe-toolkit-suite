@@ -56,7 +56,12 @@ def write_translation(row_node, coordinate, column, translation):
 def verify_formula_sources(path, expected):
     # openpyxl exposes either a formula or its cached value. Only books with
     # translated formula sources need this second, streaming view.
-    book = load_workbook(path, read_only=True, data_only=True)
+    raw = path.open('rb')
+    try:
+        book = load_workbook(raw, read_only=True, data_only=True)
+    except BaseException:
+        raw.close()
+        raise
     try:
         for sheet, rows in expected.items():
             start = min(rows)
@@ -67,9 +72,19 @@ def verify_formula_sources(path, expected):
                         raise ValueError(f"{sheet}!{get_column_letter(col)}{number} 公式原文的计算结果已变更，请重新读取")
     finally:
         book.close()
+        raw.close()
 
 
 def export(source, output, payload):
+    expected_hash = payload.get("expectedHash")
+    if expected_hash:
+        import hashlib
+        with source.open("rb") as raw:
+            if hashlib.file_digest(raw, "sha256").hexdigest() != expected_hash:
+                raise ValueError("源文件已变化，请重新读取附件")
+    if Path(payload.get("fileName") or source).suffix.lower() in (".csv", ".tsv"):
+        from delimited_io import export_delimited
+        return export_delimited(source, output, payload)
     expected = payload.get("expected")
     if expected is not None:
         def coordinate(row):
@@ -81,7 +96,8 @@ def export(source, output, payload):
             raise ValueError("译文尚未覆盖本次任务的全部目标格，未生成文件")
     if output.exists() or source.resolve() == output.resolve():
         raise ValueError("输出文件已存在，请另存副本")
-    book = load_workbook(source, data_only=False)
+    with source.open('rb') as raw:
+        book = load_workbook(raw, data_only=False)
     changed, seen, skipped = {}, set(), []
     dimensions = {}
     allowed = {}

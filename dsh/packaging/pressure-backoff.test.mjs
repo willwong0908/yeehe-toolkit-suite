@@ -1,13 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {autoReplyOutOfRoom, pressureBackoff} from './pressure-backoff.mjs'
+import {replyOutOfRoom, noReplyFailure, pressureBackoff} from './pressure-backoff.mjs'
+import {pressureBudget,summaryBudget} from './context-budget.mjs'
 
-test('length-limited Auto summaries defer similar work only within the failed turn and span',async()=>{
+test('length-limited summaries defer similar work only within the failed turn and span',async()=>{
   let time = 0, calls = 0
   const agent = {session:{surface:{replaceGeneration:3}}}
   const guard = pressureBackoff(()=>time)
   const truncated = async()=>{calls++; throw Object.assign(Error('truncated'),{code:'MAX_TOKENS'})}
-  const run = (tokens, start=5)=>guard.run(agent,{start},tokens,truncated)
+  const run = (tokens, start=5)=>guard.run(agent,{start},tokens,truncated,'provider/model',65536)
   await assert.rejects(run(52000),/truncated/)
   for(const tokens of [52500,53000,54000])assert.equal(await run(tokens),null)
   assert.equal(calls,1)
@@ -29,13 +30,32 @@ test('cancellation and transient errors never suppress the next attempt',async()
   }
 })
 
-test('only main Auto calls clamped down to one token enter native overflow recovery',()=>{
+test('only main pi-ai calls clamped down to one token enter native overflow recovery',()=>{
   const auto = {provider:'yeehe-auto',model:'auto'}, model = {maxTokens:8192}
   const clamp = (_model, context, _requested)=>context.available
-  assert.equal(autoReplyOutOfRoom(auto,model,{available:1},clamp),true)
-  assert.equal(autoReplyOutOfRoom(auto,model,{available:2},clamp),false)
-  for (const extra of [{purpose:'compaction'},{purpose:'session-title'},{maxTokens:1},
-                       {provider:'personal'},{model:'custom'}]) {
-    assert.equal(autoReplyOutOfRoom({...auto,...extra},model,{available:1},clamp),false)
+  assert.equal(replyOutOfRoom(auto,model,{available:1},clamp),true)
+  assert.equal(replyOutOfRoom(auto,model,{available:2},clamp),false)
+  assert.equal(replyOutOfRoom({provider:'personal',model:'custom'},model,{available:1},clamp),true)
+  for (const extra of [{purpose:'compaction'},{purpose:'session-title'},{maxTokens:1}]) {
+    assert.equal(replyOutOfRoom({...auto,...extra},model,{available:1},clamp),false)
+  }
+})
+
+test('already-billed reasoning-only length stops have a non-retryable visible failure',()=>{
+  const message={stopReason:'length',content:[{type:'thinking',thinking:'…'}]}
+  assert.equal(noReplyFailure(message).failure.code,'YEEHE_MODEL_REPLY_TRUNCATED')
+  for(const block of [{type:'text',text:'partial'},{type:'toolCall',name:'tool'}]){
+    assert.equal(noReplyFailure({...message,content:[block]}),undefined)
+  }
+  assert.equal(noReplyFailure({...message,stopReason:'stop'}),undefined)
+})
+
+test('pressure and summary budgets fit each model including oversized output reservations',()=>{
+  for(const [window,output,expectedTrigger,expectedSummary] of [
+    [4096,4096,1536,512], [8192,2048,5120,1024], [65536,8192,45875,8192], [131072,4096,91750,4096]
+  ]) {
+    const {pressureBudgetTokens}=pressureBudget(window,output,8192)
+    assert.equal(Math.floor(Math.min(window*.7,pressureBudgetTokens)),expectedTrigger)
+    assert.equal(summaryBudget(8192,{context:{contextWindow:window},defaultMaxTokens:output}),expectedSummary)
   }
 })

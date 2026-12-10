@@ -87,9 +87,36 @@ def data_rows(rows, header_row, data_start):
     return header, iter(())
 
 
-def page(rows, offset=0, limit=20):
+def page(rows, offset=0, limit=20, *, column_offset=None, cell_offset=0):
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("请提供有效的读取位置与行数（1 至 100）")
+    if column_offset is not None:
+        if any(type(v) is not int or v < 0 for v in (column_offset, cell_offset)):
+            raise ValueError("列和单元格文本的读取位置须为非负整数")
+        result, clipped, chars = [], [], 0
+        has_more_rows = has_more_cols = False
+        for number, row in islice(rows, offset, offset + limit + 1):
+            values = []
+            cut = []
+            for i, x in enumerate(row[column_offset:column_offset+12], column_offset + 1):
+                if not isinstance(x, (int, float, bool)) and x is not None:
+                    text = str(x)
+                    if len(text) > cell_offset + 256:
+                        cut.append([number, i])
+                    x = text[cell_offset:cell_offset + 256]
+                values.append(x)
+            size = sum(len(str(x)) for x in values)
+            if len(result) == limit or (result and chars + size > 8192):
+                has_more_rows = True
+                break
+            chars += size
+            has_more_cols |= len(row) > column_offset + 12
+            clipped.extend(cut)
+            result.append({"row":number, "values":values})
+        return {"rows":result, "firstColumn":column_offset+1,
+                "nextOffset":offset+len(result) if has_more_rows else None,
+                "nextColumnOffset":column_offset+12 if has_more_cols else None,
+                **({"clippedCells":clipped, "nextCellOffset":cell_offset+256} if clipped else {})}
     chunk = list(islice(rows, offset, offset + limit + 1))
     return {"rows": [{"row": n, "values": [x if isinstance(x, (int, float, str, bool)) or x is None else str(x) for x in v]} for n, v in chunk[:limit]],
             "nextOffset": offset + limit if len(chunk) > limit else None}
@@ -98,8 +125,8 @@ def page(rows, offset=0, limit=20):
 @contextmanager
 def source_table_rows(path, selected):
     suffix = path.suffix.lower()
-    if suffix == ".csv":
-        sheet = "CSV"
+    if suffix in {".csv", ".tsv"}:
+        sheet = suffix[1:].upper()
         if selected and selected != sheet:
             raise ValueError("找不到指定的工作表")
         with path.open("rb") as binary:
@@ -114,7 +141,7 @@ def source_table_rows(path, selected):
             except UnicodeDecodeError:
                 encoding = "gb18030"
         with path.open(encoding=encoding,newline="") as stream:
-            yield [sheet],sheet,enumerate(csv.reader(stream),start=1)
+            yield [sheet],sheet,enumerate(csv.reader(stream, delimiter="\t" if suffix == ".tsv" else ","),start=1)
         return
     if suffix == ".xls":
         from term_extractor_app.ai_review.excel_compat import open_review_workbook

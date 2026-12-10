@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 REPO = Path(os.environ.get("YEEHE_DSH_REPO") or HERE.parents[1])
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(HERE))
-ALLOWED = {".xlsx", ".xlsm", ".xls", ".csv", ".xlf", ".xliff"}
+from document_sources import ADAPTERS, ALLOWED, cache_document, check_conversion, file_suffix, read as read_document
 
 
 def input_files(path):
@@ -42,11 +42,11 @@ def attachment_map(request):
 
 
 def attachment_path(item, root):
-    name = Path(item["name"]).name
+    name = Path(item.get("adapterName") or item["name"]).name
     source = Path(item["path"]).resolve(strict=True)
     suffix = Path(name).suffix.casefold()
     if suffix not in ALLOWED or not source.is_file():
-        raise ValueError("附件格式不支持，请选择 Excel、CSV 或 XLIFF 文件")
+        raise ValueError("附件格式不支持文件预处理。")
     if source.suffix.casefold() == suffix:
         return source
     # DSH can store a blob under an extensionless name. Readers select their
@@ -71,11 +71,12 @@ def attachment_path(item, root):
 
 def inspect(workspace, value, include_headers=True, selected_paths=None, attachments=None, root=None):
     attachments = attachments or {}
+    chat = {key:item for key,item in attachments.items() if not item.get("projectSource")}
     entries = []
     if value in attachments:
         keys = [value]
-    elif value is None and attachments:
-        keys = list(attachments) if selected_paths is None else [k for k in selected_paths if k in attachments]
+    elif value is None and chat:
+        keys = list(chat) if selected_paths is None else [k for k in selected_paths if k in chat]
     else:
         keys = []
     for key in keys:
@@ -83,7 +84,7 @@ def inspect(workspace, value, include_headers=True, selected_paths=None, attachm
         if Path(item["name"]).suffix.casefold() in ALLOWED:
             entries.append((key, attachment_path(item, root), item["name"]))
     scan_project = value not in attachments if value is not None else (
-        not attachments or selected_paths is not None and any(k not in attachments for k in selected_paths)
+        not chat or selected_paths is not None and any(k not in chat for k in selected_paths)
     )
     if scan_project:
         path = (workspace / (value or ".")).resolve(strict=True)
@@ -95,32 +96,41 @@ def inspect(workspace, value, include_headers=True, selected_paths=None, attachm
                 continue
             if not entry.resolve().is_relative_to(workspace):
                 raise ValueError("文件移出了当前项目")
-            entries.append((relative, entry, entry.name))
+            item = attachments.get(relative)
+            entries.append((relative, attachment_path(item, root) if item else entry, entry.name))
     files = []
     for relative, entry, name in entries:
-        suffix = entry.suffix.casefold()
+        suffix = file_suffix(name)
         if not entry.is_file() or name.startswith("~$") or suffix not in ALLOWED:
             continue
         sheets = {}
-        if include_headers and suffix == ".csv":
+        field_options = {}
+        if suffix in ADAPTERS:
+            if include_headers and suffix in {".xml", ".json", ".jsonl", ".ndjson"}:
+                result = read_document(entry, name, {})
+                if result.get("state") == "needs_selection":
+                    field_options = {k:v for k,v in result.items() if k in ("state","fields","fieldCount","nextOffset")}
+        elif include_headers and suffix in {".csv", ".tsv"}:
             with entry.open("rb") as binary:
                 utf16 = binary.read(2) in (b"\xff\xfe", b"\xfe\xff")
             for encoding in (("utf-16",) if utf16 else ("utf-8-sig", "gb18030")):
                 try:
                     with entry.open(encoding=encoding, newline="") as stream:
-                        sheets = {"CSV": [s.strip() for s in next(csv.reader(stream), []) if s.strip()]}
+                        sheets = {suffix[1:].upper(): [s.strip() for s in next(csv.reader(stream,delimiter="\t" if suffix == ".tsv" else ","), []) if s.strip()]}
                     break
                 except UnicodeDecodeError:
                     if encoding != "utf-8-sig":
                         raise ValueError("无法识别 CSV 编码")
         elif include_headers and suffix not in (".xlf", ".xliff"):
+            check_conversion(entry, name)
             from term_extractor_app.core import read_excel_header_metadata
             meta=read_excel_header_metadata(entry)
             sheets={s:[c["header"] for c in cols] for s,cols in meta["columns_by_sheet"].items()}
-        files.append({"path":relative,"name":name,**({"fileId":relative} if relative in attachments else {}),"headers":list(dict.fromkeys(h for cols in sheets.values() for h in cols)),
-                      "sheets":sheets,"type":"xliff" if suffix in (".xlf",".xliff") else "csv" if suffix==".csv" else "excel"})
+        kind = "document" if suffix in ADAPTERS else "csv" if suffix in {".csv",".tsv"} else "excel"
+        files.append({"path":relative,"name":name,**({"fileId":relative} if relative in chat else {}),"headers":list(dict.fromkeys(h for cols in sheets.values() for h in cols)),
+                      "sheets":sheets,"type":kind, **field_options})
     if not files:
-        raise ValueError("未找到 Excel、CSV 或 XLIFF 文件")
+        raise ValueError("未找到可提取的表格或文档。")
     types={f["type"] for f in files}
     return {"files": files, "fileType": next(iter(types)) if len(types)==1 else "mixed"}
 
@@ -133,18 +143,30 @@ def mapped_input(workspace, request, root=None):
     overrides={item["path"]:item for item in chosen or []}
     attachments = attachment_map(request)
     legacy_headers = not overrides or any("layouts" not in v for v in overrides.values()
-                                          if Path(attachments.get(v["path"], {}).get("name",v["path"])).suffix.lower() not in (".xlf", ".xliff"))
+                                          if file_suffix(attachments.get(v["path"], {}).get("name",v["path"])) not in ADAPTERS)
     discovered = inspect(workspace, request.get("path"), include_headers=legacy_headers, attachments=attachments, root=root,
                          selected_paths=overrides if chosen is not None else None)
     if set(overrides)-{f["path"] for f in discovered["files"]}:
         raise ValueError("所选文件不属于刚读取的项目路径")
-    paths,mappings,layouts=[],{},{}
+    paths,mappings,layouts,names_by_path=[],{},{},{}
     for f in discovered["files"]:
         if chosen is not None and f["path"] not in overrides:continue
         full=str(attachment_path(attachments[f["path"]],root) if f["path"] in attachments else workspace / f["path"])
-        paths.append(full)
-        if f["type"]=="xliff":continue
+        check_conversion(Path(full), f["name"])
+        display = f["name"] if f.get("fileId") else f["path"]
         config=overrides.get(f["path"],{})
+        if f["type"] == "document":
+            if root is None:
+                from backend import scoped_directory
+                root = scoped_directory(workspace, "classic")
+            cached, selection = cache_document(root, Path(full), display, config)
+            if cached is None:
+                raise ValueError(f["name"]+" 需要选择正文路径 fields。请用 read_rows 查看可选字段。")
+            paths.append(str(cached))
+            names_by_path[str(cached)] = display
+            continue
+        paths.append(full)
+        names_by_path[full] = display
         if "layouts" in config:
             from openpyxl.utils import column_index_from_string
             from term_extractor_app.excel_streaming import source_table_rows, data_rows
@@ -172,7 +194,7 @@ def mapped_input(workspace, request, root=None):
     if mode not in ("term","nontrans","both"):raise ValueError("请选择提取方式")
     return TaskInput(str(workspace),"",request.get("language") or "自动检测",500,5000,file_type=discovered["fileType"],
                      extraction_mode="nontrans_only" if mode=="nontrans" else "terms",export_review_sheet=True,
-                     input_files=paths,file_mappings=mappings,file_layouts=layouts,memoq_term_base_ids=request.get("termBaseIds") or [])
+                     input_files=paths,file_mappings=mappings,file_layouts=layouts,source_names=names_by_path,memoq_term_base_ids=request.get("termBaseIds") or [])
 
 
 def db_open(root):
@@ -191,7 +213,8 @@ def summary(data):
     row={k:data[k] for k in ("status","job","progress","total","message","outputFile","learned","scope","started","review") if k in data}
     files=(data.get("input") or {}).get("input_files") or []
     if files:
-        row["file"]=Path(files[0]).name + (" 等 "+str(len(files))+" 个文件" if len(files)>1 else "")
+        names = data["input"].get("source_names") or {}
+        row["file"]=names.get(files[0],Path(files[0]).name) + (" 等 "+str(len(files))+" 个文件" if len(files)>1 else "")
     return row
 
 

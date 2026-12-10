@@ -5,6 +5,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { workers } from './bridge.mjs'
 import { registerReviewIntake } from './intake.mjs'
+import { inspectOfficeInputs } from './office-inputs.mjs'
 import { advanceReview, parallelBatches } from './advance.mjs'
 import { runDriver, sameReviewModel } from './run-driver.mjs'
 
@@ -15,11 +16,11 @@ const str = {type:'string'}, req = {type:'string',required:true}, integer = {typ
 const strings = {type:'array',items:str}
 const object = {type:'object',additionalProperties:true}
 const mapping = {type:'object',additionalProperties:false,properties:{attachment_id:req,language:req,
-  scope:{type:'string',description:'Excel 填实际工作表名（例如 UI），CSV 或 TSV 填 table。'},header_row:integer,data_start_row:integer,source_language:str,source_column_index:integer,target_column_index:integer,reference_column_indexes:{type:'array',items:integer},
+  scope:{type:'string',description:'Excel 填实际工作表名；CSV、TSV 和 JSONL/NDJSON 填 table。JSONL 用 structure.headers 的字段索引，无需填表头行。'},header_row:integer,data_start_row:integer,source_language:str,source_column_index:integer,target_column_index:integer,reference_column_indexes:{type:'array',items:integer},
   source_pointer:str,target_pointer:str}}
 const ops = {
   status:['查看当前审校项目的任务和语言、进度、待确认学习问题。',{}],
-  readRows:['按物理行读取当前对话附件或已识别的审校附件，可指定工作表及翻页。attachmentId 接受 attached 列表中的 id 或识别后返回的 attachmentId。',{attachmentId:req,sheet:str,offset:integer,limit:integer}],
+  readRows:['按物理行读取表格，按段落读取文档。offset、limit 用于翻页，文档长段落可传 textOffset 查看后文。attachmentId 接受 attached 列表中的 id 或识别后返回的 attachmentId。',{attachmentId:req,sheet:str,offset:integer,limit:integer,textOffset:integer}],
   inspect:['读取当前工作区文件和附件 ID，表格从第一行开始。',{files:{...strings,required:true}}],
   attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或取得待审文件的 attachmentId 和实际内容。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
   importFeedback:['导入本项目已填写 agree/disagree 的审校结果 Excel，理由可选。使用 attached 返回的 fileId。caseOnly 是本次直接记为个案的条数，learningSubmitted 表示已提交后台学习。',{fileId:req}],
@@ -236,6 +237,10 @@ export function apply(ctx) {
     if(op!=='interruptRun')await ctx.yeeheWorkbench.requireKey()
     const project=await ctx.yeeheWorkbench.requireProject(sessionId,'review')
     if (deleting.has(sessionId)) throw new Error('项目正在删除')
+    if(op==='inspectStaged'||op==='inspect'){
+      const inspected=await inspectOfficeInputs(ctx.get('officeKit'),project,op,args,signal,(operation,input)=>pool.call(project,operation,input))
+      if(inspected)return inspected
+    }
     if(op==='importFeedback'){
       const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(sessionId)||[]
       const file=files.find(f=>f.id===args.fileId)
