@@ -57,6 +57,8 @@ def plugin_files(plugin):
     files = {"package.json": plugin / "package.json"}
     for name in manifest["files"]:
         path = plugin / name
+        if name == "model-capabilities.json":
+            path = ROOT.parent / "services/model_relay/model-capabilities.json"
         if name == "excel_streaming.py":
             path = ROOT.parent / "term_extractor_app" / name
         if path.is_dir():
@@ -168,16 +170,7 @@ def render_preset_limits(originals):
   auto: true
   thresholdRatio: 0.70
   headroomTokens: 8192
-  maxTokens: 8192
-  modelPolicies:
-    - provider: deepseek-official
-      model: deepseek-flash
-      headroomTokens: 65536
-      maxTokens: 65536
-    - provider: deepseek-official
-      model: deepseek-v4-pro
-      headroomTokens: 65536
-      maxTokens: 65536"""
+  maxTokens: 2147483647"""
         rows.append(row.replace(marker, marker + "\n" + textwrap.indent(config, indent)))
     return "\n".join(rows) + "\n"
 
@@ -192,6 +185,7 @@ def prepare_desktop_profile(profile, program):
     const presets = p.join(modules, '@deepseek-ai/dsh-web-app/presets');
     const adapted = [['@deepseek-ai/dsh-llm-pi-ai','lib/index.js'],
                      ['@deepseek-ai/dsh-compaction-basic','lib/index.js'],
+                     ['@deepseek-ai/dsh-llm-deepseek','lib/index.js'],
                      ['@earendil-works/pi-ai','dist/api/simple-options.js']];
     const readMeta = dir => JSON.parse(fs.readFileSync(p.join(dir, 'package.json'), 'utf8'));
     const root = fs.realpathSync(profile), adapters = new Set();

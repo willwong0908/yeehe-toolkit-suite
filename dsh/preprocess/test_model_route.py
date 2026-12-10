@@ -13,7 +13,7 @@ from term_extractor_app.dsh_provider import DshProviderSettings, request_complet
 ])
 def test_detached_worker_uses_the_selected_protocol_and_endpoint(protocol,path,key_header):
     settings=DshProviderSettings.from_identity(dict(key="test-only",model="selected",provider="fixture",
-                                                   baseURL="https://fixture.invalid/tenant/v1",protocol=protocol))
+                                                   baseURL="https://fixture.invalid/tenant/v1",protocol=protocol,maxTokens=128000))
     def handle(request):
         assert request.url.path==path
         assert request.headers[key_header] == ("Bearer test-only" if key_header=="authorization" else "test-only")
@@ -44,7 +44,7 @@ def test_only_the_legacy_official_contract_gets_the_historical_default():
 
 @pytest.mark.parametrize("protocol, field, budget, expected", [
     ("anthropic-messages", None, 24576, {"max_tokens":24576}),
-    ("anthropic-messages", None, None, {"max_tokens":8192}),
+    ("anthropic-messages", None, 128000, {"max_tokens":128000}),
     ("openai-completions", "max_tokens", 2048, {"max_tokens":2048}),
     ("openai-completions", None, 16384, {"max_completion_tokens":16384}),
     ("openai-completions", None, None, {}),
@@ -82,3 +82,13 @@ def test_legacy_completions_rejected_options_keep_budget_on_retry():
     asyncio.run(run())
     assert len(calls) == 3
     assert [body.get("max_tokens", body.get("max_completion_tokens")) for body in calls] == [14336]*3
+
+
+def test_messages_without_a_verified_budget_never_sends_an_arbitrary_default():
+    settings=DshProviderSettings.from_identity(dict(key="fixture",model="unknown",
+        protocol="anthropic-messages",baseURL="https://fixture.invalid"))
+    async def run():
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(ValueError, match="尚未提供最大输出额度"):
+                await request_completion(client,settings,[{"role":"user","content":"fixture"}])
+    asyncio.run(run())

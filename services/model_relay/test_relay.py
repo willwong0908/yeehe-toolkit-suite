@@ -25,7 +25,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             body = {"model": "gemini-3.8-flash", "purpose": purpose, "messages": []}
             with self.subTest(purpose=purpose):
                 payload = specialist_payload(body, route)
-                self.assertEqual(payload, {"model": body["model"], "messages": [], "max_tokens": 32768})
+                self.assertEqual(payload, {"model": body["model"], "messages": [], "max_tokens": 65536})
                 self.assertEqual(specialist_payload({**body, "max_tokens": 512}, route)["max_tokens"], 512)
                 alias = specialist_payload({**body, "max_completion_tokens": 16384}, route)
                 self.assertEqual(alias["max_tokens"], 16384)
@@ -79,7 +79,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                                 destination,packet,timeout=sent[-1]
                                 self.assertEqual(destination,base+"/chat/completions")
                                 parameter="max_completion_tokens" if PROVIDERS.get(actual)=="GPT" else "max_tokens"
-                                self.assertEqual(packet,{"messages":body["messages"],"model":actual,parameter:min(32768,caps[base][actual])})
+                                self.assertEqual(packet,{"messages":body["messages"],"model":actual,parameter:caps[base][actual]})
                                 self.assertEqual(timeout["read"],BATCH_DEADLINE_SECONDS)
                     self.assertEqual(len(sent),len(routes)*2)
                     for status in (401,402,403,429):

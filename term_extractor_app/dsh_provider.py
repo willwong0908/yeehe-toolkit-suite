@@ -71,8 +71,9 @@ async def request_completion(client, settings, messages, *, json_output=False, t
     if settings.protocol != "anthropic-messages":
         raise ValueError("当前模型协议不支持批处理")
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
-    # Messages requires max_tokens even on historical routes without a model budget.
-    payload = {"model": settings.model, "max_tokens": budget if budget is not None else 8192,
+    if budget is None:
+        raise ValueError("当前 Messages 模型尚未提供最大输出额度，请在模型配置中补充已核实的值")
+    payload = {"model": settings.model, "max_tokens": budget,
                "messages": [m for m in messages if m["role"] != "system"]}
     if system:
         payload["system"] = system

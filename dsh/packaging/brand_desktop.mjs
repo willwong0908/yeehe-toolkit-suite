@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join, normalize } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Readable } from 'node:stream'
-import { companyAutoProfile } from '../workbench/company-auto.mjs'
+import { companyModelRuntime, verifiedModelCapacities } from '../workbench/company-auto.mjs'
 import { patchCompanyWelcome, patchWelcomePreload } from './company-welcome.mjs'
 import { patchContextGuard, patchPressureBackoff } from './pressure-backoff.mjs'
 import { patchContextBudget, patchSmallWindowSafety } from './context-budget.mjs'
@@ -92,9 +92,28 @@ adapter = one(adapter, 'for (const [provider, profile] of profiles) declare(prov
 // Discoverable before sign-in. Inference still resolves the company credential.
 adapter = one(adapter, 'await this.config.resolveApiKey(provider, profile);',
   'if (provider !== "yeehe-auto") await this.config.resolveApiKey(provider, profile);')
-adapter = companyAutoProfile.toString() + '\n' + patchContextGuard(adapter, one)
+adapter = one(adapter,'const profiles = () => {','let companyRevision;\nconst profiles = () => {')
+adapter = one(adapter,'if (raw === lastRaw && memoized !== void 0) return memoized;',
+  'if (raw === lastRaw && memoized !== void 0 && companyRevision === yeeheCompanyRuntime.revision) return memoized;')
+adapter = one(adapter,'lastRaw = raw;','lastRaw = raw; companyRevision = yeeheCompanyRuntime.revision;')
+adapter = one(adapter,'return Promise.resolve().then(() => {\n\t\t\tconst snapshot = this.current();\n\t\t\treturn this.modelInfo(snapshot, provider, model);',
+  'return Promise.resolve().then(async () => {\n\t\t\tif (provider === "yeehe-auto") await yeeheCompanyRuntime.refresh(() => this.config.resolveApiKey(provider,this.profileOf(this.current(),provider)),_signal);\n\t\t\tconst snapshot = this.current();\n\t\t\treturn this.modelInfo(snapshot, provider, model);')
+adapter = one(adapter,'prepareCall(provider, model, _signal) {\n\t\tconst snapshot = this.current();',
+  'async prepareCall(provider, model, _signal) {\n\t\tif(provider==="yeehe-auto") await yeeheCompanyRuntime.refresh(() => this.config.resolveApiKey(provider,this.profileOf(this.current(),provider)),_signal);\n\t\tconst snapshot = this.current();')
+adapter = one(adapter,'async *streamWithSnapshot(options, snapshot) {',
+  'async *streamWithSnapshot(options, snapshot) {\n\t\tif(options.provider==="yeehe-auto"){await yeeheCompanyRuntime.refresh(() => this.config.resolveApiKey(options.provider,this.profileOf(snapshot,options.provider)),options.signal);snapshot=this.current();if([8192,32768].includes(options.maxTokens))options={...options,maxTokens:undefined};}')
+adapter = one(adapter,'context: { contextWindow: resolvedModel.contextWindow },',
+  'context: { contextWindow: resolvedModel.contextWindow },\n\t\t\tmaxOutputTokens: resolvedModel.maxTokens,')
+adapter = 'const yeeheCompanyRuntime=('+companyModelRuntime.toString()+')('+JSON.stringify(verifiedModelCapacities)+');\n' +
+  'const companyAutoProfile=()=>yeeheCompanyRuntime.profile();\n' + patchContextGuard(adapter, one)
 add(adapterPath, adapter)
 adaptedFiles.set(adapterPath, adapter)
+const officialPath='dsh/node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js'
+let official=asar.extractFile(source,normalize(officialPath)).toString('utf8')
+official=one(official,'const DEFAULT_MAX_TOKENS = 256e3;','const DEFAULT_MAX_TOKENS = 393216;')
+official=one(official,'maxTokens: config.maxTokens ?? 256e3,','maxTokens: config.maxTokens ?? 393216,')
+add(officialPath,official)
+adaptedFiles.set(officialPath,official)
 const compactionPath = 'dsh/node_modules/@deepseek-ai/dsh-compaction-basic/lib/index.js'
 const compaction = patchContextBudget(patchPressureBackoff(asar.extractFile(source, normalize(compactionPath)).toString('utf8'), one),one)
 add(compactionPath, compaction)

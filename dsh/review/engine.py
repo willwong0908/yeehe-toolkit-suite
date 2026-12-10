@@ -131,8 +131,6 @@ class AgentPackets:
             settings = DshProviderSettings if identity.get("protocol") else ProviderSettings
             traditional_batch = bool(getattr(self.context, "review_run", None) and not getattr(self.context, "agent_task", ""))
             budget = identity.get("maxTokens")
-            if traditional_batch and identity.get("provider") == "yeehe-auto" and model == "auto" and budget in (None, 8192):
-                budget = 32768
             return "DeepSeek", settings(
                 model=model, api_key=identity.get("key", "") if api_key_override is None else api_key_override,
                 base_url=identity.get("baseURL") or "https://api.deepseek.com", timeout_seconds=600 if traditional_batch else 120,

@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .auto_routing import PLAN_RATE, PROVIDERS, native_rate, period
+from .capabilities import capacity, fit_output
 from .ledger import BEIJING, price, try_auto_trace
 
 
@@ -195,6 +196,17 @@ async def forward_provider(provider, settings, body, account, client, ledger, ro
             raise ProviderUnavailable(503, f"{label}共享 Key 尚未配置")
         rates = native_rate(model, period(now, settings["holidays"])) if provider == "deepseek" else PLAN_RATE
         body = {**body, "model":model}
+        try:
+            limits = capacity(base,model,getattr(routing,"capacities",None))
+            # Auto's descriptor may have been cached before an operator changed
+            # the primary/fallback route. Respect the current endpoint ceiling.
+            maximum = limits.get("max_output_tokens")
+            for field in ("max_tokens", "max_completion_tokens"):
+                if maximum and type(body.get(field)) is int:
+                    body[field] = min(body[field], maximum)
+            body = fit_output(body, limits)
+        except ValueError as error:
+            raise HTTPException(400,str(error))
         if provider == "deepseek":
             if "max_completion_tokens" in body:
                 body.setdefault("max_tokens",body.pop("max_completion_tokens"))

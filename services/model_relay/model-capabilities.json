@@ -1,0 +1,151 @@
+{
+  "https://ark.cn-beijing.volces.com/api/plan/v3": {
+    "doubao-seed-2.0-mini": {
+      "context_window": 262144,
+      "max_output_tokens": 131072,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "doubao-seed-evolving": {
+      "context_window": 1048576,
+      "max_output_tokens": 262144,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "doubao-seed-2.1-pro": {
+      "context_window": 1048576,
+      "max_output_tokens": 262144,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "doubao-seed-2.1-lite": {
+      "context_window": 1048576,
+      "max_output_tokens": 262144,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "glm-5.4": {
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "glm-5.3": {
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "glm-5.3-flash": {
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "kimi-k3": {
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "kimi-k2.8-preview": {
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "deepseek-v4.1-flash": {
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "deepseek-v4.1-flash-economy": {
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "deepseek-v4-flash": {
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "deepseek-v4-pro": {
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "kimi-k3.1-pro": {
+      "context_window": 1048576,
+      "max_output_tokens": 1048576,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10"
+    },
+    "ark-code-latest": {
+      "context_window": 262144,
+      "max_output_tokens": 131072,
+      "source": "https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-plan-overview",
+      "verified_at": "2026-12-10",
+      "scope": "intersection_of_documented_plan_models"
+    }
+  },
+  "https://api.deepseek.com": {
+    "deepseek-flash": {
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "source": "https://api-docs.deepseek.com/api/list-models/",
+      "verified_at": "2026-12-10"
+    },
+    "deepseek-v4-pro": {
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "source": "https://api-docs.deepseek.com/api/list-models/",
+      "verified_at": "2026-12-10"
+    }
+  },
+  "https://api-slb.rayinai.com/v1": {
+    "gpt-6.1-terra": {
+      "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "verified_at": "2026-12-10",
+      "max_input_tokens": 922000
+    },
+    "gpt-6.2-sol": {
+      "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "verified_at": "2026-12-10",
+      "max_input_tokens": 922000
+    },
+    "claude-sonnet-5-5": {
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "source": "https://platform.claude.com/docs/en/models/sonnet-5-5/overview",
+      "verified_at": "2026-12-10"
+    },
+    "gemini-3.8-flash": {
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "source": "https://docs.cloud.google.cn/gemini/platform/models/gemini/3-8-flash",
+      "verified_at": "2026-12-10"
+    },
+    "gemini-4-hydrogen": {
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "source": "https://deepmind.google/models/model-cards/gemini-4-hydrogen/",
+      "verified_at": "2026-12-10",
+      "scope": "synchronous_chat"
+    },
+    "gemini-4-neon": {
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "source": "https://deepmind.google/models/model-cards/gemini-4-neon/",
+      "verified_at": "2026-12-10",
+      "scope": "synchronous_chat"
+    }
+  }
+}

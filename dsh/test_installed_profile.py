@@ -119,8 +119,8 @@ def test_all_native_presets_enable_adaptive_pressure():
     presets = ('standard','ptc','minimal','cordis')
     rendered = launch.render_preset_limits([template.format(name=preset) for preset in presets])
     assert rendered.count('headroomTokens: 8192\n') == len(presets)
-    assert rendered.count('maxTokens: 8192\n') == len(presets)
+    assert rendered.count('maxTokens: 2147483647\n') == len(presets)
     for config in rendered.split("name: '@deepseek-ai/dsh-compaction-basic'")[1:]:
         lines = [line.strip() for line in config.splitlines()]
         assert 'auto: true' in lines and 'thresholdRatio: 0.70' in lines
-        assert lines.count('maxTokens: 65536') == 2
+        assert 'modelPolicies:' not in lines

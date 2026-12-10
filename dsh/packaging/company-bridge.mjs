@@ -8,12 +8,13 @@ import {once} from 'node:events'
 export async function startCompanyBridge(caPath, endpoint = 'https://biz.iyeely.com:28480/model-relay/agent/v1/chat/completions') {
   const ca=readFileSync(caPath)
   const server=createServer((request,response)=>{
-    if(request.method!=='POST'||request.url!=='/v1/chat/completions'||request.headers.origin||
+    const models=request.method==='GET'&&request.url==='/v1/models'
+    if((!models&&(request.method!=='POST'||request.url!=='/v1/chat/completions'))||request.headers.origin||
        !/^Bearer yh1_[\w-]{43}$/.test(request.headers.authorization||'')){
       response.writeHead(403).end(); return
     }
-    const upstream=requestHttps(endpoint,{
-      method:'POST',ca,allowPartialTrustChain:true,rejectUnauthorized:true,
+    const upstream=requestHttps(models?endpoint.replace(/chat\/completions$/,'models'):endpoint,{
+      method:models?'GET':'POST',ca,allowPartialTrustChain:true,rejectUnauthorized:true,
       headers:{'Content-Type':'application/json',Authorization:request.headers.authorization,
         ...(request.headers['x-yeehe-batch'] && {'X-Yeehe-Batch':request.headers['x-yeehe-batch']})},
     },reply=>{
