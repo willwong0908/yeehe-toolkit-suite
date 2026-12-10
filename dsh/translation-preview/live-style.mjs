@@ -85,16 +85,33 @@ export function* exportedDrafts(data, records, getBatch, preserved, ref) {
     if((rec.reference?.errors||batch?.errors||[]).length)continue
     const direction=rec.reference?.direction||batch?.direction
     if(!direction)continue
-    const before=[]
-    for(const [j,g] of r.evidence.tm.entries()){
-      const id=rec.reference?.tmIds?.[j]||batch?.tmIds?.[rec.row-1]?.[j]
-      const hits=exact(g)
-      if(!id||hits.length>1)continue
-      before.push({id,hits:hits.length?[[hits[0].entry]]:[],digest:hits.length?digest(hits[0].target):null})
-    }
+    const ids=rec.reference?.tmIds||batch?.tmIds?.[rec.row-1]||[]
+    const before=exportBaseline(r.evidence.tm,ids)
     if(!before.length)continue
     yield {cell:digest([ref.attachmentId,ref.name,r.sheet,r.excelRow,r.targetCol]),file:ref.name,sheet:r.sheet,
       source:r.evidence.source,target:r.translation,direction,before}
+  }
+}
+
+function exportBaseline(groups,ids){
+  const before=[]
+  for(const [j,group] of groups.entries()){
+    const hits=exact(group)
+    if(!ids[j]||hits.length>1)continue
+    before.push({id:ids[j],hits:hits.length?[[hits[0].entry]]:[],digest:hits.length?digest(hits[0].target):null})
+  }
+  return before
+}
+
+export function* exportedWordDrafts(records,ref){
+  for(const {source,segmentId,translation,reference} of records){
+    if(!segmentId||!reference?.direction||reference.errors?.length||!reference.evidence?.tm?.length||
+       !translation||translation===source||source.length+translation.length>900)continue
+    const {direction}=reference
+    const before=exportBaseline(reference.evidence.tm,reference.tmIds||[])
+    if(!before.length)continue
+    const cell=digest([ref.attachmentId,ref.name,segmentId,direction])
+    yield {cell,file:ref.name,sheet:segmentId.split('#')[0],segmentId,source,target:translation,direction,before}
   }
 }
 

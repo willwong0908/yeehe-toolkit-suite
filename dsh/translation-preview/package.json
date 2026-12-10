@@ -29,7 +29,9 @@
     "style-jobs.mjs",
     "style-compaction.mjs",
     "specialist.mjs",
-    "workbook-run.mjs"
+    "workbook-run.mjs",
+    "word-run.mjs",
+    "docx_io.py"
   ],
   "engines": {
     "node": ">=24.9.0",

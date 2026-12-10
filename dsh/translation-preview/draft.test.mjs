@@ -25,7 +25,7 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   const modelRequests=[]
   let holdModel,partialReply
   const jobs=new Map()
-  apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{taskDelivery:()=>({update:(...args)=>updates.push(args),finish:(...args)=>deliveries.push(args)}),getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
+  apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{projectModel:()=>({provider:'yeehe-auto',model:'auto'}),taskDelivery:()=>({update:(...args)=>updates.push(args),finish:(...args)=>deliveries.push(args)}),getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
     executionJson:async (_route,_id,messages)=>{
       const request=JSON.parse(messages.at(-1).content)
       modelRequests.push(request)
@@ -197,6 +197,26 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   await nextTurn('new-request')
   event('turn/end',{reason:{kind:'aborted'}})
   assert.equal((await workbook({})).state,'interrupted')
+  const wordFile='界面 提示.docx'
+  execFileSync(python,['-c',[
+    'import sys,zipfile','p="<w:p><w:r><w:t>打开</w:t></w:r></w:p>"',
+    `with zipfile.ZipFile(sys.argv[1],"w") as z: z.writestr("word/document.xml", ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'+p+p+"</w:body></w:document>").encode())`
+  ].join('\n'),join(dir,wordFile)])
+  project.resources.sourceLanguage='中文';project.resources.targetLanguage='英语,日语'
+  await Array.fromAsync(stream({messages:[{...message,id:'word-export',content:[{type:'text',text:'翻译 @"'+wordFile+'"'}]}],sessionId:id},async function*(){}))
+  const info=await tools.yeehe_translation_context.execute({},exec)
+  assert.equal(info.tool,'yeehe_translation_word')
+  assert.equal(info.sheets,undefined)
+  const before=modelRequests.length
+  const wordTask=args=>tools.yeehe_translation_word.execute(args,exec)
+  const word=await wordTask({})
+  assert.equal(word.state,'completed',JSON.stringify(word))
+  assert.equal(word.uniqueSegments,1)
+  assert.equal(word.written,4)
+  assert.equal(word.files.length,2)
+  assert.equal(modelRequests.length-before,2)
+  assert.deepEqual((await wordTask({resume:true})).files,word.files)
+  assert.equal(modelRequests.length-before,2)
   project.module='review'
   await send('review')
   assert.deepEqual(service.reviewAttachments(id).map(f=>[f.name,f.path,'mapping' in f]),[[ref.name,join(dir,ref.name),false]])
