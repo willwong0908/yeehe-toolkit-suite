@@ -1,23 +1,21 @@
 // Injected into the pinned native pressure path. Explicit compaction and real
 // context-overflow recovery each have their own native path.
-export function pressureBackoff(now = Date.now) {
+export function pressureBackoff() {
   const failures = new WeakMap()
   return {
     clear(agent) { failures.delete(agent) },
-    async run(agent, range, tokens, compact, route, window) {
+    async run(agent, range, _tokens, compact, route) {
       const generation = agent.session.surface.replaceGeneration
       const previous = failures.get(agent)
-      // Within this turn a small appended tool result usually leaves most of
-      // the failed summary input unchanged. Recheck sooner on small windows.
-      const delta = Math.max(1, Math.min(4096, Math.floor(window / 16)))
-      if (previous && previous.route === route && previous.start === range.start && previous.generation === generation &&
-          Math.abs(previous.tokens - tokens) < delta && now() < previous.retryAt) return null
+      // Keep a failed prefix blocked for this turn until its surface changes.
+      if (previous && previous.route === route && previous.start === range.start &&
+          previous.generation === generation) return null
       failures.delete(agent)
       try {
         return await compact()
       } catch (error) {
         if (error?.code === 'MAX_TOKENS') {
-          failures.set(agent, {route, start:range.start, generation, tokens, retryAt:now()+60000})
+          failures.set(agent, {route, start:range.start, generation})
         }
         throw error
       }

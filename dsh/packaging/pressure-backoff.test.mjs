@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {replyOutOfRoom, noReplyFailure, pressureBackoff} from './pressure-backoff.mjs'
-import {pressureBudget,summaryBudget} from './context-budget.mjs'
+import {pressureBudget,summaryBudget,compactWithRecovery} from './context-budget.mjs'
 
 test('length-limited summaries defer similar work only within the failed turn and span',async()=>{
   let time = 0, calls = 0
@@ -12,15 +12,15 @@ test('length-limited summaries defer similar work only within the failed turn an
   await assert.rejects(run(52000),/truncated/)
   for(const tokens of [52500,53000,54000])assert.equal(await run(tokens),null)
   assert.equal(calls,1)
-  await assert.rejects(run(56500),/truncated/)
+  assert.equal(await run(56500),null)
   agent.session.surface.replaceGeneration++
   await assert.rejects(run(56500),/truncated/)
   await assert.rejects(run(56500,10),/truncated/)
   time += 60000
-  await assert.rejects(run(56500,10),/truncated/)
+  assert.equal(await run(56500,10),null)
   guard.clear(agent)
   await assert.rejects(run(56500,10),/truncated/)
-  assert.equal(calls,6)
+  assert.equal(calls,4)
 })
 test('cancellation and transient errors never suppress the next attempt',async()=>{
   const guard=pressureBackoff(), agent={session:{surface:{replaceGeneration:0}}}
@@ -52,10 +52,28 @@ test('already-billed reasoning-only length stops have a non-retryable visible fa
 
 test('pressure and summary budgets fit each model including oversized output reservations',()=>{
   for(const [window,output,expectedTrigger,expectedSummary] of [
-    [4096,4096,1536,512], [8192,2048,5120,1024], [65536,8192,45875,8192], [131072,4096,91750,4096]
+    [4096,4096,1536,4096], [8192,2048,5120,2048], [65536,8192,45875,8192], [131072,4096,91750,4096]
   ]) {
     const {pressureBudgetTokens}=pressureBudget(window,output,8192)
     assert.equal(Math.floor(Math.min(window*.7,pressureBudgetTokens)),expectedTrigger)
-    assert.equal(summaryBudget(8192,{context:{contextWindow:window},defaultMaxTokens:output}),expectedSummary)
+    assert.equal(summaryBudget(2147483647,{context:{contextWindow:window},defaultMaxTokens:output}),expectedSummary)
   }
+})
+
+
+test('a truncated summary retries one smaller balanced prefix and stops after a second failure',async()=>{
+  const range={start:1,end:4},session={surface:{nodes:[1,2,3,4]}}
+  const measurement={totalTokens:4000,nodes:session.surface.nodes.map(seq=>({seq,tokens:1000}))}
+  let calls=[]
+  const select=(_session,_measurement,retain)=>{assert.equal(retain,2000);return {start:1,end:2}}
+  const fail=()=>{throw Object.assign(Error('length'),{code:'MAX_TOKENS'})}
+  const value=await compactWithRecovery(range,session,measurement,select,async r=>{
+    calls.push(r);if(r.end===4)fail();return 'summary'
+  })
+  assert.equal(value,'summary')
+  assert.deepEqual(calls,[range,{start:1,end:2}])
+  calls=[]
+  await assert.rejects(compactWithRecovery(range,session,measurement,select,async r=>{calls.push(r);fail()}),/length/)
+  assert.equal(calls.length,2)
+  assert.equal(summaryBudget(2147483647,{maxOutputTokens:131072,defaultMaxTokens:8192}),131072)
 })

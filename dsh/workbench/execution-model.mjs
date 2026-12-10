@@ -27,12 +27,8 @@ export async function requestExecutionJson(llm,selection,sessionId,messages,purp
   // Native pi-ai already watches stream inactivity. A healthy, actively
   // streaming workbook batch may take longer than an ordinary tool call.
   const deadline=AbortSignal.timeout(batch ? 10*60_000 : 180_000)
-  // The immutable company profile materializes its 8192 chat default in
-  // saved routes. Change only the wire request, preserving run identity for
-  // resume and letting pi-ai clamp output to the actual remaining context.
-  const autoBatch=batch && selection.provider==='yeehe-auto' && selection.model==='auto' &&
-    (selection.maxTokens===undefined || selection.maxTokens===8192)
-  const options={...selection,...(autoBatch && {maxTokens:32768}),sessionId,system,messages:content,purpose,
+  // Existing saved values do not distinguish a user cap from a historical default.
+  const options={...selection,sessionId,system,messages:content,purpose,
     signal:signal?AbortSignal.any([signal,deadline]):deadline}
   let text='',finish,streamError
   try{

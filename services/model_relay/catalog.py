@@ -14,6 +14,8 @@ from .auto_routing import (DEEPSEEK_OFFPEAK_MODEL, DEEPSEEK_PEAK_MODEL, PLAN_RAT
                            PROVIDERS, SPECIALIST_MODELS, native_rate, period)
 from .ledger import BEIJING
 
+from .capabilities import capacity, declared
+
 ARK_SOURCE = "ARK_PLAN"
 DEFAULT_BASE = "https://api-slb.rayinai.com/v1"
 
@@ -41,14 +43,16 @@ def base_url(value):
 
 
 class Catalog:
-    def __init__(self, db, defaults, rates, *, routing=None):
+    def __init__(self, db, defaults, rates, *, routing=None, capacities=None):
         self.db, self.defaults, self.rates = db, defaults, rates
         self.routing = routing
+        self.capacities = capacities
         self.drafts = {}
         with db.db() as c:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,base TEXT NOT NULL,secret TEXT,revision INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS routes(model TEXT PRIMARY KEY,source TEXT NOT NULL,rate TEXT);
+            CREATE TABLE IF NOT EXISTS model_capacities(base TEXT,model TEXT,data TEXT NOT NULL,PRIMARY KEY(base,model));
             CREATE TABLE IF NOT EXISTS model_output_limits(base TEXT,model TEXT,output_limit INTEGER NOT NULL,PRIMARY KEY(base,model));
             """)
             for model, source in defaults.items():
@@ -82,13 +86,18 @@ class Catalog:
                 else:
                     provider, upstream = "deepseek", DEEPSEEK_OFFPEAK_MODEL
                     rate = native_rate(upstream, slot)
-            return dict(id=row["model"], upstream_model=upstream, source=ARK_SOURCE,
+            return dict(capabilities=self.limits(PROVIDERS[provider][1],upstream),id=row["model"], upstream_model=upstream, source=ARK_SOURCE,
                         base=PROVIDERS[provider][1], key=self.routing.key(provider), rate=rate,
                         translation=bool(row["translation"]), review=bool(row["review"]))
         key = row["secret"] or os.getenv("RAYIN_"+row["source"]+"_KEY","")
         rate = json.loads(row["rate"]) if row["rate"] else self.rates.get(row["model"]) if row["base"] == DEFAULT_BASE else None
-        return dict(id=row["model"],source=row["source"],base=row["base"],key=key,rate=rate,output_limit=row["output_limit"],
+        return dict(capabilities=self.limits(row["base"],row["model"]),id=row["model"],source=row["source"],base=row["base"],key=key,rate=rate,output_limit=row["output_limit"],
                     translation=bool(row["translation"]),review=bool(row["review"]))
+
+    def limits(self, base, model):
+        with self.db.db() as c:
+            row = c.execute("SELECT data FROM model_capacities WHERE base=? AND model=?",(base,model)).fetchone()
+        return capacity(base,model,self.capacities,json.loads(row[0]) if row else None)
 
     query = """SELECT r.*,s.base,s.secret,w.translation,w.review,l.output_limit FROM routes r
                JOIN sources s ON r.source=s.id LEFT JOIN switches w ON w.model=r.model
@@ -102,7 +111,7 @@ class Catalog:
         with self.db.db() as c:
             routes = [self.route(r) for r in c.execute(self.query+" ORDER BY r.rowid")]
         return [dict(id=r["id"],source=r["source"],priced=bool(r["rate"]),configured=bool(r["key"]),
-                     translation=r["translation"],review=r["review"]) for r in routes]
+                     translation=r["translation"],review=r["review"],**r["capabilities"]) for r in routes]
 
     async def discover(self, body, client):
         sid = body.get("source")
@@ -139,7 +148,7 @@ class Catalog:
             del self.drafts[next(iter(self.drafts))]
         ticket = uuid.uuid4().hex
         output_limits = {row["id"]:advertised_output_limit(row) for row in rows if isinstance(row,dict) and isinstance(row.get("id"),str)}
-        self.drafts[ticket] = dict(source=sid,base=base,key=key,ids=set(ids),output_limits=output_limits,until=now+600,
+        self.drafts[ticket] = dict(source=sid,base=base,key=key,ids=set(ids),output_limits=output_limits,capabilities={row["id"]:declared(row) for row in rows if isinstance(row,dict) and isinstance(row.get("id"),str)},until=now+600,
                                    revision=old["revision"] if old else None)
         routes = {r["id"]:r for r in self.models()}
         models = []
@@ -184,6 +193,10 @@ class Catalog:
                     raise HTTPException(400,"缺少模型费率："+model)
                 c.execute("INSERT OR REPLACE INTO routes VALUES(?,?,?)",(model,sid,stored))
                 c.execute("DELETE FROM model_output_limits WHERE base=? AND model=?",(draft["base"],model))
+                c.execute("DELETE FROM model_capacities WHERE base=? AND model=?", (draft["base"],model))
+                capability = draft["capabilities"][model]
+                if capability:
+                    c.execute("INSERT INTO model_capacities VALUES(?,?,?)",(draft["base"],model,json.dumps(capability)))
                 ceiling = draft["output_limits"][model]
                 if ceiling is not None:
                     c.execute("INSERT INTO model_output_limits VALUES(?,?,?)",(draft["base"],model,ceiling))

@@ -5,6 +5,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from .accounts import Accounts
+from .capabilities import auto_capacity
 
 from .auto_call import AutoResponse, forward_auto
 from .ledger import try_auto_trace
@@ -16,7 +17,7 @@ _TRACE_ID = r"(?:[0-9a-f]{24,32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
 _TRACE = re.compile(rf"(translation|review)/({_TRACE_ID})/([1-9][0-9]{{0,8}})/({_TRACE_ID})/({_TRACE_ID})")
 
 
-def install_company_routes(app, ledger, bearer, routing):
+def install_company_routes(app, ledger, bearer, routing, capacities=None):
     accounts = Accounts(ledger)
     password_slots = asyncio.Semaphore(3)
 
@@ -71,6 +72,13 @@ def install_company_routes(app, ledger, bearer, routing):
         if not found:
             raise HTTPException(404, "没有关联的批次")
         return {"recorded":True}
+
+    @app.get("/agent/v1/models")
+    async def models(request: Request):
+        staff(request)
+        limits = auto_capacity(routing, capacities)
+        return JSONResponse({"object":"list","data":[{"id":"auto","object":"model",**limits}]},
+                            headers={"Cache-Control":"no-store"})
 
     @app.post("/agent/v1/chat/completions")
     async def auto(request: Request):

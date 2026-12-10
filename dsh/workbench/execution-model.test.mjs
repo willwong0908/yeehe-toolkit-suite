@@ -7,7 +7,7 @@ import {gatewayHoldCodes} from './managed-models.mjs'
 const auto={provider:'yeehe-auto',model:'auto'}
 const messages=[{role:'user',content:'fixture'}]
 
-test('only workbook Auto requests replace the built-in chat output budget',async t=>{
+test('Auto requests inherit verified model ceilings while custom explicit budgets stay scoped',async t=>{
   const deadlines=[]
   t.mock.method(AbortSignal,'timeout',duration=>{
     deadlines.push(duration)
@@ -21,11 +21,11 @@ test('only workbook Auto requests replace the built-in chat output budget',async
   }}
   for(const [route,purpose] of [
     [auto,'yeehe-review'],[{...auto,maxTokens:8192},'yeehe-translation'],
-    [{...auto,maxTokens:2048},'yeehe-review'],[{provider:'personal',model:'x',maxTokens:8192},'yeehe-review'],
+    [{...auto,maxTokens:32768},'yeehe-review'],[{...auto,maxTokens:2048},'yeehe-review'],[{provider:'personal',model:'x',maxTokens:8192},'yeehe-review'],
     [auto,'yeehe-translation-style']
   ]) await requestExecutionJson(llm,route,'s',messages,purpose)
-  assert.deepEqual(sent,[32768,32768,2048,8192,undefined])
-  assert.deepEqual(deadlines,[600000,600000,600000,600000,180000])
+  assert.deepEqual(sent,[undefined,8192,32768,2048,8192,undefined])
+  assert.deepEqual(deadlines,[600000,600000,600000,600000,600000,180000])
 })
 
 test('native pi-ai length finish is classified before parsing and retains the visible prefix',async()=>{

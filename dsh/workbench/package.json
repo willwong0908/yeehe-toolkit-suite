@@ -34,6 +34,7 @@
     "managed-models.mjs",
     "company-account.mjs",
     "company-auto.mjs",
+    "model-capabilities.json",
     "legacy-route.mjs"
   ],
   "engines": {

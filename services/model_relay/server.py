@@ -19,6 +19,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from .ledger import Ledger, price, today
+from .capabilities import capacity, fit_output
 from .catalog import Catalog, DEFAULT_BASE
 from .agent import install_company_routes
 from .auto_routing import PROVIDERS as AUTO_PROVIDERS, Routing
@@ -28,7 +29,6 @@ from .staff_sheet import StaffSheet
 PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI",
              "gpt-6.1-terra":"GPT","gpt-6.2-sol":"GPT","claude-sonnet-5-5":"CLAUDE"}
 PURPOSES = {"translation","review"}
-BATCH_OUTPUT_TARGET = 32768
 BATCH_DEADLINE_SECONDS = 600
 
 
@@ -47,17 +47,23 @@ def specialist_payload(body, route, configured_limits=None):
         raise HTTPException(400, "输出 token 额度需为一个正整数")
     configured = (configured_limits or {}).get(base, {}).get(model)
     advertised = route.get("output_limit")
+    cap = route.get("capabilities") or capacity(base,model)
+    advertised = min([n for n in (advertised,cap.get("max_output_tokens")) if n is not None],default=None)
     limit = min((n for n in (configured, advertised) if n is not None), default=None)
     if requested:
         value = next(iter(requested.values()))
         if limit is not None and value > limit:
             raise HTTPException(400, f"请求的输出 token 额度 {value} 超过当前模型上限 {limit}")
-    elif limit is not None:
-        value = min(limit, BATCH_OUTPUT_TARGET)
-    elif base == DEFAULT_BASE and model == "gemini-3.8-flash":
-        value = BATCH_OUTPUT_TARGET
     else:
-        return data  # The upstream's default applies when its actual output limit is unknown.
+        value = limit
+    limits = {**cap, **({"max_output_tokens":value} if value else {})}
+    try:
+        fitted = fit_output({**data, **({"max_tokens":value} if value else {})},limits)
+    except ValueError as error:
+        raise HTTPException(400,str(error))
+    value = fitted.get("max_tokens")
+    if value is None:
+        return data
     if base == DEFAULT_BASE and PROVIDERS.get(model) == "GPT":
         parameter = "max_completion_tokens"
     elif (base == DEFAULT_BASE and model in PROVIDERS) or base in (AUTO_PROVIDERS["ark"][1], AUTO_PROVIDERS["deepseek"][1]):
@@ -148,7 +154,8 @@ def create_app():
         raise ValueError("需要配置负责人的飞书 open_id")
     db = Ledger(os.environ["RELAY_DB"])
     routing = Routing(db, master)
-    registry = Catalog(db, PROVIDERS, cfg["rates"], routing=routing)
+    routing.capacities = cfg.get("model_capabilities")
+    registry = Catalog(db, PROVIDERS, cfg["rates"], routing=routing,capacities=cfg.get("model_capabilities"))
     directory = StaffAdmin(db, master, cfg["users"])
     sheet = StaffSheet(os.environ.get("RELAY_STAFF_SHEET"), feishu)
 
@@ -205,7 +212,7 @@ def create_app():
             return
         raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe Monitor"'})
 
-    accounts = install_company_routes(app, db, credential, routing)
+    accounts = install_company_routes(app, db, credential, routing, cfg.get("model_capabilities"))
 
     @app.get("/admin/auto")
     async def get_auto(req:Request):
@@ -286,7 +293,7 @@ def create_app():
         user(req)
         if purpose not in PURPOSES:
             raise HTTPException(400,"用途无效")
-        return {"object":"list","data":[{"id":m["id"],"object":"model"} for m in registry.models()
+        return {"object":"list","data":[{"id":m["id"],"object":"model",**{k:m[k] for k in ("context_window","max_output_tokens","max_input_tokens") if k in m}} for m in registry.models()
                     if m[purpose] and m["priced"] and m["configured"]]}
 
     @app.get("/admin")
