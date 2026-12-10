@@ -107,3 +107,22 @@ def test_never_publish_partial_or_overwrite(tmp_path, failure):
     else:
         assert not output.exists()
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_spelling_annotations_do_not_split_a_word(tmp_path):
+    source, output = tmp_path / "proof.docx", tmp_path / "out.docx"
+    document = f"""<w:document xmlns:w="{W}"><w:body><w:p>
+<w:r><w:t>蒸</w:t></w:r><w:proofErr w:type="spellStart"/>
+<w:r><w:t>汽</w:t></w:r><w:proofErr w:type="spellEnd"/>
+<w:r><w:t>城</w:t></w:r>
+</w:p></w:body></w:document>"""
+    with ZipFile(source, "w") as archive:
+        archive.writestr("word/document.xml", document)
+    request, data = plan(source, output)
+    assert [row["text"] for row in data["segments"]] == ["蒸汽城"]
+    request["translations"][data["segments"][0]["id"]] = "Steam City"
+    docx_io.run(request)
+    with ZipFile(output) as archive:
+        root = etree.fromstring(archive.read("word/document.xml"))
+        assert "".join(root.xpath("//w:t/text()", namespaces=NS)) == "Steam City"
+        assert len(root.findall(".//w:proofErr", NS)) == 2

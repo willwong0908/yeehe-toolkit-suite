@@ -45,6 +45,10 @@ def document_segments(tree, part):
             active = None
             key = None
             for child in container:
+                # Word can mark a spelling range in the middle of a word.
+                # The marker has no visible text and does not change formatting.
+                if child.tag == w + "proofErr":
+                    continue
                 if child.tag != w + "r":
                     active = None
                     if child.tag in wrappers:
