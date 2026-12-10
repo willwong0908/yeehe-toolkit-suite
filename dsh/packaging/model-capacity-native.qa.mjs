@@ -97,7 +97,23 @@ try{
       assert.equal(info.context.contextWindow,1048576)
       assert.equal(info.maxOutputTokens,393216)
       assert.equal((await adapter.prepareCall('yeehe-auto','auto')).model.defaultMaxTokens,393216)
-      console.log('Branded native adapter refreshed context and output limits before resolve/prepare.')
+      const sent=[]
+      const current=adapter.current.bind(adapter)
+      adapter.current=()=>{
+        const snapshot=current()
+        snapshot.models.streamSimple=async function*(model,_context,options){
+          sent.push(options.maxTokens??model.maxTokens)
+          yield {type:'done',message:{stopReason:'stop',content:[{type:'text',text:'ok'}],
+            usage:{input:1,output:1,totalTokens:2,cacheRead:0,cacheWrite:0}}}
+        }
+        return snapshot
+      }
+      for(const maxTokens of [8192,32768,undefined]){
+        for await(const _ of adapter.stream({provider:'yeehe-auto',model:'auto',maxTokens,
+          messages:[{role:'user',content:[{type:'text',text:'fixture'}]}]})){}
+      }
+      assert.deepEqual(sent,[8192,32768,393216])
+      console.log('Branded native adapter refreshed model limits and preserved both explicit wire caps.')
     }finally{globalThis.fetch=oldFetch}
   }
   console.log('Native compaction passed: exact model output ceiling, smaller-prefix recovery, 9 repeated pressure events suppressed.')

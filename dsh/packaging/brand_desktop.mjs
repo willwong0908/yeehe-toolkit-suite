@@ -101,7 +101,7 @@ adapter = one(adapter,'return Promise.resolve().then(() => {\n\t\t\tconst snapsh
 adapter = one(adapter,'prepareCall(provider, model, _signal) {\n\t\tconst snapshot = this.current();',
   'async prepareCall(provider, model, _signal) {\n\t\tif(provider==="yeehe-auto") await yeeheCompanyRuntime.refresh(() => this.config.resolveApiKey(provider,this.profileOf(this.current(),provider)),_signal);\n\t\tconst snapshot = this.current();')
 adapter = one(adapter,'async *streamWithSnapshot(options, snapshot) {',
-  'async *streamWithSnapshot(options, snapshot) {\n\t\tif(options.provider==="yeehe-auto"){await yeeheCompanyRuntime.refresh(() => this.config.resolveApiKey(options.provider,this.profileOf(snapshot,options.provider)),options.signal);snapshot=this.current();if([8192,32768].includes(options.maxTokens))options={...options,maxTokens:undefined};}')
+  'async *streamWithSnapshot(options, snapshot) {\n\t\tif(options.provider==="yeehe-auto"){await yeeheCompanyRuntime.refresh(() => this.config.resolveApiKey(options.provider,this.profileOf(snapshot,options.provider)),options.signal);snapshot=this.current();}')
 adapter = one(adapter,'context: { contextWindow: resolvedModel.contextWindow },',
   'context: { contextWindow: resolvedModel.contextWindow },\n\t\t\tmaxOutputTokens: resolvedModel.maxTokens,')
 adapter = 'const yeeheCompanyRuntime=('+companyModelRuntime.toString()+')('+JSON.stringify(verifiedModelCapacities)+');\n' +
