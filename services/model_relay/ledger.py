@@ -79,6 +79,9 @@ class Ledger:
                     c.execute(f"ALTER TABLE calls ADD COLUMN {name} INTEGER")
             if "budget_hold" not in call_columns:
                 c.execute("ALTER TABLE calls ADD COLUMN budget_hold INTEGER NOT NULL DEFAULT 0")
+            for name in ("requested_model","reported_model"):
+                if name not in call_columns:
+                    c.execute(f"ALTER TABLE calls ADD COLUMN {name} TEXT")
             if "upstream_id" not in call_columns:
                 c.execute("ALTER TABLE calls ADD COLUMN upstream_id TEXT")
             columns = {row["name"] for row in c.execute("PRAGMA table_info(alerts)")}
@@ -126,6 +129,11 @@ class Ledger:
         with self.db(timeout=0) as c:
             c.execute("UPDATE auto_batch_attempts SET finished_at=?,call_id=?,response_model=?,outcome=? WHERE id=?",
                       (datetime.now(BEIJING).isoformat(),call_id,response_model,outcome,attempt))
+
+    def model_identity(self, rid, requested, reported=None):
+        with self.db() as c:
+            c.execute("UPDATE calls SET requested_model=?,reported_model=? WHERE id=?",
+                      (requested,reported,rid))
 
     def begin(self, uid, name, model, purpose, day, rid=None):
         rid = rid or uuid.uuid4().hex

@@ -29,8 +29,9 @@ export async function legacyRoute(ctx,selection) {
   const modelProfile=profile.models?.find(entry=>entry.id===selection.model)
   const info=await ctx.llm.resolveModelInfo?.(selection.provider,selection.model)
   const maxTokens=selection.maxTokens??modelProfile?.maxTokens??profile.maxTokens??info?.maxOutputTokens??info?.defaultMaxTokens
+  const upstream=selection.provider==='yeehe-auto'&&selection.maxTokens==null
   const maxTokensField=modelProfile?.compat?.maxTokensField??profile.compat?.maxTokensField
   return {provider:selection.provider,model:selection.model,protocol,baseURL:url.href.replace(/\/+$/,''),key,
-    ...(Number.isSafeInteger(maxTokens)&&maxTokens>0 && {maxTokens}),
+    ...(!upstream&&Number.isSafeInteger(maxTokens)&&maxTokens>0?{maxTokens}:{}),
     ...(protocol==='openai-completions' && ['max_tokens','max_completion_tokens'].includes(maxTokensField) && {maxTokensField})}
 }

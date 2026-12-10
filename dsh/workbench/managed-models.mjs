@@ -19,6 +19,7 @@ export const gatewayHoldCodes = new Set([
   'managed_model_429',
   'managed_model_pending',
   'managed_model_duplicate',
+  'managed_model_mismatch',
   'managed_upstream_credentials',
   'managed_upstream_quota',
 ])
@@ -105,6 +106,9 @@ export function createManagedModels({origin=managedModelOrigin, readKey, readSes
         if(typeof data?.detail==='string')detail=data.detail.trim()
       }catch{}
     }
+    const mismatch=res?.headers?.get?.('x-yeehe-model-mismatch')??res?.headers?.['x-yeehe-model-mismatch']
+    if(mismatch==='1')throw Object.assign(Error(detail||'上游返回的模型与所选模型不一致，已停止交付。'),
+      {code:'managed_model_mismatch',settled:true,billedPartial:true})
     const header=res?.headers?.get?.('x-yeehe-upstream-status')??res?.headers?.['x-yeehe-upstream-status']
     const upstreamStatus=Number(/^\d{3}$/.test(header)?header:/模型服务返回 (\d{3})/.exec(detail)?.[1])
     const settledRejection=new Set([400,401,402,403,404,422,429])

@@ -14,7 +14,7 @@ export function pressureBackoff() {
       try {
         return await compact()
       } catch (error) {
-        if (error?.code === 'MAX_TOKENS') {
+        if (['MAX_TOKENS','CONTEXT_WINDOW_EXCEEDED'].includes(error?.code)) {
           failures.set(agent, {route, start:range.start, generation})
         }
         throw error

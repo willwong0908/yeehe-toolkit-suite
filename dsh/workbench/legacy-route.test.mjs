@@ -19,6 +19,6 @@ test('detached Auto keeps explicit limits and only inherits when no cap is saved
   const auto={provider:'yeehe-auto',model:'auto'}
   for(const maxTokens of [8192,32768,undefined]){
     const route=await legacyRoute(ctx,{...auto,maxTokens})
-    assert.equal(route.maxTokens,maxTokens??393216)
+    assert.equal(route.maxTokens,maxTokens)
   }
 })

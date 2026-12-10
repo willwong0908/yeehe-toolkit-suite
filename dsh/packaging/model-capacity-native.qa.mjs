@@ -20,6 +20,8 @@ async function patched(pkg,transform,extra=''){
   let source=transform(readFileSync(original,'utf8'))
   source=source.replace(/from "([^"]+)"/g,(all,name)=>name.startsWith('node:')?all:
     'from '+JSON.stringify(resolve(name)))
+  source=source.replace('createRequire(import.meta.url)("../package.json")',
+    'createRequire(import.meta.url)('+JSON.stringify(join(modules,'@deepseek-ai',pkg,'package.json'))+')')
   const target=join(scratch,pkg+'.mjs')
   writeFileSync(target,source+'\n'+extra)
   return import(pathToFileURL(target))
@@ -28,7 +30,7 @@ try{
   const {Session}=await import(pathToFileURL(join(modules,'@deepseek-ai/dsh-session/lib/index.js')))
   const {BasicCompactionEngine,resolveConfig}=await patched('dsh-compaction-basic',
     s=>patchContextBudget(patchPressureBackoff(s,one),one),'export {resolveConfig};')
-  for(const failCount of [1,2]){
+  for(const failureCode of ['MAX_TOKENS','CONTEXT_WINDOW_EXCEEDED'])for(const failCount of [1,2]){
     const session=Session.create('capacity-'+failCount)
     session.append('turn/start',{turn:1})
     for(let i=0;i<8;i++)session.append('user/message',{id:'m'+i,role:'user',source:{kind:'user'},
@@ -42,7 +44,7 @@ try{
       llm:{resolveModelInfo:async()=>({context:{contextWindow:262144},maxOutputTokens:131072})}}
     engine.regionDependencies=()=>({
       meter:{measure,estimateMessage:()=>20},
-      summarize:async()=>{if(++calls<=failCount)throw Object.assign(Error('truncated'),{code:'MAX_TOKENS'})
+      summarize:async()=>{if(++calls<=failCount)throw Object.assign(Error('truncated'),{code:failureCode})
         return {provider:'fixture',model:'auto',summary:[{type:'text',text:'saved'}]}},
       recover:()=>false,
     })
@@ -97,23 +99,42 @@ try{
       assert.equal(info.context.contextWindow,1048576)
       assert.equal(info.maxOutputTokens,393216)
       assert.equal((await adapter.prepareCall('yeehe-auto','auto')).model.defaultMaxTokens,393216)
-      const sent=[]
-      const current=adapter.current.bind(adapter)
-      adapter.current=()=>{
-        const snapshot=current()
-        snapshot.models.streamSimple=async function*(model,_context,options){
-          sent.push(options.maxTokens??model.maxTokens)
-          yield {type:'done',message:{stopReason:'stop',content:[{type:'text',text:'ok'}],
-            usage:{input:1,output:1,totalTokens:2,cacheRead:0,cacheWrite:0}}}
-        }
-        return snapshot
+      const snapshot=adapter.current()
+      const sentinel=Error('captured transport options')
+      let sent
+      adapter.current=()=>({...snapshot,models:{getModel:snapshot.models.getModel.bind(snapshot.models),streamSimple:(_model,_context,options)=>{sent=options;throw sentinel}}})
+      for(const [maxTokens,upstream] of [[undefined,true],[393216,false],[32768,false],[8192,false],[512,false]]){
+        sent=undefined
+        await assert.rejects(async()=>{
+          for await(const _ of adapter.streamWithSnapshot({provider:'yeehe-auto',model:'auto',messages:[],maxTokens},adapter.current())){}
+        },error=>error===sentinel)
+        assert.ok(sent)
+        if(upstream){
+          assert.equal(typeof sent.onPayload,'function')
+          assert.deepEqual(sent.onPayload({model:'auto',max_tokens:8192,max_completion_tokens:8192}),
+            {model:'auto'})
+        }else{assert.equal(sent.maxTokens,maxTokens);assert.equal(sent.onPayload,undefined)}
       }
-      for(const maxTokens of [8192,32768,undefined]){
-        for await(const _ of adapter.stream({provider:'yeehe-auto',model:'auto',maxTokens,
-          messages:[{role:'user',content:[{type:'text',text:'fixture'}]}]})){}
+      const runtimeSource=join(process.env.YEEHE_DSH_QA_BRANDED_MODULES,'@deepseek-ai/dsh-llm/lib/index.js')
+      const {LlmRuntime}=await patched('dsh-llm',()=>readFileSync(runtimeSource,'utf8'))
+      const runtime=Object.create(LlmRuntime.prototype)
+      runtime.registration=()=>({adapter,provider:{id:'yeehe-auto'}})
+      runtime.streamWithRegistration=(options,prepared)=>runtime.adapterStream(options,prepared)
+      for(const prepared of [false,true])for(const maxTokens of [undefined,393216,8192,32768]){
+        sent=undefined
+        const call={provider:'yeehe-auto',model:'auto',...(maxTokens===undefined?{}:{maxTokens})}
+        let stream
+        if(prepared){
+          const bound=await runtime.prepareCall(call)
+          assert.equal(bound.adapterDefaults.maxTokens,maxTokens===undefined?true:undefined)
+          stream=bound.stream({...bound.config,messages:[]})
+        }else stream=runtime.stream({...call,messages:[]})
+        let terminal;for await(const chunk of stream){terminal=chunk}
+        assert.ok(sent,'runtime never reached transport for '+JSON.stringify({prepared,maxTokens,terminal}))
+        assert.equal(sent.maxTokens,maxTokens)
+        assert.equal(typeof sent.onPayload,maxTokens===undefined?'function':'undefined')
       }
-      assert.deepEqual(sent,[8192,32768,393216])
-      console.log('Branded native adapter refreshed model limits and preserved both explicit wire caps.')
+      console.log('Branded native adapter refreshed limits and preserved default-versus-explicit output policy at the real transport seam.')
     }finally{globalThis.fetch=oldFetch}
   }
   console.log('Native compaction passed: exact model output ceiling, smaller-prefix recovery, 9 repeated pressure events suppressed.')

@@ -36,10 +36,18 @@ def auto_capacity(routing, overrides=None):
     cfg = routing.settings()
     from .auto_routing import PROVIDERS
     routes = [(PROVIDERS[p][1], cfg[p]) for p in ("ark","deepseek") if routing.key(p)]
-    values = [capacity(base,model,overrides) for base,model in routes]
-    if not values or any(not all(k in v for k in FIELDS[:2]) for v in values):
-        return {}
-    return {k:min(v[k] for v in values if k in v) for k in FIELDS if any(k in v for v in values)}
+    if not routes:
+        return {"pass_through":True}
+    # Publish the selected primary. A fallback resolves its own capacity when used.
+    base, model = routes[0]
+    result = capacity(base,model,overrides)
+    if all(k in result for k in FIELDS[:2]):
+        return result
+    candidates = [info for base,_ in routes for info in VERIFIED.get(base,{}).values()]
+    return {**result,"pass_through":True,
+            "context_reference":max(info["context_window"] for info in candidates if info.get("context_window")),
+            "output_reference":max(info["max_output_tokens"] for info in candidates if info.get("max_output_tokens"))}
+
 
 def fit_output(body, limits):
     data = dict(body)

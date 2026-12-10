@@ -104,10 +104,26 @@ adapter = one(adapter,'async *streamWithSnapshot(options, snapshot) {',
   'async *streamWithSnapshot(options, snapshot) {\n\t\tif(options.provider==="yeehe-auto"){await yeeheCompanyRuntime.refresh(() => this.config.resolveApiKey(options.provider,this.profileOf(snapshot,options.provider)),options.signal);snapshot=this.current();}')
 adapter = one(adapter,'context: { contextWindow: resolvedModel.contextWindow },',
   'context: { contextWindow: resolvedModel.contextWindow },\n\t\t\tmaxOutputTokens: resolvedModel.maxTokens,')
+adapter = one(adapter,'...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },',
+  '...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },\n' +
+  '...(options.provider === "yeehe-auto" && options.maxTokens === void 0 ? {onPayload: payload => yeeheCompanyRuntime.payload(payload)} : {}),')
 adapter = 'const yeeheCompanyRuntime=('+companyModelRuntime.toString()+')('+JSON.stringify(verifiedModelCapacities)+');\n' +
   'const companyAutoProfile=()=>yeeheCompanyRuntime.profile();\n' + patchContextGuard(adapter, one)
+adapter = one(adapter,'if (replyOutOfRoom(options, model, context, clampMaxTokensToContext)) {',
+  'if (!(options.provider === "yeehe-auto" && yeeheCompanyRuntime.passThrough) && replyOutOfRoom(options, model, context, clampMaxTokensToContext)) {')
 add(adapterPath, adapter)
 adaptedFiles.set(adapterPath, adapter)
+// Once the runtime resolves a default, its numeric value can equal a user's
+// explicit cap. Use the original intent, not the number, at dispatch.
+const runtimePath='dsh/node_modules/@deepseek-ai/dsh-llm/lib/index.js'
+let llmRuntime=asar.extractFile(source,normalize(runtimePath)).toString('utf8')
+llmRuntime=one(llmRuntime, 'dispatch: (options) => adapterCall.stream(options)',
+  'dispatch: (options) => adapterCall.stream(options.provider === "yeehe-auto" && adapterDefaults.maxTokens === true ? {...options, maxTokens: void 0} : options)')
+llmRuntime=one(llmRuntime, 'dispatch = (options) => adapterCall.stream(options);',
+  'const inheritedMaxTokens = options.provider === "yeehe-auto" && options.maxTokens === void 0;\n' +
+  'dispatch = (options) => adapterCall.stream(inheritedMaxTokens ? {...options, maxTokens: void 0} : options);')
+add(runtimePath,llmRuntime)
+adaptedFiles.set(runtimePath,llmRuntime)
 const officialPath='dsh/node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js'
 let official=asar.extractFile(source,normalize(officialPath)).toString('utf8')
 official=one(official,'const DEFAULT_MAX_TOKENS = 256e3;','const DEFAULT_MAX_TOKENS = 393216;')
