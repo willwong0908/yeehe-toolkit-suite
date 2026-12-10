@@ -933,7 +933,7 @@ def _plan_from_agent(
             document = documents.get(attachment_id)
             if document is None:
                 continue
-            if document.file_type in {"excel", "csv", "tsv"} and mapping.get("target_column_index") is not None:
+            if document.file_type in {"excel", "csv", "tsv", "jsonl"} and mapping.get("target_column_index") is not None:
                 try:
                     target_column = int(mapping["target_column_index"])
                     source_column = (

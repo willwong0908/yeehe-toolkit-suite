@@ -34,6 +34,33 @@ def language_key(value):
     return aliases().get(text, text)
 
 
+def declared_language_choice(declared, choices):
+    """A generic UI choice can match a regional document, including zh vs zh-CN."""
+    def tag(value):
+        key = normalized(language_key(value))
+        base, _, region = key.partition("-")
+        # Some aliases fold en-GB/en-US into English; retain an explicitly requested region.
+        explicit = re.fullmatch(r"([a-z]{2,3})-(\w+(?:-\w+)*)", normalized(value))
+        if explicit:
+            base = normalized(language_key(explicit[1]))
+            if not region:
+                region = explicit[2]
+        return base, region
+
+    base, region = tag(declared)
+    matches = []
+    for choice in choices:
+        other, variant = tag(choice)
+        if base == other:
+            if region == variant:
+                return choice
+            if not region or not variant:
+                matches.append(choice)
+    if len(matches) > 1:
+        raise ValueError(f"文件语种 {declared} 同时匹配多个所选变体，请指定一个语向")
+    return matches[0] if matches else None
+
+
 def header_key(label, choices):
     text = normalized(label)
     known = aliases().get(text)

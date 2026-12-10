@@ -411,11 +411,11 @@ def add_attachment(session_id: str, filename: str, data: bytes) -> dict[str, Any
     return add_attachment_stream(session_id, filename, io.BytesIO(data))
 
 
-def add_attachment_stream(session_id: str, filename: str, stream: BinaryIO) -> dict[str, Any]:
+def add_attachment_stream(session_id: str, filename: str, stream: BinaryIO, *, stored_filename: str | None = None) -> dict[str, Any]:
     """Register an upload without parsing its contents or allocating its full size."""
     if not get_session(session_id):
         raise ValueError("审校会话不存在")
-    stored_path, digest, size = save_upload_stream(filename, stream)
+    stored_path, digest, size = save_upload_stream(stored_filename or filename, stream)
     attachment_id = uuid.uuid4().hex
     now = utc_now()
     try:

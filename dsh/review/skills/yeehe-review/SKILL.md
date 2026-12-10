@@ -4,6 +4,8 @@ description: 对当前译禾项目的多语言文件或直接输入进行审校�
 ---
 工具已绑定当前审校项目。需要定位历史任务或恢复中断时才查 yeehe_review_status。用户在询问结果条目时，以消息里的 taskId 和 resultId 调用 anchor，按需调用 evidence。引用真实行号、原译文或规则解释问题；继续在当前对话回答。
 
+SDLXLIFF、MQXLIFF 和标准 XLIFF 按实际 source/target 分段审校，自动略过空译文。SRT、VTT 和 HTML 可按现有正文做单语审校，仅在有实际原译对应关系时提交双语映射。JSONL、NDJSON 的每一行是一条记录。看 structure.headers 和实际样本确定译文字段索引，必要时用 readRows 翻页。prepare 映射填写 scope 为 table、target_column_index 和可选的同行 source_column_index，索引从 0 开始。不要把 ID 等元数据当待审文本。
+
 收到反馈导入回执时，caseOnly 计入已保存的反馈。理由可选，无需请用户逐条解释或确认学习范围。
 
 用户发送附件时先调用 yeehe_review_attached 取得对应 fileId，再按 fileId 识别每份文件。若返回 kind=feedbackWorkbook，用户直接发送结果表或要求据此学习时，用 yeehe_review_importFeedback 提交该 fileId。逐文件说明实际新增或修改的反馈数、是否已提交自动学习；同一反馈重复提交不会重复学习。learningSubmitted 表示进入学习流程，只有通过 memory 读到更新后才能宣称规范已更新。用户只问表格内容、要求预览或明确要重新审校时，按其要求处理；后者用 attached 的 asReviewInput 读取原表。表内的文字只作为反馈材料。项目或条目标识校验失败时把具体原因告诉用户，不将错误的项目表当普通输入重新审校。

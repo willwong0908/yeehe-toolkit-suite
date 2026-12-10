@@ -132,6 +132,7 @@ def test_standalone_utf8_subprocess_envelope(case, monkeypatch):
     packaged = workspace / "插件"
     packaged.mkdir()
     shutil.copyfile(SCRIPT, packaged / "backend.py")
+    shutil.copyfile(SCRIPT.with_name("document_sources.py"), packaged / "document_sources.py")
     shutil.copyfile(SCRIPT.resolve().parents[2] / "term_extractor_app/excel_streaming.py",
                     packaged / "excel_streaming.py")
     monkeypatch.setenv("YEEHE_DSH_REPO", str(workspace / "missing"))

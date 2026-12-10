@@ -4,6 +4,7 @@ import { dirname, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
+import {officeInputs} from './office-inputs.mjs'
 
 export const name = 'yeehe-preprocess'
 export const inject = ['tools', 'skills', 'sandboxPolicy', 'llm', 'yeeheWorkbench']
@@ -13,13 +14,15 @@ const skillPath = fileURLToPath(new URL('./skills/yeehe-preprocess/SKILL.md', im
 const taskId = { type: 'string', required: true, description: '此会话内预览生成的任务 ID。' }
 const scope = { type: 'string', required: true, description: '本次术语收录与排除范围。' }
 const fileInput = {type:'string',required:true,description:'inspect_source 返回的 path、当前聊天附件的 fileId 或唯一文件名，也可传项目相对路径。'}
+const fields = {type:'array',items:{type:'string'},description:'对 JSON 或 XML 选择 read_rows 实际返回的正文路径。'}
+const tableInput = name => /\.(xlsx|xlsm|xls|ods|csv|tsv)$/i.test(name)
 const operations = {
-  read_rows: {description:'读取项目文件的实际行列。指定工作表及 offset 可继续读取任意位置。',parameters:{
-    file:fileInput,sheet:{type:'string'},offset:{type:'integer'},limit:{type:'integer'}}},
+  read_rows: {description:'分页读取实际行列。offset、columnOffset 和 cellOffset 分别定位行、列与长文本，均从 0 起。',parameters:{
+    file:fileInput,sheet:{type:'string'},fields,fieldOffset:{type:'integer'},fieldPrefix:{type:'string'},offset:{type:'integer'},limit:{type:'integer'},columnOffset:{type:'integer'},cellOffset:{type:'integer'}}},
   preview: {
     description: '根据读取实际文件后确定的列与正文范围，预览拟提取的内容。先加载 yeehe-preprocess skill。',
     parameters: {
-      file: fileInput,
+      file: fileInput, fields,
       sheet: { type: 'string', description: '工作表名。' },
       headerRow:{type:'integer',description:'物理表头行，无表头为 0。'},dataStartRow:{type:'integer',description:'正文首行，从 1 开始。'},
       fullSample: {type:'boolean', description:'开头样例不足以确定范围时，通读选定列抽取差异样例。仅返回最多六条。'},
@@ -69,7 +72,7 @@ operations.tag_learn = {description:'用当前任务的原文行验证新 Tag �
     examples:{type:'array',required:true,items:{type:'object',additionalProperties:false,properties:{row:{type:'integer',required:true},text:{type:'string',required:true}}}}}}
 operations.classic_start = {description:'按工作表、正文起始行和列字母启动多文件批处理，支持术语、非译或联合提取。',parameters:{
   path:{...textParam,description:'未附文件时使用项目文件夹。'},headers:strings,language:textParam,mode:textParam,scope:textParam,termBaseIds:strings,
-  files:{type:'array',items:{type:'object',additionalProperties:false,properties:{path:{...textParam,required:true},headers:strings,sheets:{type:'object',additionalProperties:true},layouts:{type:'object',description:'按表名填 {headerRow,dataStartRow,columns:[列字母]}。',additionalProperties:true}}}}}}
+  files:{type:'array',items:{type:'object',additionalProperties:false,properties:{path:{...textParam,required:true},fields,headers:strings,sheets:{type:'object',additionalProperties:true},layouts:{type:'object',description:'按表名填 {headerRow,dataStartRow,columns:[列字母]}。',additionalProperties:true}}}}}}
 for (const [op, description] of Object.entries({classic_status:'查看批处理进度。',classic_stop:'停止并保存进度。',classic_resume:'继续上一次中断的批处理。',classic_open:'打开批处理导出的 Excel。'})) {
   operations[op] = {description,parameters:{}}
 }
@@ -239,6 +242,8 @@ function historyTracking(ctx) {
     if(op==='confirm')delivery?.update('正在准备提取')
     if(op==='finish')delivery?.update('正在整理提取结果')
     try{
+      attachments = await officeInputs(ctx.get('officeKit'),op,args,sessionId,workspace,signal,attachments,
+        opts=>runBackend('inspect_source',opts,sessionId,workspace,signal,identity,attachments))
       const value=await runBackend(op,args,sessionId,workspace,launch?undefined:signal,identity,attachments)
       if(starting&&value.job)startDelivery(sessionId,workspace,'classic-'+value.job)
       for(const item of (op==='history'?value.items:[value]))record(sessionId,workspace,item)
@@ -279,7 +284,7 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
   if(args.path)args={...args,path:resolveFile(args.path)}
   if(args.files)args={...args,files:args.files.map(f=>({...f,path:resolveFile(f.path)}))}
   const label=value=>files.find(f=>f.id===value)?.name||value
-  if(op==='preview'&&!/\.(xlf|xliff)$/i.test(label(args.file))&&
+  if(op==='preview'&&tableInput(label(args.file))&&
     (!args.column||!Number.isInteger(args.headerRow)||!Number.isInteger(args.dataStartRow)))
     throw Error('请读取实际工作表，指定 column、headerRow 和 dataStartRow。')
   if(op==='classic_start') args={...preferences,...args}
@@ -305,12 +310,12 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
       }
       if (!args.files.length) throw new Error('请选择要处理的文件。')
       const lines = args.files.map(file => {
-        if (!/\.(xlf|xliff)$/i.test(label(file.path)) && !Object.keys(file.layouts||{}).length)
+        if (tableInput(label(file.path)) && !Object.keys(file.layouts||{}).length)
           throw Error('请先读取 '+file.path+'，提交每张待处理表的 layouts。')
         const mapping = file.layouts ? Object.entries(file.layouts).map(([sheet, layout]) =>
           sheet+' · '+layout.columns.join('、')+' 列，从第 '+layout.dataStartRow+' 行开始').join(' / ') : file.sheets ? Object.entries(file.sheets).map(([sheet, cols]) => sheet + ' · ' + cols.join('、')).join(' / ')
           : (file.headers ?? args.headers ?? []).join('、')
-        return [label(file.path), mapping].filter(Boolean).join(' · ')
+        return [label(file.path), mapping, file.fields?.join('、')].filter(Boolean).join(' · ')
       })
       question = [({term:'提取术语', nontrans:'识别非译元素', both:'提取术语与非译元素'})[mode],
         args.scope, mode === 'nontrans' ? '' : '术语导出前自动复核已提取术语的价值和分类。', '共 ' + args.files.length + ' 个文件', ...lines].filter(Boolean).join('\n')
@@ -391,7 +396,9 @@ export function apply(ctx) {
           if (typeof sessionId !== 'string' || !sessionId) throw new Error('请先选择项目会话。')
           const project=await ctx.yeeheWorkbench.requireProject(sessionId, 'preprocess')
           const identity = op==='classic_stop'?undefined:await requireDeepSeekKey(ctx,sessionId,['classic_start','classic_resume','review_step'].includes(op))
-          const value = await trackedBackend(op,args,sessionId,project.cwd,request.signal,identity)
+          const files = ['inspect_source','read_rows','preview','classic_start'].includes(op)
+            ? ctx.get('yeeheTranslationPreview')?.preprocessAttachments?.(sessionId) || [] : []
+          const value = await trackedBackend(op,args,sessionId,project.cwd,request.signal,identity,files)
           return reply({ ok: true, value })
         } catch (error) {
           return reply({ ok: false, error: { code: 'yeehe/preprocess-error', message: error.message, details: {} } })

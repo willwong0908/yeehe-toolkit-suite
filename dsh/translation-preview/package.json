@@ -7,6 +7,7 @@
   "exports": {
     ".": "./index.mjs",
     "./client": "./client.mjs",
+    "./file-formats": "./file-formats.mjs",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
@@ -31,7 +32,13 @@
     "specialist.mjs",
     "workbook-run.mjs",
     "word-run.mjs",
-    "docx_io.py"
+    "docx_io.py",
+    "file-formats.mjs",
+    "localization_io.py",
+    "text_io.py",
+    "structured_io.py",
+    "resource_io.py",
+    "delimited_io.py"
   ],
   "engines": {
     "node": ">=24.9.0",

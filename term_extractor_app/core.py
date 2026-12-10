@@ -328,6 +328,7 @@ def read_source_records(
     file_mappings: Optional[Dict[str, Dict[str, Sequence[str]]]] = None,
     progress_callback: Optional[Callable[[Dict[str, object]], None]] = None,
     file_layouts: Optional[dict] = None,
+    source_names: Optional[Dict[str,str]] = None,
 ) -> Tuple[List[SourceRecord], List[str]]:
     records: List[SourceRecord] = []
     processed_files: List[str] = []
@@ -347,22 +348,34 @@ def read_source_records(
         total_files = scan_result.file_count
 
     for index, (filename, file_path) in enumerate(zip(filenames, file_paths), start=1):
+        display = (source_names or {}).get(file_path,filename)
         if progress_callback:
             progress_callback(
                 {
                     "stage": "READING_FILES",
-                    "current_file": filename,
+                    "current_file": display,
                     "current": index,
                     "total": total_files,
-                    "message": "正在读取 {0}".format(filename),
+                    "message": "正在读取 {0}".format(display),
                 }
             )
 
         suffix = Path(file_path).suffix.lower()
         if suffix in {".xlsx", ".xlsm", ".xls"}:
             effective_type = "excel"
-        elif suffix == ".csv":
+        elif suffix in {".csv", ".tsv"}:
             effective_type = "csv"
+        elif suffix == ".yhsegments" and requested_files:
+            import sqlite3
+            from contextlib import closing
+            snapshot = Path(file_path)
+            with closing(sqlite3.connect(snapshot.as_uri()+"?mode=ro",uri=True)) as db:
+                display, = db.execute("SELECT name FROM metadata").fetchone()
+                for number, location, text in db.execute("SELECT n,location,source FROM segments ORDER BY n"):
+                    records.append(SourceRecord(record_id=f"{snapshot.parent.name}:{number}", file_name=display,
+                        source_type="document",sheet_or_unit=location,row_index=number,column_name="原文",text=text))
+            processed_files.append(display)
+            continue
         elif suffix in {".xlf", ".xliff"}:
             effective_type = "xliff"
         else:
@@ -378,10 +391,10 @@ def read_source_records(
                         for letter, col in columns:
                             text = _clean_text(values[col]) if col < len(values) else ""
                             if text:
-                                records.append(SourceRecord(record_id=f"{filename}:{sheet}:{number}:{letter}",
-                                    file_name=filename, source_type=effective_type, sheet_or_unit=sheet,
+                                records.append(SourceRecord(record_id=f"{display}:{sheet}:{number}:{letter}",
+                                    file_name=display, source_type=effective_type, sheet_or_unit=sheet,
                                     row_index=number, column_name=letter, text=text))
-            processed_files.append(filename)
+            processed_files.append(display)
             continue
         current_mapping = None
         if file_mappings and (file_path in file_mappings or filename in file_mappings):
@@ -389,18 +402,35 @@ def read_source_records(
         elif sheet_selections is not None:
             current_mapping = sheet_selections
         current_headers = _normalize_header_names([h for values in (current_mapping or {}).values() for h in values]) if current_mapping is not None else header_names
+        start = len(records)
         if effective_type == "excel":
             records.extend(_read_excel_records(file_path, current_headers, current_mapping))
         elif effective_type == "csv":
-            records.extend(_read_csv_records(file_path, current_headers))
+            if suffix == ".tsv":
+                from .excel_streaming import source_table_rows
+                with source_table_rows(Path(file_path), "TSV") as (_, sheet, rows):
+                    _, labels = next(rows, (0, ()))
+                    cols = [(i,h) for i,h in enumerate(labels) if h in current_headers]
+                    for number, values in rows:
+                        for i, label in cols:
+                            if i < len(values) and (text := _clean_text(values[i])):
+                                records.append(SourceRecord(record_id=f"{filename}:{number}:{label}",file_name=filename,
+                                    source_type="csv",sheet_or_unit=sheet,row_index=number,column_name=label,text=text))
+            else:
+                records.extend(_read_csv_records(file_path, current_headers))
         else:
             records.extend(_read_xliff_records(file_path))
-        processed_files.append(filename)
+        if display != filename:
+            for record in records[start:]:
+                record.file_name = display
+                record.record_id = display + ":" + record.record_id
+        processed_files.append(display)
 
     unique_records = []
     seen_keys = set()
     for record in records:
         key = (
+            record.record_id if record.source_type == "document" else None,
             record.file_name,
             record.sheet_or_unit,
             record.row_index,

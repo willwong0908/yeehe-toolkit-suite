@@ -9,9 +9,10 @@ import * as demo from './model.mjs'
 import {defineTool} from '@deepseek-ai/dsh-tools'
 import {learnChatStyle} from './chat-learning.mjs'
 import {styleInventory,compactStyle,expandStyleGroup} from './style-compaction.mjs'
-import {selectAttachment} from './attachments.mjs'
+import {selectAttachment,sessionFileHistory} from './attachments.mjs'
 import {parallelBatches,runWorkbook} from './workbook-run.mjs'
-import {runWord} from './word-run.mjs'
+import {runDocument} from './word-run.mjs'
+import {fileFormat,languageTag,convertedAttachment,validFileTranslation} from './file-formats.mjs'
 import {workbookResources} from './workbook-resources.mjs'
 import {exportedDrafts,exportedWordDrafts,unambiguousDrafts,findStyleChanges} from './live-style.mjs'
 import {styleSchema,sampleDrafts,queueDrafts,migrateStyleHistory,cancelStyleJobs,claimStyleJob,currentDrafts,postponeStyleJob,yieldStyleJob,saveObservation,takeEdits,finishLearning,addLearnedStyles,queueStyleCompaction,finishStyleCompaction} from './style-jobs.mjs'
@@ -21,7 +22,7 @@ import languageAliases from './language-aliases.json' with {type:'json'}
 export const name = 'yeehe-translation-preview'
 export const inject = ['yeeheWorkbench','tools','llm','sandboxPolicy','systemPrompt','jobs']
 const workbookTool = fileURLToPath(new URL('./workbook.py', import.meta.url))
-const wordTool=fileURLToPath(new URL('./docx_io.py',import.meta.url))
+const fieldsParameter={type:'array',items:{type:'string'},description:'结构化文件要处理的字段路径。使用 context 返回的路径。'}
 
 const previewEnabled = () => process.env.YEEHE_TRANSLATION_PREVIEW === '1'
 const snapshotId = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,16)
@@ -68,7 +69,7 @@ function python(args, payload, signal) {
     child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk })
     child.stderr.setEncoding('utf8').on('data', s => { err = (err + s).slice(-1200) })
     child.once('error', reject)
-    child.once('close', code => code === 0 ? resolve(output) : reject(Error(err.trim() || 'Excel 文件操作未完成')))
+    child.once('close', code => code === 0 ? resolve(output) : reject(Error(err.trim() || '文件操作未完成')))
     child.stdin.on('error', () => {})
     child.stdin.end(payload ? JSON.stringify(payload) : undefined)
   })
@@ -77,7 +78,7 @@ function python(args, payload, signal) {
 export function apply(ctx) {
   ctx.effect(() => ctx.yeeheWorkbench.registerHelp('AI 翻译',
     '点左侧「AI 翻译」，在旁边选择项目，首次使用可点「+」选择项目文件夹。',
-    '把 Excel 或 Word（.docx）拖进聊天框，选好目标语种、术语库和记忆库即可发送。助手读取各张工作表，判断原文、译文列和正文起始行，有歧义时可直接在对话说明哪张表、哪两列。也可以补充本次要求，例如「先试译前五行，对白更口语一些」。Excel 回填译文列，Word 交付保留原文档结构的译文副本。'),
+    '把要翻译的表格、Word、PowerPoint、文本、字幕或本地化资源拖进聊天框，选好目标语种后发送。表格回填译文列，XLIFF 填写可译目标，文本型 PDF 交付按页排列的 TXT。可在聊天补充术语、风格或范围。'),
     'AI 翻译使用说明')
   const pending = new Map()
   const liveResources = (payload,signal) => python([fileURLToPath(new URL('./memoq_resources.py',import.meta.url))],payload,signal).then(JSON.parse)
@@ -107,7 +108,7 @@ export function apply(ctx) {
     for(const id of executionTurns.keys())stopTranslation(id)
   })
   ctx.systemPrompt?.section({name:'yeehe-translation-model',order:222,text:({agent})=>
-    isPreview(agent?.session?.id)?`翻译整个 .docx 优先一次调用 yeehe_translation_word；源语种尚不明确时可用 context(limit:3) 读短摘录。附件的原文与参考由后台读取，导出会逐项校验结构和覆盖，收到回执即交付；只有用户要求视觉排版核验时才另外按页查看。若用户指定双语对照、选段等特殊输出且该工具未支持，请保留用户要求。翻译 Excel 时用 yeehe_translation_context 按需浏览实际工作表。结合内容、已有译文和用户指定的语种判断原文列、目标列和正文首行；第一行也可能是正文。仍有实质歧义才询问。回填同一文件时，把本次范围内所有工作表和语向的 layouts 一次传给 yeehe_translation_workbook。插件按所选模型自动查库、最多并发 ${parallelBatches} 批并统一导出。返回 running 就结束本轮等通知，completed 直接交付回执文件。incomplete 表示部分译文已保存，告知剩余条数，等用户要求继续后传 resume:true。待核对用量的批次保留原编号，禁止用新任务绕过。试译按返回的 resumeBatchId 带原条目续跑。`:''})
+    isPreview(agent?.session?.id)?`翻译完整附件调用 yeehe_translation_file。TXT、Word、PowerPoint、文本 PDF、Markdown、字幕、网页、本地化 XML/JSON、XLIFF 等由插件按格式读取和导出。源语种有歧义、JSON 等需选择文本字段或找不到列时，调用 context 按页读取必要的位置，fields 传实际路径。旧版 Office 和 OpenDocument 将由桌面转换组件转换为现代 Office 副本；PDF 导出 TXT；要求保留 PDF 版式或需要 OCR 时须说明并按实际需求处理。收到回执即交付，只有用户要求视觉排版核验时才按页查看。如用户要求选段、特殊排版，不能擅自改做整份。翻译 Excel、CSV、TSV 时用 yeehe_translation_context 按需浏览实际工作表。结合内容、已有译文和用户指定的语种判断原文列、目标列和正文首行；第一行也可能是正文。仍有实质歧义才询问。回填同一文件时，把本次范围内所有工作表和语向的 layouts 一次传给 yeehe_translation_workbook。插件按所选模型自动查库、最多并发 ${parallelBatches} 批并统一导出。返回 running 就结束本轮等通知，completed 直接交付回执文件。incomplete 表示部分译文已保存，告知剩余条数，等用户要求继续后传 resume:true。待核对用量的批次保留原编号，禁止用新任务绕过。试译按返回的 resumeBatchId 带原条目续跑。`:''})
   function resourcesForTurn(id){return turnResources.get(id)?.resources || selected(read(id))}
   ctx.systemPrompt?.section({name:'yeehe-translation-export',order:221,text:({agent})=>
     isPreview(agent?.session?.id)?'试译、聊天翻译或需要自行筛选离散行时，可组合 context、references 和 batch。指定翻译模型的试译交给 batch，跟随对话模型时也可直接回答。手动筛选的结果需要文件时，收齐译文后调用一次 export。附件找不到时用 @ 指明或补传。':''})
@@ -128,7 +129,7 @@ export function apply(ctx) {
   function nativeAttachment(id,mention) {
     const match=/^@(?:"([^"\n\r]+)"|([^\s"]+))$/u.exec(mention)
     const path=match?.[1]||match?.[2]
-    if(!path||!/[.](xlsx|xlsm|csv|tsv|docx)$/i.test(path)||/[\u0000-\u001f]/u.test(path))throw Error('请选择待处理的文件引用。')
+    if(!path||/[\u0000-\u001f]/u.test(path))throw Error('请选择待处理的文件引用。')
     const localPath=resolve(ctx.yeeheWorkbench.getProject(id).cwd,path)
     return {name:basename(localPath),attachmentId:'local:'+createHash('sha256').update(localPath).digest('hex'),localPath}
   }
@@ -136,27 +137,37 @@ export function apply(ctx) {
     const files=[]
     for(const block of message.content){
       if(block.type==='file')files.push(block.attachment)
-      else if(block.type==='text')for(const item of block.text.matchAll(/(?:^|\s)(@(?:"[^"\r\n]+[.](?:xlsx|xlsm|csv|tsv|docx)"|[^\s"]+[.](?:xlsx|xlsm|csv|tsv|docx)))(?=\s|$)/giu)){
-        if(!/[.]docx"?$/iu.test(item[1])||isPreview(id))files.push(nativeAttachment(id,item[1]))
+      else if(block.type==='text')for(const item of block.text.matchAll(/(?:^|\s)(@(?:"[^"\r\n]+"|[^\s"]+))(?=\s|$)/gu)){
+        const name=item[1].slice(1).replace(/^"|"$/g,'')
+        const format=fileFormat(name)
+        if(format)files.push(nativeAttachment(id,item[1]))
       }
     }
     return [...new Map(files.map(ref=>[mappingKey(ref),ref])).values()]
   }
   function filePath(ref){return ref.localPath||ctx.get('attachments').fileHostPath(ref)}
   const userTurns=new Map(), currentFiles=new Map()
+  const fileHistory=sessionFileHistory(messageAttachments), clearedHistory=new Map()
+  const loadedSession=id=>ctx.get('sessions')?.get?.(id)
+  function syncFiles(id,messages) {
+    const session=loadedSession(id)
+    if(!session&&!messages)return {fileTurn:currentFiles.get(id)}
+    if(!clearedHistory.has(id))clearedHistory.set(id,store(db=>
+      db.prepare('SELECT seq,time FROM attachment_clear WHERE id=?').get(id))??null)
+    const result=fileHistory(session,messages,clearedHistory.get(id),id)
+    if(result.fileTurn)currentFiles.set(id,result.fileTurn)
+    else currentFiles.delete(id)
+    return result
+  }
+  function forgetFiles(id,db) {
+    const boundary={seq:loadedSession(id)?.seq??null,time:Date.now()}
+    db.prepare('INSERT OR REPLACE INTO attachment_clear(id,seq,time) VALUES(?,?,?)').run(id,boundary.seq,boundary.time)
+    clearedHistory.set(id,boundary)
+    currentFiles.delete(id)
+  }
   ctx.on('llm/stream',async function*(options,next){
     if(!options.purpose&&(isPreview(options.sessionId)||isReview(options.sessionId)||ctx.yeeheWorkbench.getProject(options.sessionId)?.module==="preprocess")) {
-      const users=options.messages.filter(m=>m.role==='user'&&m.source?.kind==='user')
-      let withFiles,files
-      for(let index=users.length-1;index>=0;index--){
-        files=messageAttachments(options.sessionId,users[index])
-        if(files.length){withFiles=users[index];break}
-      }
-      const previous=currentFiles.get(options.sessionId)
-      if(withFiles&&previous?.messageId!==withFiles.id){
-        currentFiles.set(options.sessionId,{messageId:withFiles.id,files})
-      }else if(!withFiles)currentFiles.delete(options.sessionId)
-      const last=users.at(-1)
+      const {last}=syncFiles(options.sessionId,options.messages)
       if(last&&isPreview(options.sessionId)){
         const previousExecution=executionTurns.get(options.sessionId)
         if(previousExecution?.id!==last.id){
@@ -194,6 +205,7 @@ export function apply(ctx) {
     try {
       db.exec(`PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS previews(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS attachment_clear(id TEXT PRIMARY KEY, seq INTEGER, time INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS generated_batches(session_id TEXT NOT NULL,id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(session_id,id));
         CREATE TABLE IF NOT EXISTS translation_drafts(session_id TEXT NOT NULL,id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(session_id,id));
         CREATE TABLE IF NOT EXISTS workbook_progress(session_id TEXT NOT NULL,file_hash TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(session_id,file_hash));
@@ -244,6 +256,7 @@ export function apply(ctx) {
       db.prepare('DELETE FROM workbook_batches WHERE session_id=?').run(id)
       db.prepare('DELETE FROM workbook_progress WHERE session_id=?').run(id)
       db.prepare('DELETE FROM previews WHERE id=?').run(id)
+      forgetFiles(id,db)
       cancelStyleJobs(db,id)
       db.exec('COMMIT')
     })
@@ -429,14 +442,14 @@ export function apply(ctx) {
   }
   ctx.provide('yeeheTranslationPreview',{isPreview,status,feedback:(id,text)=>act(id,'feedback',{text}),
     removeReviewAttachments:id=>serial(id,()=>clearProject(id)),
-    forgetPreprocessAttachments:id=>currentFiles.delete(id),
+    forgetPreprocessAttachments:id=>store(db=>forgetFiles(id,db)),
     preprocessAttachments(id){
       if(ctx.yeeheWorkbench.getProject(id)?.module!=="preprocess")throw Error("请选择预处理项目。")
-      return (currentFiles.get(id)?.files||[]).map(ref=>({id:ref.attachmentId,name:ref.name,path:filePath(ref)}))
+      return (syncFiles(id).fileTurn?.files||[]).map(ref=>({id:ref.attachmentId,name:ref.name,path:filePath(ref)}))
     },
     reviewAttachments(id){
       if(!isReview(id))throw Error('请选择审校项目。')
-      const turn=currentFiles.get(id)
+      const turn=syncFiles(id).fileTurn
       return (turn?.files||[]).map(ref=>({id:ref.attachmentId,name:ref.name,path:filePath(ref)}))
     }})
   const handlers=new Map()
@@ -453,12 +466,18 @@ export function apply(ctx) {
   }),{when:({agent})=>isPreview(agent.session.id)})}
   function tableData(ref, options, signal) {
     const file=filePath(ref)
+    options={...options,fileName:ref.name}
     if(!file)throw Error('请重新添加该附件。')
     return python([fileURLToPath(new URL('./table_input.py',import.meta.url)),file],options,signal).then(JSON.parse)
   }
+  async function readDocument(ref,format,options,signal){
+    return JSON.parse(await python([format.adapter],{op:'read',input:filePath(ref),fileName:ref.name,
+      fields:options.fields,fieldOffset:options.fieldOffset,fieldPrefix:options.fieldPrefix,
+      sourceLanguage:options.sourceLanguage,targetLanguage:options.targetLanguage},signal))
+  }
   function mappingKey(ref) {return JSON.stringify([ref.attachmentId,ref.name])}
-  register('yeehe_translation_context','读取实际附件及项目语种。各工作表均按 Excel 物理行返回，第一行与其他行同样可见。以 sheet、offset、limit 自行选择读取范围，nextOffset 用于继续浏览。多附件用 fileId 区分。',{
-    fileId:{type:'string'},sheet:{type:'string'},offset:{type:'integer'},limit:{type:'integer'},raw:{type:'boolean',description:'兼容旧调用。默认直接读取实际单元格。'},
+  register('yeehe_translation_context','读取实际附件及项目语种。各工作表均按 Excel 物理行返回，第一行与其他行同样可见。表格默认展示一个工作表及其他表名。sheet 或 sheetOffset 选表，offset/columnOffset/cellOffset 翻页读取行、列和长单元格，均从 0 起。多附件用 fileId 区分。',{
+    fileId:{type:'string'},sheet:{type:'string'},offset:{type:'integer'},limit:{type:'integer'},columnOffset:{type:'integer'},cellOffset:{type:'integer'},sheetOffset:{type:'integer'},fields:fieldsParameter,fieldOffset:{type:'integer'},fieldPrefix:{type:'string'},raw:{type:'boolean',description:'兼容旧调用。默认直接读取实际单元格。'},
   },async(id,args,exec)=>{
     const doc=read(id),turn=currentFiles.get(id),files=turn?.files||[]
     const resources=resourcesForTurn(id)
@@ -467,16 +486,26 @@ export function apply(ctx) {
       executionModel:executionTurns.get(id)?.selection||null,
       memoq:Object.fromEntries(Object.entries(resources).map(([kind,list])=>[kind,list.map(r=>({name:r.name,languages:r.languages}))])),
       autoOptimize:doc.state.guide.autoOptimize,files:files.map(f=>({name:f.name,fileId:f.attachmentId})),instruction:'长期偏好先检查手写及已学指南。已有规则覆盖时复用其 ID（手写行为 manual/ 加从 0 起的行号），范围或例外不同需区分。'}
-    const ref=selectAttachment(files,args.fileId)
+    let ref=selectAttachment(files,args.fileId)
     if(!ref)return info
-    if(/\.docx$/i.test(ref.name)){
-      const docInfo={...info,file:ref.name,format:'docx',tool:'yeehe_translation_word'}
-      if(!args.limit)return docInfo
-      const value=JSON.parse(await python([wordTool],{op:'read',input:filePath(ref)},exec.signal))
-      return {...docInfo,segments:value.segments.length,excerpt:value.segments.slice(0,Math.max(0,Math.min(3,args.limit))).map(s=>s.text.slice(0,180))}
+    const format=fileFormat(ref.name)
+    if(!format)return {...info,file:ref.name,state:'unsupported_format',reason:'此附件没有专用回填接口，可按需求使用原生文件工具。'}
+    if(format.convertFrom){
+      const original=ref.name
+      ref=await convertedAttachment(ctx.get('officeKit'),id,ref,filePath(ref),format,await workbookFileKey(filePath(ref),exec.signal),exec.signal)
+      info.convertedFrom=original
+    }
+    if(!format.table){
+      const result={...info,file:ref.name,format:format.ext,outputFormat:format.output,tool:format.ext==='docx'?'yeehe_translation_word':'yeehe_translation_file'}
+      if(!args.limit&&!format.bilingual&&!['xml','json','jsonl','ndjson','po','pot'].includes(format.ext))return result
+      const doc=await readDocument(ref,format,args,exec.signal)
+      if(doc.state==='needs_selection')return {...result,...doc,segments:undefined}
+      const offset=Math.max(0,args.offset||0),limit=Math.max(0,Math.min(8,args.limit??0))
+      return {...result,segments:doc.segments.length,sourceLanguage:doc.sourceLanguage,targetLanguage:doc.targetLanguage,warnings:doc.warnings,
+        ...(limit&&{excerpt:doc.segments.slice(offset,offset+limit).map(s=>s.text.slice(0,220)),nextOffset:offset+limit<doc.segments.length?offset+limit:null})}
     }
     return {...info,file:ref.name,
-      sheets:await tableData(ref,{physical:true,sheet:args.sheet,offset:args.offset,limit:args.limit},exec.signal)}
+      sheets:await tableData(ref,{physical:true,paged:true,sheet:args.sheet,sheetOffset:args.sheetOffset,offset:args.offset,limit:args.limit,columnOffset:args.columnOffset,cellOffset:args.cellOffset},exec.signal)}
   })
   register('yeehe_translation_references','读取本翻译项目选定的真实 memoQ 术语库、记忆库。按输入原文顺序返回证据。source、target 是 memoQ 语言代码，如 zho-CN、eng。exact 只表示原文一致，需检查上下文。errors 表示查询失败。',{
     texts:{type:'array',items:{type:'string'},required:true},source:{type:'string',required:true},target:{type:'string',required:true}
@@ -506,17 +535,25 @@ export function apply(ctx) {
     fileId:{type:'string'},sheet:{type:'string'},firstRow:{type:'integer'},lastRow:{type:'integer'},
     sourceLanguage:{type:'string'},targetLanguage:{type:'string'},requirements:{type:'string'},
     resume:{type:'boolean',description:'继续中断任务传 true。明确重做或改变要求时传 false。'}
-  },(id,args,exec)=>translateFile(id,args,exec,false))
+  },(id,args,exec)=>translateFile(id,args,exec,'workbook'))
   register('yeehe_translation_word','翻译完整 Word (.docx) 为保留结构的译文副本。省略 fileId 自动选唯一附件。源目标语种以项目选择为准；自动检测时传已辨明的语种。选中的多个目标语种各交付一份文件。整文只提交一次，running 结束本轮等待通知，incomplete 时按用户要求用 resume:true 续跑。',{
     fileId:{type:'string'},sourceLanguage:{type:'string'},targetLanguage:{type:'string'},requirements:{type:'string'},resume:{type:'boolean'}
-  },(id,args,exec)=>translateFile(id,args,exec,true))
-  async function translateFile(id,args,exec,word){
+  },(id,args,exec)=>translateFile(id,args,exec,'word'))
+  register('yeehe_translation_file','整份附件按格式交给后台翻译，完成后在会话中交付文件。表格传 layouts；结构化文本需按返回的字段选择。XLIFF 只填可写的空译文。PDF 文本提取后交付 TXT。遇到需要 OCR、格式未支持或范围特殊时根据返回状态处理。running 时等待通知。',{
+    fileId:{type:'string'},sourceLanguage:{type:'string'},targetLanguage:{type:'string'},requirements:{type:'string'},resume:{type:'boolean'},
+    fields:fieldsParameter,layouts:layoutParameter,sheet:{type:'string'},firstRow:{type:'integer'},lastRow:{type:'integer'}
+  },(id,args,exec)=>translateFile(id,args,exec,'file'))
+  async function translateFile(id,args,exec,entry){
     const turn=executionTurns.get(id), files=currentFiles.get(id)
     if(!turn||!files?.files.length)throw Error('请将待翻译的文件添加到本次对话。')
-    const ref=selectAttachment(files.files,args.fileId)
+    let ref=selectAttachment(files.files,args.fileId)
     if(!ref)return {state:'select_file',files:files.files.map(f=>({fileId:f.attachmentId,name:f.name}))}
-    if(word&&!/\.docx$/i.test(ref.name))throw Error('请指定 .docx 附件。')
-    if(!word&&!/[.](xlsx|xlsm)$/i.test(ref.name))throw Error('Excel 回填支持 .xlsx 和 .xlsm；Word 使用 yeehe_translation_word。')
+    const format=fileFormat(ref.name)
+    if(!format)return {state:'unsupported_format',file:ref.name,reason:'此格式没有专用回填接口，可用原生文件工具读取或先转换文件。'}
+    if(entry==='word'&&format.ext!=='docx'||entry==='workbook'&&!format.table)
+      throw Error('此入口与附件格式不符，请使用 yeehe_translation_file。')
+    const segmented=!format.table
+    if(segmented&&(args.layouts||args.sheet||args.firstRow||args.lastRow))throw Error('指定行号和工作表只适用于表格；请核对本次范围。')
     if(ctx.sandboxPolicy.resolve({session:exec.agent.session}).mode==='read-only')throw Error('当前会话处于只读模式。')
     if([args.firstRow,args.lastRow].some(v=>v!=null&&(!Number.isInteger(v)||v<1))||args.firstRow>args.lastRow)
       throw Error('请按 Excel 物理行号指定数据范围，从第 1 行开始。')
@@ -524,7 +561,7 @@ export function apply(ctx) {
     const selected=resourcesForTurn(id)
     const original=turnResources.get(id)?.languages||projectLanguages(id)
     const auto=values=>values.every(v=>['auto','自动检测',''].includes(normalizeLanguage(v)))
-    const chooseSource=auto(original.sourceLanguages)||(word&&original.sourceLanguages.some(v=>languageCode(v)===languageCode(args.sourceLanguage)))
+    const chooseSource=auto(original.sourceLanguages)||(segmented&&original.sourceLanguages.some(v=>languageCode(v)===languageCode(args.sourceLanguage)))
     let languages={
       sourceLanguages:chooseSource&&args.sourceLanguage?[args.sourceLanguage]:original.sourceLanguages,
       targetLanguages:auto(original.targetLanguages)&&args.targetLanguage?[args.targetLanguage]:original.targetLanguages,
@@ -532,11 +569,15 @@ export function apply(ctx) {
     let columnHints=sheetLayouts(args.layouts)
     if(columnHints&&auto(languages.targetLanguages))
       languages.targetLanguages=[...new Set(args.layouts.flatMap(s=>s.targets.map(t=>t.language)))]
-    let options={sheet:args.sheet,firstRow:args.firstRow,lastRow:args.lastRow,requirements:args.requirements,columnHints}
+    let options={sheet:args.sheet,firstRow:args.firstRow,lastRow:args.lastRow,requirements:args.requirements,columnHints,...(args.fields&&{fields:args.fields})}
     const fileKey=await workbookFileKey(filePath(ref),exec.signal)
-    const active=[...activeWorkbooks].find(task=>task.session===id&&task.fileKey===fileKey)
+    // Legacy workbook/Word checkpoints predate the new readers. Byte-identical
+    // text interpreted as e.g. CSV or TXT needs two independent checkpoints.
+    const checkpointKey=!format.convertFrom&&['xlsx','xlsm','docx'].includes(format.ext)
+      ?fileKey:(format.convertFrom||format.ext)+':'+fileKey
+    const active=[...activeWorkbooks].find(task=>task.session===id&&task.checkpointKey===checkpointKey)
     if(active)return active.receipt||{state:'running',jobId:active.jobId}
-    const saved=args.resume===false?null:readProgress(id,fileKey)
+    const saved=args.resume===false?null:readProgress(id,checkpointKey)
     if(args.resume===true&&saved?.receipt){
       try{await Promise.all((saved.receipt.files||[saved.receipt.file]).map(f=>access(f)));return saved.receipt}catch{}
     }
@@ -549,9 +590,19 @@ export function apply(ctx) {
       languages=previous.languages
       columnHints=options.columnHints
     }
-    if(word&&(languages.sourceLanguages.length!==1||auto(languages.sourceLanguages)||auto(languages.targetLanguages)))
-      return {state:'needs_language',reason:'请确定本次 Word 的源语种和目标语种。',languages}
-    if(!word&&!columnHints&&!previous)return {state:'needs_mapping',reason:'请读取当前附件，根据各表内容提交 layouts。'}
+    if(format.convertFrom){
+      ref=await convertedAttachment(ctx.get('officeKit'),id,ref,filePath(ref),format,fileKey,exec.signal)
+    }
+    let metadata
+    if(format.bilingual&&(auto(languages.sourceLanguages)||auto(languages.targetLanguages))){
+      const doc=metadata=await readDocument(ref,format,{sourceLanguage:languageTag(languages.sourceLanguages[0],languageCode),targetLanguage:languageTag(languages.targetLanguages[0],languageCode)},exec.signal)
+      if(auto(languages.sourceLanguages)&&doc.sourceLanguage)languages.sourceLanguages=[doc.sourceLanguage]
+      if(auto(languages.targetLanguages)&&doc.targetLanguage)languages.targetLanguages=[doc.targetLanguage]
+    }
+    if(format.bilingual&&languages.targetLanguages.length!==1)return {state:'needs_language',reason:'双语交换文件需指定一个与文件对应的目标语种。'}
+    if(segmented&&(languages.sourceLanguages.length!==1||auto(languages.sourceLanguages)||auto(languages.targetLanguages)))
+      return {state:'needs_language',reason:'请根据附件和本次要求确定源语种及目标语种。',languages}
+    if(format.table&&!columnHints&&!previous)return {state:'needs_mapping',reason:'请读取当前附件，根据各表内容提交 layouts。'}
     turn.controller.signal.throwIfAborted()
     const key=snapshotId([ref.attachmentId,options,languages])
     const cached=turn.workbooks.get(key)
@@ -559,11 +610,12 @@ export function apply(ctx) {
     const controller=new AbortController()
     const signal=AbortSignal.any([turn.controller.signal,controller.signal])
     turn.guide??=demo.effectiveStyle(read(id).state.guide)
-    const snapshot={turn,files,languages,columnHints,libraries:selected,stableFileKey:fileKey,
+    const inputFiles=format.convertFrom?{...files,files:files.files.map(f=>f.attachmentId===ref.attachmentId?ref:f)}:files
+    const snapshot={turn,format,files:inputFiles,languages,columnHints,libraries:selected,stableFileKey:fileKey,
       userText:previous?.userText??userTurns.get(id),guide:previous?.guide??turn.guide}
     const dispatch={agent:exec.agent,signal,snapshot,resourceReader:workbookResources(signal)}
     const call=(tool,input)=>{signal.throwIfAborted();return handlers.get('yeehe_translation_'+tool)(id,input,dispatch)}
-    const run={session:id,turn,fileKey,jobId:null,receipt:null}
+    const run={session:id,turn,fileKey,checkpointKey,jobId:null,receipt:null}
     const jobId=ctx.jobs.start({owner:id,kind:'translation',label:'翻译 '+ref.name,toolCall:{callId:exec.callId,rootCallId:exec.rootCallId},run:job=>{
       const delivery=ctx.yeeheWorkbench.taskDelivery?.(scope(id),'翻译 '+ref.name)
       const work=async()=>{
@@ -582,7 +634,7 @@ export function apply(ctx) {
             const plan=snapshotId(batches)
             if(previous&&plan!==previous.plan)throw Error('待译范围已变更，无法沿用旧批次。')
             progress.plan=plan
-            writeProgress(id,fileKey,progress)
+            writeProgress(id,checkpointKey,progress)
           },
           get(index){
             return store(db=>db.prepare(`SELECT b.generation_id FROM workbook_batches b JOIN generated_batches g
@@ -603,20 +655,22 @@ export function apply(ctx) {
           lookup:(texts,source,target)=>call('references',{texts,source,target}),
           generate:(batch,batchNo)=>handlers.get('yeehe_translation_batch')(id,{...batch,fileId:ref.attachmentId},
             {...dispatch,explicitResume:args.resume===true,trace:{runId:progress.id,batchNo}})}
-        const receipt=word?await runWord({...shared,
+        const fileOptions={fields:options.fields,sourceLanguage:languageTag(languages.sourceLanguages[0],languageCode),
+          targetLanguage:format.bilingual?languageTag(languages.targetLanguages[0],languageCode):undefined}
+        const receipt=segmented?await runDocument({...shared,format,
           read:async()=>{
-            const document=JSON.parse(await python([wordTool],{op:'read',input:filePath(ref)},signal))
-            if(document.hash!==fileKey)throw Error('文件内容已更改，请重新提交附件。')
+            const document=metadata??await readDocument(ref,format,fileOptions,signal)
+            if(!format.convertFrom&&document.hash!==fileKey)throw Error('文件内容已更改，请重新提交附件。')
             return document
           },
-          exportFiles:(ids,groups,hash,targets)=>exportWord(scope(id).cwd,ref,ids,groups,hash,targets,id,signal,selected.tm.length>0,progress.id)
+          exportFiles:(ids,groups,hash,targets)=>exportDocument(scope(id).cwd,ref,ids,groups,hash,targets,id,signal,selected.tm.length>0,progress.id,format,fileOptions,fileKey)
         }):await runWorkbook({...shared,
           scan:()=>tableData(ref,{scope:languages,columnHints,mappedSheets:Object.values(columnHints||{}).some(h=>h.targets),bulk:true,sheet:options.sheet,firstRow:options.firstRow,lastRow:options.lastRow},signal),
           deliver:(generationIds,expected)=>handlers.get('yeehe_translation_export')(id,{fileId:ref.attachmentId,generationIds},{...dispatch,expected})})
         receipt.runId=progress.id
         if(receipt.state==='completed'){
           progress.receipt=receipt
-          writeProgress(id,fileKey,progress)
+          writeProgress(id,checkpointKey,progress)
         }
         return receipt
       }
@@ -654,14 +708,14 @@ export function apply(ctx) {
   }
   const enabledStyleSession=id=>db=>!!db.prepare(
     "SELECT 1 FROM previews WHERE id=? AND json_extract(data,'$.state.guide.autoOptimize')=1").get(id)
-  async function exportWord(cwd,ref,generationIds,groups,hash,targets,id,signal,hasTM,runId){
+  async function exportDocument(cwd,ref,generationIds,groups,hash,targets,id,signal,hasTM,runId,format,fileOptions,fileKey){
     const perTarget=new Map(targets.map(t=>[t,new Map()]))
     const segments=new Map([...groups.values()].map(row=>[row.segmentId,row]))
     function* records(db){
       const get=db.prepare('SELECT data FROM generated_batches WHERE session_id=? AND id=?')
       for(const key of generationIds){
         const batch=JSON.parse(get.get(id,key).data)
-        if(batch.fileKey!==hash||!perTarget.has(batch.targetLanguage))throw Error('Word 批次与本次文件或语向不符。')
+        if(batch.fileKey!==fileKey||!perTarget.has(batch.targetLanguage))throw Error('文件批次与本次文件或语向不符。')
         for(const row of batch.rows)yield {...row,exportTarget:batch.targetLanguage}
       }
     }
@@ -669,27 +723,27 @@ export function apply(ctx) {
       for(const row of records(db)){
         const group=segments.get(row.segmentId)
         const translations=perTarget.get(row.exportTarget)
-        if(!translations||!group||group.source!==row.source)throw Error('Word 译文与原文位置不一致。')
+        if(!translations||!group||group.source!==row.source)throw Error('文件译文与原文位置不一致。')
         for(const segment of group.ids){
-          if(translations.has(segment))throw Error('Word 译文位置重复。')
+          if(translations.has(segment))throw Error('文件译文位置重复。')
           translations.set(segment,row.translation)
         }
       }
     })
     const outputRoot=join(cwd,'译禾输出')
     await mkdir(outputRoot,{recursive:true})
-    const temp=await mkdtemp(join(outputRoot,'.word-'))
-    const folder=join(outputRoot,'Word-'+randomUUID().slice(0,8))
+    const temp=await mkdtemp(join(outputRoot,'.export-'))
+    const folder=join(outputRoot,format.ext.toUpperCase()+'-'+randomUUID().slice(0,8))
     const files=[]
     let written=0
     try{
       for(const [target,translations] of perTarget){
         signal.throwIfAborted()
-        const name=basename(ref.name,extname(ref.name))+'_'+target.replace(/[^\p{L}\p{N}-]/gu,'_')+'.docx'
+        const name=basename(ref.name,extname(ref.name))+'_'+target.replace(/[^\p{L}\p{N}-]/gu,'_')+'.'+format.output
         if(files.includes(join(folder,name)))throw Error('目标语种的输出文件名重复。')
-        const value=JSON.parse(await python([wordTool],{op:'export',input:filePath(ref),expectedHash:hash,
+        const value=JSON.parse(await python([format.adapter],{...fileOptions,targetLanguage:fileOptions.targetLanguage||languageTag(target,languageCode),op:'export',input:filePath(ref),fileName:ref.name,expectedHash:hash,
           output:join(temp,name),translations:Object.fromEntries(translations)},signal))
-        if(!value.written||value.written!==translations.size)throw Error('Word 译文写入数量不完整。')
+        if(!value.written||value.written!==translations.size)throw Error('文件译文写入数量不完整。')
         written+=value.written
         files.push(join(folder,name))
       }
@@ -704,7 +758,7 @@ export function apply(ctx) {
             const samples=unambiguousDrafts(candidates,records(db),()=>null)
             queueDrafts(db,id,runId,samples,Date.now(),enabledStyleSession(id))
           })
-        }catch{ctx.logger?.warn?.('Word 已导出，风格学习样本暂未保存。')}
+        }catch{ctx.logger?.warn?.('文件已导出，风格学习样本暂未保存。')}
       }
       return {file:files[0],files,written,covered:segments.size*targets.length}
     }finally{await rm(temp,{force:true,recursive:true})}
@@ -722,6 +776,7 @@ export function apply(ctx) {
     turn.guide??=demo.effectiveStyle(read(id).state.guide)
     const signal=exec.signal?AbortSignal.any([exec.signal,turn.controller.signal]):turn.controller.signal
     return translateBatch({signal,selection,fileKey:exec.snapshot?.stableFileKey??(ref?mappingKey(ref):null),args,guide:exec.snapshot?.guide??turn.guide,userText:exec.snapshot?.userText??userTurns.get(id),
+      validate:exec.snapshot?.format&&!exec.snapshot.format.table?(source,target)=>validFileTranslation(exec.snapshot.format,source,target):undefined,
       retry:{turn:turn.id,pending:turn.pending,resourceIds:[libraries.tb.map(r=>r.id),libraries.tm.map(r=>r.id)],
         workbookBatchId:exec.trace&&workbookBatchId(exec.trace.runId,exec.trace.batchNo),
         explicitResume:exec.explicitResume||!!args.resumeBatchId,
@@ -768,14 +823,15 @@ export function apply(ctx) {
     const execution=exec.snapshot?.turn||executionTurns.get(id)
     execution?.controller.signal.throwIfAborted()
     const turn=exec.snapshot?.files||currentFiles.get(id),ref=selectAttachment(turn?.files||[],fileId)
-    if(!ref||!/[.](xlsx|xlsm)$/i.test(ref.name))throw Error('请选择要回填的 Excel 附件。')
+    if(!ref||!fileFormat(ref.name)?.table)throw Error('请选择要回填的 Excel 附件。')
     const input=filePath(ref)
     const key=exec.snapshot?.stableFileKey??mappingKey(ref)
     if(!exec.expected){
       const hash=await workbookFileKey(input,exec.signal)
       if([...activeWorkbooks].some(task=>task.session===id&&task.fileKey===hash))
         throw Error('这份附件正在整表翻译。请结束本轮等待后台通知，完成回执会带上交付文件。')
-      const progress=readProgress(id,hash)
+      const ext=fileFormat(ref.name).ext
+      const progress=readProgress(id,['csv','tsv'].includes(ext)?ext+':'+hash:hash)
       if(progress&&!progress.receipt)
         throw Error('这份附件有未完成的整表任务。用户要求继续时，以原附件调用 yeehe_translation_workbook 并传 resume:true。')
     }
@@ -813,7 +869,7 @@ export function apply(ctx) {
     })
     const ext=extname(ref.name),output=join(scope(id).cwd,basename(ref.name,ext)+'_已翻译_'+randomUUID().slice(0,8)+ext)
     const result=await python([fileURLToPath(new URL('./memoq_export.py',import.meta.url)),input,output],
-      {rows:data.map(({evidence,...cell})=>({...cell,source:evidence.source})),columnHints:exec.snapshot?.columnHints??sheetLayouts(layouts),scope:languageScope,expected:exec.expected},exec.signal)
+      {fileName:ref.name,rows:data.map(({evidence,...cell})=>({...cell,source:evidence.source})),expectedHash:exec.snapshot?.format?.convertFrom?undefined:exec.snapshot?.stableFileKey,columnHints:exec.snapshot?.columnHints??sheetLayouts(layouts),scope:languageScope,expected:exec.expected},exec.signal)
     const receipt=JSON.parse(result)
     if(libraries.tm.length&&read(id).state.guide.autoOptimize){
       const getBatch=key=>lookups.get(id)?.get(key)
