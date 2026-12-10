@@ -225,3 +225,15 @@ test('packaged Electron verifies the production relay with the shipped certifica
       env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},timeout:20000,stdio:'pipe'
     })
   })
+
+test('an explicitly reported different model stops the batch without replay or format recovery',async()=>{
+  let calls=0
+  const client=createManagedModels({readSession:async()=> 'fixture',request:relay(async()=>{
+    calls++
+    return {ok:false,status:502,headers:{'x-yeehe-model-mismatch':'1'},
+      json:async()=>({detail:'请求 gemini-4-neon，上游返回 gpt-6.1-terra'})}
+  })})
+  await assert.rejects(client.generate('gemini-4-neon','translation',[],undefined,'same-batch'),error=>
+    error.code==='managed_model_mismatch'&&error.settled&&gatewayHoldCodes.has(error.code))
+  assert.equal(calls,1)
+})

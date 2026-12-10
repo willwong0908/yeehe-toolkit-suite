@@ -17,7 +17,7 @@ export function summaryBudget(configured, info) {
 export async function compactWithRecovery(range,session,measurement,select,compact){
   try{return await compact(range)}
   catch(error){
-    if(error?.code!=='MAX_TOKENS')throw error
+    if(!['MAX_TOKENS','CONTEXT_WINDOW_EXCEEDED'].includes(error?.code))throw error
     const nodes=session.surface.nodes
     const start=nodes.indexOf(range.start),end=nodes.indexOf(range.end)
     const selected=new Set(nodes.slice(start,end+1))

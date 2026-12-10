@@ -18,7 +18,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
-from .ledger import Ledger, price, today
+from .ledger import Ledger, price, today, try_auto_trace
 from .capabilities import capacity, fit_output
 from .catalog import Catalog, DEFAULT_BASE
 from .agent import install_company_routes
@@ -26,7 +26,7 @@ from .auto_routing import PROVIDERS as AUTO_PROVIDERS, Routing
 from .staff_admin import StaffAdmin
 from .staff_sheet import StaffSheet
 
-PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI",
+PROVIDERS = {"gemini-3.8-flash":"GEMINI","gemini-4-hydrogen":"GEMINI","gemini-4-neon":"GEMINI",
              "gpt-6.1-terra":"GPT","gpt-6.2-sol":"GPT","claude-sonnet-5-5":"CLAUDE"}
 PURPOSES = {"translation","review"}
 BATCH_DEADLINE_SECONDS = 600
@@ -381,6 +381,7 @@ def create_app():
         except RuntimeError as exc:
             raise HTTPException(503,str(exc))
         try:
+            try_auto_trace("requested_model",db.model_identity,rid,model)
             try:
                 started=time.monotonic()
                 resp=await asyncio.wait_for(app.state.http.post(route["base"]+"/chat/completions",json=data,headers={
@@ -400,7 +401,16 @@ def create_app():
                 n,cost=price(result["usage"],route["rate"])
             except (ValueError,KeyError,TypeError):
                 raise HTTPException(502,"上游未返回可计量用量，须核对 "+rid)
+            reported=result.get("model")
+            if not isinstance(reported,str) or len(reported)>256:
+                reported=None
+            try_auto_trace("reported_model",db.model_identity,rid,model,reported)
             db.settle(rid,n,cost,latency_ms=latency_ms,queue_ms=0)
+            # Versioned aliases may be legitimate. A different published model
+            # is an unambiguous mismatch and cannot be delivered as this selection.
+            if reported and reported not in (model,data["model"]) and registry.get(reported):
+                raise HTTPException(502,"请求模型 "+model+"，上游返回 "+reported+"，已停止交付；请求编号 "+rid,
+                                    headers={"X-Yeehe-Model-Mismatch":"1"})
         except BaseException:
             db.await_receipt(rid)
             raise

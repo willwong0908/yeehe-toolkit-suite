@@ -135,7 +135,7 @@ class AgentPackets:
                 model=model, api_key=identity.get("key", "") if api_key_override is None else api_key_override,
                 base_url=identity.get("baseURL") or "https://api.deepseek.com", timeout_seconds=600 if traditional_batch else 120,
                 max_concurrency=4, disable_system_proxy=False,
-                **({"protocol":identity["protocol"], "max_output_tokens":budget, "max_tokens_field":identity.get("maxTokensField"),
+                **({"protocol":identity["protocol"], "max_output_tokens":budget, "max_tokens_field":identity.get("maxTokensField"), "output_policy":identity.get("outputPolicy"),
                     "review_run_id":getattr(self.context,"review_run",None)
                     if not getattr(self.context,"agent_task","") and identity.get("provider")=="yeehe-auto" else None} if identity.get("protocol") else {}),
             )

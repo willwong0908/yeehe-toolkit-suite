@@ -104,8 +104,13 @@ adapter = one(adapter,'async *streamWithSnapshot(options, snapshot) {',
   'async *streamWithSnapshot(options, snapshot) {\n\t\tif(options.provider==="yeehe-auto"){await yeeheCompanyRuntime.refresh(() => this.config.resolveApiKey(options.provider,this.profileOf(snapshot,options.provider)),options.signal);snapshot=this.current();if([8192,32768].includes(options.maxTokens))options={...options,maxTokens:undefined};}')
 adapter = one(adapter,'context: { contextWindow: resolvedModel.contextWindow },',
   'context: { contextWindow: resolvedModel.contextWindow },\n\t\t\tmaxOutputTokens: resolvedModel.maxTokens,')
+adapter = one(adapter,'...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },',
+  '...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },\n' +
+  '...(options.provider === "yeehe-auto" && (options.maxTokens === void 0 || options.maxTokens === model.maxTokens) ? {onPayload: payload => yeeheCompanyRuntime.payload(payload)} : {}),')
 adapter = 'const yeeheCompanyRuntime=('+companyModelRuntime.toString()+')('+JSON.stringify(verifiedModelCapacities)+');\n' +
   'const companyAutoProfile=()=>yeeheCompanyRuntime.profile();\n' + patchContextGuard(adapter, one)
+adapter = one(adapter,'if (replyOutOfRoom(options, model, context, clampMaxTokensToContext)) {',
+  'if (!(options.provider === "yeehe-auto" && yeeheCompanyRuntime.passThrough) && replyOutOfRoom(options, model, context, clampMaxTokensToContext)) {')
 add(adapterPath, adapter)
 adaptedFiles.set(adapterPath, adapter)
 const officialPath='dsh/node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js'

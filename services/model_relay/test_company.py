@@ -255,14 +255,14 @@ class CompanyTest(unittest.IsolatedAsyncioTestCase):
                 with patch.dict(os.environ,{"YEEHE_ARK_TEAM_KEY":"upstream-fixture","YEEHE_ARK_TEAM_KEY_FILE":""}):
                     self.assertEqual((await client.post(path,json=body)).status_code,401)
                     catalog=await client.get("/agent/v1/models",headers=auth)
-                    self.assertEqual(catalog.json()["data"][0]["context_window"],262144)
-                    self.assertEqual(catalog.json()["data"][0]["max_output_tokens"],131072)
+                    self.assertEqual(catalog.json()["data"][0]["context_reference"],1048576)
+                    self.assertEqual(catalog.json()["data"][0]["max_output_tokens"],262144)
                     self.assertEqual((await client.post(path,headers=auth,json={**body,"model":"other"})).status_code,400)
                     self.assertEqual((await client.post(path,headers=auth,json=body)).json()["choices"][0]["message"]["content"],"ok")
                     tools=[{"type":"function","function":{"name":"test","parameters":{"type":"object"}}}]
                     response=await client.post(path,headers=auth,json={**body,"stream":True,"tools":tools})
                     self.assertIn("[DONE]",response.text)
-                    self.assertEqual(seen[-1],{**body,"model":"ark-code-latest","max_tokens":131072,"stream":True,"tools":tools,"stream_options":{"include_usage":True}})
+                    self.assertEqual(seen[-1],{**body,"model":"ark-code-latest","max_tokens":262144,"stream":True,"tools":tools,"stream_options":{"include_usage":True}})
                     accounts.configure("alice","replacement-password")
                     self.assertEqual((await client.post(path,headers=auth,json=body)).status_code,401)
                     self.assertEqual((await login("fixture-password")).status_code,401)

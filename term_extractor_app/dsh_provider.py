@@ -15,6 +15,7 @@ class DshProviderSettings(ProviderSettings):
     review_run_id: str | None = None
     max_output_tokens: int | None = None
     max_tokens_field: str | None = None
+    output_policy: str | None = None
 
     @classmethod
     def from_identity(cls, identity):
@@ -26,7 +27,7 @@ class DshProviderSettings(ProviderSettings):
         if not all(identity.get(k) for k in required) or identity["protocol"] not in ("openai-completions","anthropic-messages"):
             raise ValueError("模型服务地址、协议、凭据或模型名称缺失")
         return cls(api_key=identity["key"], model=identity["model"], base_url=identity["baseURL"], protocol=identity["protocol"],
-                   max_output_tokens=identity.get("maxTokens"), max_tokens_field=identity.get("maxTokensField"))
+                   max_output_tokens=identity.get("maxTokens"), max_tokens_field=identity.get("maxTokensField"), output_policy=identity.get("outputPolicy"))
 
 
 async def request_completion(client, settings, messages, *, json_output=False, trace_headers=None):
@@ -38,6 +39,9 @@ async def request_completion(client, settings, messages, *, json_output=False, t
         raise ValueError("模型输出额度应为正整数")
     if settings.protocol == "openai-completions":
         payload = {"model": settings.model, "messages": messages, "stream": False}
+        if settings.output_policy == "upstream":
+            payload["_yeehe_output_policy"] = "upstream"
+            budget = None
         budget_field = settings.max_tokens_field or "max_completion_tokens"
         if budget_field not in ("max_tokens", "max_completion_tokens"):
             raise ValueError("模型输出额度字段无效")

@@ -30,11 +30,13 @@ class CapabilityTests(unittest.TestCase):
         image={"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,"+"A"*1000000}}]}]}
         self.assertGreater(fit_output(image,caps)["max_tokens"],9000)
 
-    def test_auto_intersection_includes_configured_fallback_and_stays_secret_free(self):
+    def test_auto_uses_primary_model_and_unknown_context_is_a_reference(self):
         class Routes:
             def key(self,provider):return "fixture"
             def settings(self):return {"ark":"ark-code-latest","deepseek":"deepseek-v4-pro"}
-        self.assertEqual(auto_capacity(Routes()),{"context_window":262144,"max_output_tokens":131072})
+        self.assertEqual(auto_capacity(Routes())["max_output_tokens"],262144)
+        self.assertTrue(auto_capacity(Routes())["pass_through"])
+        self.assertNotIn("context_window",auto_capacity(Routes()))
         class Mini(Routes):
             def settings(self):return {"ark":"doubao-seed-2.0-mini","deepseek":"deepseek-v4-pro"}
         self.assertEqual(auto_capacity(Mini())["context_window"],262144)
@@ -48,7 +50,8 @@ class CapabilityTests(unittest.TestCase):
             for model, info in models.items():
                 self.assertTrue(info["source"].startswith("https://"))
                 self.assertEqual(info["verified_at"],"2026-12-10")
-                self.assertGreaterEqual(info["context_window"],info["max_output_tokens"])
+                if "context_window" in info:
+                    self.assertGreaterEqual(info["context_window"],info["max_output_tokens"])
 
     def test_auto_clamps_a_cached_larger_descriptor_before_switching_upstream(self):
         import asyncio, json, tempfile
@@ -70,5 +73,11 @@ class CapabilityTests(unittest.TestCase):
                     response=await forward_auto({"model":"auto","messages":[{"role":"user","content":"fixture"}],
                         "max_tokens":393216},{"id":"u","name":"Fixture"},client,ledger,routing)
                     self.assertEqual(response.status_code,200)
-                self.assertEqual(seen,[131072])
+                    response=await forward_auto({"model":"auto","messages":[{"role":"user","content":"fixture"}],
+                        "max_tokens":8192,"_yeehe_output_policy":"upstream"},{"id":"u","name":"Fixture"},client,ledger,routing)
+                    self.assertEqual(response.status_code,200)
+                    response=await forward_auto({"model":"auto","messages":[{"role":"user","content":"fixture"}],
+                        "max_tokens":512},{"id":"u","name":"Fixture"},client,ledger,routing)
+                    self.assertEqual(response.status_code,200)
+                self.assertEqual(seen,[262144,262144,512])
         asyncio.run(run())

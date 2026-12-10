@@ -22,13 +22,15 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   writeFileSync(join(dir,ref.name),'中文,英语\n打开,Open\n')
   let stream, endpoint, service, sessionEvent, mode='workspace-write'
   const updates=[],deliveries=[]
-  const modelRequests=[]
+  const modelRequests=[],modelRoutes=[]
+  let coordinator={provider:'yeehe-auto',model:'auto'}
   let holdModel,partialReply
   const jobs=new Map()
-  apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{projectModel:()=>({provider:'yeehe-auto',model:'auto'}),taskDelivery:()=>({update:(...args)=>updates.push(args),finish:(...args)=>deliveries.push(args)}),getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
+  apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{projectModel:()=>coordinator,taskDelivery:()=>({update:(...args)=>updates.push(args),finish:(...args)=>deliveries.push(args)}),getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
     executionJson:async (_route,_id,messages)=>{
       const request=JSON.parse(messages.at(-1).content)
       modelRequests.push(request)
+      modelRoutes.push(_route)
       if(holdModel)await holdModel()
       if(partialReply)return partialReply(request)
       return {items:request.rows.map(({id})=>({id,translation:'Open'}))}
@@ -266,6 +268,16 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   assert.match(translated,/>Keep<\/target>/)
   assert.match(translated,/Hello/)
   assert.equal(readFileSync(join(dir,bilingual),'utf8'),xml)
+  coordinator={provider:'custom',model:'gpt-6.1-terra'}
+  project.resources.executionModel={provider:'yeehe-managed',model:'gemini-4-neon'}
+  project.resources.sourceLanguage='中文';project.resources.targetLanguage='英语'
+  writeFileSync(join(dir,'neon.txt'),'领取奖励')
+  await attachFile('neon.txt','independent-neon')
+  const neon=await fileTask()
+  assert.equal(neon.state,'completed',JSON.stringify(neon))
+  assert.equal(modelRoutes.at(-1).provider,'yeehe-managed')
+  assert.equal(modelRoutes.at(-1).model,'gemini-4-neon')
+  assert.equal(readFileSync(neon.file,'utf8'),'Open')
   project.module='review'
   await send('review')
   assert.deepEqual(service.reviewAttachments(id).map(f=>[f.name,f.path,'mapping' in f]),[[ref.name,join(dir,ref.name),false]])

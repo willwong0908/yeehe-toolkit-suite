@@ -8,10 +8,11 @@ catch(error){
 
 // This factory is also embedded into the pinned native adapter.
 export function companyModelRuntime(catalog,request=globalThis.fetch){
-  const plan=catalog['https://ark.cn-beijing.volces.com/api/plan/v3']['ark-code-latest']
-  const fallback=catalog['https://api.deepseek.com']['deepseek-v4-pro']
-  const initial={context_window:Math.min(plan.context_window,fallback.context_window),
-    max_output_tokens:Math.min(plan.max_output_tokens,fallback.max_output_tokens)}
+  const candidates=['https://ark.cn-beijing.volces.com/api/plan/v3','https://api.deepseek.com'].flatMap(base=>Object.values(catalog[base]))
+  // Native DSH requires numeric descriptors. These references schedule
+  // compaction only; the payload hook leaves default output to the upstream.
+  const initial={context_window:Math.max(...candidates.map(m=>m.context_window).filter(Number.isSafeInteger)),
+    max_output_tokens:Math.max(...candidates.map(m=>m.max_output_tokens)),pass_through:true}
   let limits=initial, until=0, credential, pending, revision=0
   function profile(){
     return {
@@ -38,9 +39,11 @@ export function companyModelRuntime(catalog,request=globalThis.fetch){
         if(!response.ok)return
         const body=await response.json()
         const item=body.data?.find(m=>m.id==='auto')
-        if(!item||!Number.isSafeInteger(item.context_window)||item.context_window<2||
-            !Number.isSafeInteger(item.max_output_tokens)||item.max_output_tokens<1)return
-        const next={context_window:item.context_window,max_output_tokens:Math.min(item.context_window,item.max_output_tokens)}
+        if(!item)return
+        const context=item.context_window??item.context_reference
+        const output=item.max_output_tokens??item.output_reference
+        if(!Number.isSafeInteger(context)||context<2||!Number.isSafeInteger(output)||output<1)return
+        const next={context_window:context,max_output_tokens:output,pass_through:item.pass_through===true}
         if(JSON.stringify(next)!==JSON.stringify(limits)){limits=next;revision++}
       }catch(error){if(signal?.aborted)throw error}
       finally{credential=key;until=Date.now()+60000;if(pending===task)pending=undefined}
@@ -48,7 +51,13 @@ export function companyModelRuntime(catalog,request=globalThis.fetch){
     pending=task
     return task.promise
   }
-  return {profile,refresh,get revision(){return revision}}
+  function payload(value){
+    const result={...value,_yeehe_output_policy:'upstream'}
+    delete result.max_tokens
+    delete result.max_completion_tokens
+    return result
+  }
+  return {profile,refresh,payload,get passThrough(){return limits.pass_through},get revision(){return revision}}
 }
 
 const runtime=companyModelRuntime(verified)

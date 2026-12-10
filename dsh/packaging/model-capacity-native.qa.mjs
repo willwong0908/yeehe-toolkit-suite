@@ -28,7 +28,7 @@ try{
   const {Session}=await import(pathToFileURL(join(modules,'@deepseek-ai/dsh-session/lib/index.js')))
   const {BasicCompactionEngine,resolveConfig}=await patched('dsh-compaction-basic',
     s=>patchContextBudget(patchPressureBackoff(s,one),one),'export {resolveConfig};')
-  for(const failCount of [1,2]){
+  for(const failureCode of ['MAX_TOKENS','CONTEXT_WINDOW_EXCEEDED'])for(const failCount of [1,2]){
     const session=Session.create('capacity-'+failCount)
     session.append('turn/start',{turn:1})
     for(let i=0;i<8;i++)session.append('user/message',{id:'m'+i,role:'user',source:{kind:'user'},
@@ -42,7 +42,7 @@ try{
       llm:{resolveModelInfo:async()=>({context:{contextWindow:262144},maxOutputTokens:131072})}}
     engine.regionDependencies=()=>({
       meter:{measure,estimateMessage:()=>20},
-      summarize:async()=>{if(++calls<=failCount)throw Object.assign(Error('truncated'),{code:'MAX_TOKENS'})
+      summarize:async()=>{if(++calls<=failCount)throw Object.assign(Error('truncated'),{code:failureCode})
         return {provider:'fixture',model:'auto',summary:[{type:'text',text:'saved'}]}},
       recover:()=>false,
     })
@@ -97,7 +97,23 @@ try{
       assert.equal(info.context.contextWindow,1048576)
       assert.equal(info.maxOutputTokens,393216)
       assert.equal((await adapter.prepareCall('yeehe-auto','auto')).model.defaultMaxTokens,393216)
-      console.log('Branded native adapter refreshed context and output limits before resolve/prepare.')
+      const snapshot=adapter.current()
+      const sentinel=Error('captured transport options')
+      let sent
+      adapter.current=()=>({...snapshot,models:{getModel:snapshot.models.getModel.bind(snapshot.models),streamSimple:(_model,_context,options)=>{sent=options;throw sentinel}}})
+      for(const [maxTokens,upstream] of [[undefined,true],[393216,true],[512,false]]){
+        sent=undefined
+        await assert.rejects(async()=>{
+          for await(const _ of adapter.streamWithSnapshot({provider:'yeehe-auto',model:'auto',messages:[],maxTokens},adapter.current())){}
+        },error=>error===sentinel)
+        assert.ok(sent)
+        if(upstream){
+          assert.equal(typeof sent.onPayload,'function')
+          assert.deepEqual(sent.onPayload({model:'auto',max_tokens:8192,max_completion_tokens:8192}),
+            {model:'auto',_yeehe_output_policy:'upstream'})
+        }else{assert.equal(sent.maxTokens,512);assert.equal(sent.onPayload,undefined)}
+      }
+      console.log('Branded native adapter refreshed limits and preserved default-versus-explicit output policy at the real transport seam.')
     }finally{globalThis.fetch=oldFetch}
   }
   console.log('Native compaction passed: exact model output ceiling, smaller-prefix recovery, 9 repeated pressure events suppressed.')

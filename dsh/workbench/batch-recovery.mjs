@@ -131,7 +131,7 @@ export async function recoverBatch({messages, batch, generate, format, signal}) 
       raw = JSON.stringify(reply)
     } catch (error) {
       signal?.throwIfAborted()
-      if (error.code === 'managed_model_pending' || error.code === 'managed_model_duplicate') throw error
+      if (error.code === 'managed_model_pending' || error.code === 'managed_model_duplicate' || error.code === 'managed_model_mismatch') throw error
       if (error?.billedPartial || error?.settled) rebillBlocked = true
       if (error?.finishReason === 'length') hitOutputLimit = true
       const timedOut = error.name === 'TimeoutError' || error.code === 'ETIMEDOUT'
