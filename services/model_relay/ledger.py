@@ -179,6 +179,8 @@ class Ledger:
     def summary(self, day, start=None, end=None):
         bounds = (start or day, end or day)
         with self.db() as c:
+            # Keep user and model totals on the same read snapshot during settlement.
+            c.execute("BEGIN")
             rows = c.execute("""
               SELECT c.uid AS id,MAX(c.name) AS name,SUM(tokens) AS tokens,
                 SUM(c.amount)/1000000.0 AS estimated_cost,COUNT(*) AS requests,

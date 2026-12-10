@@ -336,7 +336,7 @@ def create_app():
             start = anchor.replace(month=1, day=1)
             end = anchor.replace(month=12, day=31)
         end = min(end, current)
-        result = db.summary(anchor.isoformat(), start.isoformat(), end.isoformat())
+        result = await asyncio.to_thread(db.summary, anchor.isoformat(), start.isoformat(), end.isoformat())
         result.update(period=period,start_date=start.isoformat(),end_date=end.isoformat())
         names = {row["uid"]:row["name"] for row in directory.listing()["users"]}
         for row in result["users"]:

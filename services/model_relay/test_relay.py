@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import tempfile
-from contextlib import closing
+from contextlib import closing, nullcontext
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -113,6 +113,29 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 specialist_payload({**body,k:4096},{**route,"output_limit":4095})
         with self.assertRaises(HTTPException):
             specialist_payload({**body,"max_tokens":8,"max_completion_tokens":9},route)
+
+    def test_usage_range_shares_snapshot_between_user_and_model_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Ledger(Path(tmp) / "usage.db")
+            day = "2026-12-10"
+            call = db.begin("fixture", "Fixture", "mock", "review", day)
+            snapshot_db = db.db
+            writes = []
+
+            def settle_before_model_query(statement):
+                if "FROM calls WHERE day BETWEEN" in statement and not writes:
+                    writes.append(call)
+                    db.settle(call, 17, 2_000_000)
+
+            with snapshot_db() as conn:
+                conn.set_trace_callback(settle_before_model_query)
+                with patch.object(db, "db", side_effect=lambda: nullcontext(conn) if not writes else snapshot_db()):
+                    current = db.summary(day, "2026-01-01", day)
+
+            self.assertEqual(writes, [call])
+            self.assertEqual((current["tokens"], current["models"][0]["tokens"]), (0, 0))
+            later = db.summary(day, "2026-01-01", day)
+            self.assertEqual((later["tokens"], later["models"][0]["tokens"]), (17, 17))
 
     async def test_auth_dispatch_budget_and_outbox(self):
         with tempfile.TemporaryDirectory() as tmp:
