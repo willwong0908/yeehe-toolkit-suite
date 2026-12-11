@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from term_extractor_app.ai_review.excel_reader import (
     _normalize_layout,
@@ -92,6 +92,57 @@ class DynamicHeaderLayoutTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _normalize_layout(0, 0)
 
+    def test_sheet_header_alone_derives_its_own_data_start(self):
+        wb = load_workbook(self.path)
+        regular = wb.create_sheet("Regular")
+        regular.append(["Source", "Target"])
+        regular.append(["skip this note", "skip"])
+        regular.append(["one", "一"])
+        wb.save(self.path)
+        wb.close()
+        pairs = [{"source_column": 0, "target_column": 1}]
+        mapping = {
+            "header_row": 1, "data_start_row": 3,
+            "sheets": [
+                {"sheet_name": "Regular", "mappings": pairs},
+                {"sheet_name": "Sheet1", "header_row": 3, "mappings": pairs},
+            ],
+        }
+        items = read_excel_items_by_mapping(self.path, mapping, self.path.name)
+        self.assertEqual(
+            [(item["sheet_name"], item["row_number"], item["source_text"]) for item in items],
+            [("Regular", 3, "one"), ("Sheet1", 4, "hello"), ("Sheet1", 5, "world")],
+        )
+
+    def test_headerless_defaults_to_first_row(self):
+        wb = Workbook()
+        wb.active.title = "NoHeader"
+        wb.active.append(["first", "第一"])
+        wb.active.append(["second", "第二"])
+        wb.save(self.path)
+        wb.close()
+        meta = read_excel_headers(self.path, header_row=0)
+        self.assertEqual((meta["header_row"], meta["data_start_row"]), (0, 1))
+        mapping = {
+            "header_row": 0,
+            "sheets": [{"sheet_name": "NoHeader", "mappings": [
+                {"source_column": 0, "target_column": 1}
+            ]}],
+        }
+        items = read_excel_items_by_mapping(self.path, mapping, self.path.name)
+        self.assertEqual([item["source_text"] for item in items], ["first", "second"])
+        with self.assertRaisesRegex(ValueError, "按列位置"):
+            read_excel_items(self.path, "A", "B", self.path.name, header_row=0)
+
+    def test_non_integer_layout_values_are_rejected(self):
+        for invalid in (False, True, 2.5, "3"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "整数"):
+                    _normalize_layout(invalid, None)
+                with self.assertRaisesRegex(ValueError, "整数"):
+                    _normalize_layout(None, invalid)
+
 
 if __name__ == "__main__":
     unittest.main()
+

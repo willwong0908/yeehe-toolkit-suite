@@ -19,8 +19,11 @@ def _normalize_layout(header_row: int | None, data_start_row: int | None) -> tup
 
     缺省回落到 1 / 2，与历史行为完全一致；无表头场景约定 header_row=0。
     """
-    header = int(header_row) if header_row is not None else 1
-    data_start = int(data_start_row) if data_start_row is not None else max(header + 1, 2)
+    for name, value in (("表头行号", header_row), ("正文起始行号", data_start_row)):
+        if value is not None and type(value) is not int:
+            raise ValueError(f"{name}必须是整数")
+    header = header_row if header_row is not None else 1
+    data_start = data_start_row if data_start_row is not None else header + 1
     if header < 0:
         raise ValueError("表头行号不能为负数（无表头请传 0）")
     if header and data_start <= header:
@@ -114,19 +117,17 @@ def read_excel_items(
     data_start_row: int | None = None,
 ) -> list[dict[str, Any]]:
     header_line, data_start = _normalize_layout(header_row, data_start_row)
+    if not header_line:
+        raise ValueError("无表头时请按列位置配置原文和译文")
     with open_review_workbook(path) as workbook:
         items: list[dict[str, Any]] = []
         order = 0
 
         for sheet in workbook.worksheets:
-            if header_line:
-                header_cells = next(
-                    sheet.iter_rows(min_row=header_line, max_row=header_line, values_only=True),
-                    None,
-                )
-                headers = [_cell_to_text(value) for value in header_cells] if header_cells else []
-            else:
-                headers = []
+            header_cells = next(
+                sheet.iter_rows(min_row=header_line, max_row=header_line, values_only=True), None
+            )
+            headers = [_cell_to_text(value) for value in header_cells] if header_cells else []
             if source_column not in headers or target_column not in headers:
                 continue
 
@@ -190,10 +191,15 @@ def read_excel_items_by_mapping(path: Path, mapping: dict[str, Any], source_file
             if not isinstance(mappings, list):
                 continue
 
-            _, data_start = _normalize_layout(
-                sheet_config.get("header_row", default_header),
-                sheet_config.get("data_start_row", default_data_start),
-            )
+            sheet_header = sheet_config.get("header_row")
+            sheet_data_start = sheet_config.get("data_start_row")
+            if sheet_header is None:
+                sheet_header = default_header
+                if sheet_data_start is None:
+                    sheet_data_start = default_data_start
+            # A sheet with its own header derives its own body start unless it
+            # also specifies one. Never apply another sheet's absolute offset.
+            _, data_start = _normalize_layout(sheet_header, sheet_data_start)
 
             for column_mapping in mappings:
                 source_index = _as_column_index(column_mapping.get("source_column"))
@@ -312,3 +318,4 @@ def _normalize_info_columns(value: Any) -> list[dict[str, Any]]:
         if index is not None:
             normalized.append({"column": index, "category": str(item.get("category") or "").strip()})
     return normalized
+
