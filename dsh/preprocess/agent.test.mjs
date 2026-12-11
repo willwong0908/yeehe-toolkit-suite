@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempDisposable, mkdir, writeFile, access, readdir } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile, access, readdir } from 'node:fs/promises'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -35,7 +35,8 @@ test('detached workers inherit the resolved cap and the selected provider wire f
 })
 
 test('registered tools use the project directory, accept scope revisions and export only after confirmation', async t => {
-  const fixture = await mkdtempDisposable(join(tmpdir(), 'yeehe-preprocess-test-'))
+  const fixturePath = await mkdtemp(join(tmpdir(), 'yeehe-preprocess-test-'))
+  const fixture = {path: fixturePath, remove: () => rm(fixturePath, {recursive: true, force: true})}
   const root = fixture.path
   t.after(() => fixture.remove())
   const cwd = join(root, 'project')
@@ -131,4 +132,49 @@ test('registered tools use the project directory, accept scope revisions and exp
     await sessionEvent(exec.agent.session,{type:'sandbox/mode'})
     assert.equal(stopped(),true)
   }finally{cache.close();cleanup()}
+})
+
+test('a shared filename is not silently replaced by the chat attachment', async t => {
+  const fixturePath = await mkdtemp(join(tmpdir(), 'yeehe-preprocess-clash-'))
+  const fixture = {path: fixturePath, remove: () => rm(fixturePath, {recursive: true, force: true})}
+  const root = fixture.path
+  t.after(() => fixture.remove())
+  const cwd = join(root, 'project')
+  await mkdir(cwd)
+  await writeFile(join(cwd, 'texts.csv'), 'ID,原文\n1,工作区\n')
+  const chat = join(root, 'chat.csv')
+  await writeFile(chat, 'ID,原文\n1,聊天\n')
+  const only = join(root, 'only.csv')
+  await writeFile(only, 'ID,原文\n1,仅聊天\n')
+  const oldLocal = process.env.LOCALAPPDATA
+  process.env.LOCALAPPDATA = join(root, 'data')
+  t.after(() => { if (oldLocal === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = oldLocal })
+  const registered = new Map()
+  const files = [
+    {id:'chat-texts', name:'texts.csv', path:chat},
+    {id:'chat-only', name:'only.csv', path:only},
+  ]
+  const ctx = {
+    effect(){}, on(){}, inject(){},
+    tools:{register(tool){registered.set(tool.name, tool)}},
+    skills:{registerProvider(){}},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
+    yeeheWorkbench:{
+      getProject:()=>({module:'preprocess', cwd, resources:{}}),
+      requireProject:async()=>({cwd, resources:{}}),
+      requireKey:async()=>{}, recordTask(){}, taskDelivery:()=>null,
+      legacyRoute:route=>legacyRoute(ctx, route),
+      projectModel:async()=>({provider:'deepseek-official', model:'deepseek-flash'}),
+    },
+    credentials:{describe:async()=>({configured:true}), resolve:async()=>({value:'unused-test-value'})},
+    llm:{resolveCallConfig:async route=>route, listConfigurableProviders:()=>[{provider:'deepseek-official', settingsNs:'model', settingsPath:[]}]},
+    settings:{describe:()=>[{ns:'model', value:{baseURL:'http://127.0.0.1:1'}}]},
+    get:key=>key==='yeeheTranslationPreview'?{preprocessAttachments:()=>files}:{},
+  }
+  apply(ctx)
+  const exec = {agent:{session:{id:'offline-test', header:{cwd}}}}
+  const run = (op, args={}) => registered.get('yeehe_preprocess_'+op).execute(args, exec)
+  await assert.rejects(run('read_rows', {file:'texts.csv', limit:1}), /同时对应/)
+  const read = await run('read_rows', {file:'only.csv', limit:5})
+  assert.equal(read.rows[1].values[1], '仅聊天')
 })

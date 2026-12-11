@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
+import {copyFile,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
 import {registerHooks} from 'node:module'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -21,9 +21,9 @@ test('read a current chat attachment by ID or original path, preserving workspac
   await writeFile(path,Array.from({length:105},(_,i)=>'row-'+i+'\tvalue').join('\n'))
   const attachment={id:'first',name:'source.tsv',path}
   const bySession=new Map([['project',[attachment]]])
-  let read
+  let read, tableTool, diff
   apply({effect(){},provide(){},inject(){},skills:{registerProvider(){}},systemPrompt:{section(){}},
-    tools:{register(tool){if(tool.name==='yeehe_read_table')read=tool.execute}},
+    tools:{register(tool){if(tool.name==='yeehe_read_table'){read=tool.execute;tableTool=tool} if(tool.name==='yeehe_diff')diff=tool.execute}},
     get:()=>({tableAttachments:id=>bySession.get(id)||[]})})
   const run=(args,id='project')=>read(args,{agent:{session:{id,header:{cwd}}}})
   const first=await run({fileId:'first',limit:150})
@@ -49,6 +49,18 @@ test('read a current chat attachment by ID or original path, preserving workspac
   bySession.get('project').push({...attachment,id:'second'})
   const choice=await run({fileId:'source.tsv'})
   assert.deepEqual(choice,{state:'select_file',files:[{fileId:'first',name:'source.tsv'},{fileId:'second',name:'source.tsv'}]})
+  await writeFile(join(cwd,'long.tsv'),'标题\t'+'字'.repeat(400))
+  const clipped=await run({file:'long.tsv'},'local')
+  assert.equal(clipped.tables[0].rows[0].values[1].length,256)
+  assert.equal(clipped.tables[0].nextCellOffset,256)
+  const raw=await run({file:'long.tsv',view:'rows'},'local')
+  assert.equal(raw.tables[0].rows[0].values[1],'字'.repeat(400))
+  assert.match(tableTool.description,/列游标/)
+  assert.match(tableTool.parameters.offset.description,/从 0/)
+  await copyFile(new URL('../../tests/fixtures/legacy_review.xls',import.meta.url),join(cwd,'legacy.xls'))
+  const xls=await run({file:'legacy.xls',limit:1},'local')
+  assert.match(xls.xlsNotice,/原始 \.xls/)
+  assert.throws(()=>diff({op:'compare',left:'a.xlsx',right:'b.xlsx'},{agent:{session:{id:'local',header:{cwd}}}}),/放进 args/)
 })
 
 test('ordinary chats start with native file tools and load business Excel operations from the matching skill', async()=>{

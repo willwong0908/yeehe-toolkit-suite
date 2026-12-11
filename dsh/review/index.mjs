@@ -1,5 +1,6 @@
+import { existsSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
@@ -20,7 +21,7 @@ const mapping = {type:'object',additionalProperties:false,properties:{attachment
   source_pointer:str,target_pointer:str}}
 const ops = {
   status:['查看当前审校项目的任务和语言、进度、待确认学习问题。',{}],
-  readRows:['读取已入库的审校附件、文档段落或 JSONL 记录。offset、limit 翻页，textOffset 查看长段后文；兼容旧表格调用。',{attachmentId:req,sheet:str,offset:integer,limit:integer,textOffset:integer}],
+  readRows:['读取已入库的审校附件、文档段落或 JSONL 记录。offset 从 0 起，0 是第一行或第一段，翻页沿用 nextOffset。表格默认 view=preview，截断单元格并且每页约 12 列；列游标 columnOffset 从 0 起，用 nextColumnOffset 继续，不要把第一页当成整表。需要完整物理行时传 view:"rows"。textOffset 查看长段后文。',{attachmentId:req,sheet:str,view:{type:'string',enum:['preview','rows','window'],description:'省略或 preview 为截断分页；rows 返回完整物理行。'},offset:{...integer,description:'行或段落游标，从 0 开始。'},limit:integer,columnOffset:{...integer,description:'列游标，从 0 开始。预览约 12 列。'},cellOffset:integer,textOffset:integer}],
   inspect:['识别工作区审校文档、返回附件 ID 与预览；支持旧表格调用。',{files:{...strings,required:true}}],
   attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或取得待审文件的 attachmentId 和实际内容。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
   importFeedback:['导入本项目已填写 agree/disagree 的审校结果 Excel，理由可选。使用 attached 返回的 fileId。caseOnly 是本次直接记为个案的条数，learningSubmitted 表示已提交后台学习。',{fileId:req}],
@@ -39,6 +40,16 @@ const ops = {
 }
 const manual = new Set([...Object.keys(ops),'ignore','legacyDiscover','legacyList','legacyImport','legacyRuleSources','legacyRules','importLegacyRules','resources','feedbackFile','editMemory','restoreMemory','answerLearning','retryLearning','options'])
 const ordinaryTable = name => /\.(?:xls[xm]?|csv|tsv|psv)$/i.test(name)
+function projectFile(cwd, value) {
+  if (typeof value !== 'string' || !value.trim() || isAbsolute(value) || value.split(/[\\/]/).includes('..')) return null
+  const path = resolve(cwd, value)
+  const child = relative(cwd, path)
+  if (!child || child === '..' || child.startsWith('..'+sep) || isAbsolute(child)) return null
+  try { return existsSync(path) ? realpathSync(path) : null } catch { return null }
+}
+function sameFile(left, right) {
+  try { return !!left && !!right && realpathSync(left) === realpathSync(right) } catch { return false }
+}
 const readOnly = new Set(['readRows','status','report','anchor','evidence','memory','lookupTM'])
 for (const op of ['projectMemoQ','projectMemoQLogin','projectMemoQLogout','listRemoteBases','setRemoteBases','saveTemplate',
   'pendingFiles','resumeAttachment','removeAttachment','resourceCatalog','learningActivity','memoryRevision']) manual.add(op)
@@ -330,7 +341,16 @@ export function apply(ctx) {
         if (!readOnly.has(op) && op!=='interruptRun' && !(op==='attached'&&!args.fileId) && ctx.sandboxPolicy.resolve({session}).mode==='read-only') throw new Error('当前会话处于只读模式。')
         const resolveAttachment=async id=>{
           const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(session.id)||[]
-          const file=files.find(f=>f.id===id)
+          const cwd=ctx.yeeheWorkbench.getProject(session.id)?.cwd
+          let file=files.find(f=>f.id===id)
+          if(!file?.path){
+            const named=files.filter(f=>f.name===id||f.name===basename(String(id)))
+            if(named.length>1)throw Error('同名附件有多个，请用附件 ID 区分。')
+            const disk=cwd&&op==='prepare'&&ordinaryTable(id)?projectFile(cwd,id):null
+            if(named.length===1&&disk&&!sameFile(named[0].path,disk))
+              throw Error('「'+basename(String(id))+'」同时对应聊天附件和项目内另一份文件。请用附件 ID 指定聊天附件，或用能区分的项目路径指定工作区文件。')
+            if(named.length===1)file=named[0]
+          }
           let inspected
           if(file?.path){
             if(ctx.sandboxPolicy.resolve({session}).mode==='read-only')throw Error('识别聊天附件需要写入审校项目，请切换到允许工作区修改的模式。')
@@ -358,10 +378,9 @@ export function apply(ctx) {
         }
         if(op==='readRows'){
           const attachmentId=await resolveAttachment(args.attachmentId)
-          if(attachmentId!==args.attachmentId){
-            const rows=await call(session.id,op,{...args,attachmentId},exec.signal)
-            return {...rows,attachmentId}
-          }
+          const pageArgs={...args,...(args.view===undefined?{view:'preview'}:{}),...(attachmentId!==args.attachmentId?{attachmentId}:{})}
+          const rows=await call(session.id,op,pageArgs,exec.signal)
+          return attachmentId!==args.attachmentId?{...rows,attachmentId}:rows
         }
         if(op==='prepare'){
           const ids=new Set([...(args.attachments||[]),...(args.mappings||[]).map(mapping=>mapping.attachment_id)])

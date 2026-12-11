@@ -152,7 +152,7 @@ window.__ModuleLoader__.load({
         if(reading)return reading;
         const version=revision;
         const request=action("overview").then(value=>{if(version===revision)publish(value)})
-          .catch(e=>{if(version===revision)publish({error:e.message,projects:[]})})
+          .catch(e=>{if(version===revision)publish({...(overview||{}),error:e.message,projects:overview?.projects||[]})})
           .finally(()=>{if(reading===request)reading=null});
         reading=request;
         return request;
@@ -497,7 +497,7 @@ window.__ModuleLoader__.load({
       }
       const custom=query.trim(),caption=selected.map(text).join("、");
       return h(React.Fragment,null,btn(label+" · "+caption,()=>{setOpen(v=>!v);setQuery("");setError("")},{
-        ref:trigger,className:"yp-action",title:label+" · "+caption,"aria-label":label,"aria-expanded":open,"aria-haspopup":"dialog"}),
+        ref:trigger,className:"yp-action",title:label+" · "+caption,"aria-label":label+" · "+caption,"aria-expanded":open,"aria-haspopup":"dialog"}),
         open&&h("div",{ref:panel,popover:"auto",className:"yp-language-pop",style:position,role:"dialog","aria-label":"选择"+label},
           h("input",{ref:search,type:"search",value:query,placeholder:"搜索或输入"+label,maxLength:120,onChange:e=>setQuery(e.target.value),
             onKeyDown:e=>{if(e.key==="Enter"&&!e.nativeEvent.isComposing&&custom){e.preventDefault();if(!/[,，、]/u.test(custom))void choose(options.find(v=>text(v)===custom)||custom)}}}),
@@ -567,7 +567,10 @@ window.__ModuleLoader__.load({
       }
       const selectedIds=new Set(remote.map(r=>r.id));
       const results=library?[...remote,...(catalog||[]).filter(r=>!selectedIds.has(r.id))].filter(r=>[r.name,r.project,...(r.languages||[])].join(" ").toLowerCase().includes(query.trim().toLowerCase())):[];
-      return h(React.Fragment,null,...keys.map(k=>k==="sourceLanguage"||k==="targetLanguage"?h(LanguageChoice,{api,project,field:k,key:k}):btn([optionLabels[k],optionCaption(k)].filter(Boolean).join(" · "),()=>open(k),{key:k,title:optionLabels[k],className:"yp-action"})),
+      return h(React.Fragment,null,...keys.map(k=>k==="sourceLanguage"||k==="targetLanguage"?h(LanguageChoice,{api,project,field:k,key:k}):(()=>{
+        const caption=[optionLabels[k],optionCaption(k)].filter(Boolean).join(" · ")
+        return btn(caption,()=>open(k),{key:k,title:caption,"aria-label":caption,className:"yp-action"})
+      })()),
         field&&h("dialog",{ref:dialog,className:library?"yp-options yp-library-picker":"yp-options",onCancel:e=>{e.preventDefault();if(!busy)setField("")},"aria-label":optionLabels[field]},
           h("form",{onSubmit:apply},h("strong",null,optionLabels[field]),
             choices?h("select",{value:draft,onChange:e=>setDraft(e.target.value)},...choices.map(([v,label])=>h("option",{key:v,value:v},label))):
@@ -667,7 +670,7 @@ window.__ModuleLoader__.load({
               btn("历次审校",()=>toggleReviewPane("tasks"),{"aria-expanded":reviewPane==="tasks"}),
               btn("⋯",()=>toggleReviewPane("project"),{"aria-label":"管理当前审校项目","aria-expanded":reviewPane==="project"})):
               module==="preprocess"&&btn(tools?"返回对话":"预处理工具",()=>setTools(v=>!v),{"aria-expanded":tools,style:{marginInlineStart:"auto"}}))),
-          error&&h("div",{role:"alert"},failedId===id&&project?"项目对话未能打开。"+error:error,failedId===id&&project&&btn("重试",()=>{setError("");setRetry(n=>n+1)}),
+          (error||overview?.error)&&h("div",{role:"alert"},failedId===id&&project?"项目对话未能打开。"+error:error||overview.error,failedId===id&&project&&btn("重试",()=>{setError("");setRetry(n=>n+1)}),
             !groups&&failedId===id&&project&&btn("在此文件夹新建对话",()=>create(project.cwd),{disabled:busy})),
           !project&&overview&&h("div",{style:{margin:"auto",textAlign:"center"}},groups?"选择群聊后即可发送文件或提出要求。":h(React.Fragment,null,h("h2",null,"选择"+modules[module].name+"项目"),btn("选择项目文件夹",()=>create(),{disabled:busy}))),
           project&&activeSession&&h("div",{style:{display:tools?"none":"flex",flex:"1 1 0",minHeight:0,flexDirection:module==="translate"?"row":"column"}},
@@ -689,7 +692,7 @@ window.__ModuleLoader__.load({
         report&&report.owner===id&&project&&!tools&&h("aside",{className:"yt-guide-editor","aria-label":"结果报告",style:reportWidth===null?undefined:{flexBasis:reportWidth,maxWidth:'calc(100% - 280px)'}},
           h("header",{className:"yt-crumb"},h("strong",null,"结果报告"),btn("关闭",()=>setReport(null),{"aria-label":"关闭报告",style:{marginInlineStart:"auto"}})),
           renderFactorySlot("yeehe.workbench.reportBody",features(api,project,{reportId:report.id,closeReport:()=>setReport(null),
-            sendAgent:async text=>{await api.send(id,text,false);setReport(null)}}))));
+            sendAgent:async text=>{await api.send(id,text,false)}}))));
     }
     function TranslationShell({api,initial,SessionProvider,renderSlot}) {
       useEffect(()=>{if(!api.overview()?.languageOptions)api.refreshOverview()},[api]);

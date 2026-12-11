@@ -358,7 +358,7 @@ window.__ModuleLoader__.load({
         tasks?.length===0&&h("details",{onToggle:e=>setMigrating(e.currentTarget.open)},h("summary",null,"迁移旧版审校历史"),
           migrating&&h(ImportHistory,{rpc,pickFolder:pickLegacyFolder,done:load})),
         ...(tasks||[]).map(t=>h("article",{key:t.id},h("strong",null,t.target_language),h("p",null,t.completed_count+" / "+t.total_count+" 条 · "+({completed:"完成",completed_with_errors:"部分失败",failed:"失败",running:"审校中",pending:"等待开始",recovering:"重试中"})[t.status]),
-          button("打开报告",()=>openReport({id:t.id}),!t.completed_count))),error&&h("p",{role:"alert"},error));
+          button("打开报告",()=>openReport({id:t.id}),!t.completed_count&&!["failed","completed_with_errors"].includes(t.status)))),error&&h("p",{role:"alert"},error));
     }
     function Panel(p){return p.view==="learning"?null:p.view==="tasks"?h(TaskList,p):h(Manage,p)}
     return {inject:["slots","uiWorkspace"],apply(ctx) {

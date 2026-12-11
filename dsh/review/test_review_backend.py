@@ -853,6 +853,47 @@ def test_agent_reads_and_prepares_physical_rows(tmp_path):
         w.close()
 
 
+def test_resume_reuses_the_logical_batch_idempotency_key(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "again.csv").write_text("中文,en\n" + "\n".join(
+        f"续跑{i},Again {i}" for i in range(8)), encoding="utf-8-sig")
+    resources = {"sourceLanguage": "中文", "targetLanguage": "英语"}
+    route = {"provider": "yeehe-auto", "model": "auto", "reasoningEffort": "low"}
+    identity = {"key": "fixture-unused", "provider": "yeehe-auto", "model": "auto", "protocol": "openai-completions",
+                "baseURL": "http://127.0.0.1:62001/v1", "route": route, "dedicated": False, "accountId": "fixture"}
+    w = Worker(tmp_path, workspace, "stable-key")
+    try:
+        aid = w.call("inspect", files=["again.csv"])["files"][0]["attachmentId"]
+        run = w.call("prepare", attachments=[aid], _resources=resources)["runId"]
+        w.call("start", mode="agent", runId=run, _resources=resources, _identity=identity)
+        first = None
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and first is None:
+            packet = w.call("next", runId=run, _identity=identity)
+            if packet["state"] == "packet":
+                first = packet
+            else:
+                time.sleep(.05)
+        assert first and first["packetId"]
+        sources = [row["source"] for row in input_rows(first["messages"][-1]["content"])]
+        w.close()
+        w = Worker(tmp_path, workspace, "stable-key")
+        w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=identity)
+        again = None
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and again is None:
+            packet = w.call("next", runId=run, _identity=identity)
+            if packet["state"] == "packet":
+                again = packet
+            else:
+                time.sleep(.05)
+        assert again["packetId"] == first["packetId"]
+        assert [row["source"] for row in input_rows(again["messages"][-1]["content"])] == sources
+    finally:
+        w.close()
+
+
 def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
     workspace = tmp_path / "project"
     workspace.mkdir()

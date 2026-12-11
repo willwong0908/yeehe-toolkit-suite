@@ -659,9 +659,16 @@ class ReviewProject:
                 return {"filename":item["original_filename"],"total":len(doc.blocks),
                         "blocks":[block_excerpt(b.to_dict(),text_offset) for b in doc.blocks[offset:offset+limit]],
                         "nextOffset":offset+limit if offset+limit<len(doc.blocks) else None}
-            read_page = jsonl_page if ext in JsonLinesReader.extensions else physical_table_page
-            return read_page(Path(item["stored_path"]), reader_name, a.get("sheet"),
-                             a.get("offset", 0), a.get("limit", 20))
+            if ext in JsonLinesReader.extensions:
+                return jsonl_page(Path(item["stored_path"]), reader_name, a.get("sheet"),
+                                  a.get("offset", 0), a.get("limit", 20))
+            # Callers that omit view keep full physical rows. The model tool
+            # sends preview unless it explicitly asks for rows.
+            return physical_table_page(Path(item["stored_path"]), reader_name, a.get("sheet"),
+                                       a.get("offset", 0), a.get("limit", 20),
+                                       view=a.get("view") or "rows",
+                                       column_offset=a.get("columnOffset", 0),
+                                       cell_offset=a.get("cellOffset", 0))
         if op == "inspect":
             if a.get("detectFeedback"):
                 for filename in a["files"]:
