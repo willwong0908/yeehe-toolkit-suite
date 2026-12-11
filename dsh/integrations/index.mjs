@@ -167,13 +167,13 @@ export function apply(ctx){
   ctx.provide('yeeheTableReader',{readPage})
   const skillTools=(skill,names)=>ctx.yeeheWorkbench?.skillTools?.(skill,names) ?? (()=>true)
   const legacyTable=skillTools('yeehe-search',['yeehe_read_table'])
-  ctx.tools.register(defineTool({name:'yeehe_read_table',description:'为业务任务读取表格坐标和附件标识。默认 view=preview：截断长单元格，每页约 12 列。需要完整物理行时显式传 view:"rows"。行游标 offset 从 0 开始，0 是第一行，翻页传入返回的 nextOffset。列游标 columnOffset 从 0 开始，预览未到表尾时传入返回的 nextColumnOffset，不要把第一页当成整表。',
-    parameters:{view:{type:'string',enum:['preview','rows'],description:'省略或 preview 为截断分页；rows 返回完整物理行。'},file:{type:'string',description:'工作区文件路径，与 fileId 二选一。'},
+  ctx.tools.register(defineTool({name:'yeehe_read_table',description:'为业务任务读取表格坐标和附件标识。只选列或浏览时显式传 view:"preview"：截断长单元格，每页约 12 列。省略 view 或传 view:"rows" 返回完整物理行。行游标 offset 从 0 开始，0 是第一行，翻页传入返回的 nextOffset。列游标 columnOffset 从 0 开始，预览未到表尾时传入返回的 nextColumnOffset，不要把第一页当成整表。',
+    parameters:{view:{type:'string',enum:['preview','rows'],description:'preview 为截断分页；省略或 rows 返回完整物理行。'},file:{type:'string',description:'工作区文件路径，与 fileId 二选一。'},
       fileId:{type:'string',description:'当前会话的附件标识；只有一个表格附件时可省略。'},sheet:{type:'string'},
       offset:{type:'integer',description:'行游标，从 0 开始。下一页传入上次返回的 nextOffset。'},limit:{type:'integer',description:'每页 1 至 100 行，默认 20。'},
       columnOffset:{type:'integer',description:'列游标，从 0 开始。preview 每页约 12 列，下一页传入 nextColumnOffset。'},cellOffset:{type:'integer'},sheetOffset:{type:'integer'}},
     output:{schema:{type:'object',additionalProperties:true},render:(_args,v)=>[{type:'text',text:JSON.stringify(v)}]},
-    execute:({file,fileId,view='preview',sheet,sheetOffset,offset,limit,columnOffset,cellOffset},exec)=>{
+    execute:({file,fileId,view='rows',sheet,sheetOffset,offset,limit,columnOffset,cellOffset},exec)=>{
       if(file&&fileId)throw Error('读取工作区文件用 file，读取会话附件用 fileId，请选择其中一个。')
       const {session}=exec.agent
       const files=(!file||isAbsolute(file))?ctx.get('yeeheTranslationPreview')?.tableAttachments?.(session.id)||[]:[]

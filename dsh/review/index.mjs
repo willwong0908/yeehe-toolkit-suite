@@ -21,7 +21,7 @@ const mapping = {type:'object',additionalProperties:false,properties:{attachment
   source_pointer:str,target_pointer:str}}
 const ops = {
   status:['查看当前审校项目的任务和语言、进度、待确认学习问题。',{}],
-  readRows:['读取已入库的审校附件、文档段落或 JSONL 记录。offset 从 0 起，0 是第一行或第一段，翻页沿用 nextOffset。表格默认 view=preview，截断单元格并且每页约 12 列；列游标 columnOffset 从 0 起，用 nextColumnOffset 继续，不要把第一页当成整表。需要完整物理行时传 view:"rows"。textOffset 查看长段后文。',{attachmentId:req,sheet:str,view:{type:'string',enum:['preview','rows','window'],description:'省略或 preview 为截断分页；rows 返回完整物理行。'},offset:{...integer,description:'行或段落游标，从 0 开始。'},limit:integer,columnOffset:{...integer,description:'列游标，从 0 开始。预览约 12 列。'},cellOffset:integer,textOffset:integer}],
+  readRows:['读取已入库的审校附件、文档段落或 JSONL 记录。offset 从 0 起，0 是第一行或第一段，翻页沿用 nextOffset。表格选列时传 view:"preview"，截断单元格并且每页约 12 列；列游标 columnOffset 从 0 起，用 nextColumnOffset 继续，不要把第一页当成整表。省略 view 或传 view:"rows" 返回完整物理行。textOffset 查看长段后文。',{attachmentId:req,sheet:str,view:{type:'string',enum:['preview','rows','window'],description:'preview 为截断分页；省略或 rows 返回完整物理行。'},offset:{...integer,description:'行或段落游标，从 0 开始。'},limit:integer,columnOffset:{...integer,description:'列游标，从 0 开始。预览约 12 列。'},cellOffset:integer,textOffset:integer}],
   inspect:['识别工作区审校文档、返回附件 ID 与预览；支持旧表格调用。',{files:{...strings,required:true}}],
   attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或取得待审文件的 attachmentId 和实际内容。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
   importFeedback:['导入本项目已填写 agree/disagree 的审校结果 Excel，理由可选。使用 attached 返回的 fileId。caseOnly 是本次直接记为个案的条数，learningSubmitted 表示已提交后台学习。',{fileId:req}],
@@ -378,7 +378,7 @@ export function apply(ctx) {
         }
         if(op==='readRows'){
           const attachmentId=await resolveAttachment(args.attachmentId)
-          const pageArgs={...args,...(args.view===undefined?{view:'preview'}:{}),...(attachmentId!==args.attachmentId?{attachmentId}:{})}
+          const pageArgs={...args,...(attachmentId!==args.attachmentId?{attachmentId}:{})}
           const rows=await call(session.id,op,pageArgs,exec.signal)
           return attachmentId!==args.attachmentId?{...rows,attachmentId}:rows
         }

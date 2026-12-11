@@ -89,7 +89,9 @@ test('shared-table references and frozen review IDs reach prepare without listin
   const long='长'.repeat(400)
   await writeFile(join(project.cwd,'long.csv'),'source,target\n'+long+',Hello')
   const stored=(await run('inspect',{files:['long.csv']})).files[0].attachmentId
-  const preview=await run('readRows',{attachmentId:stored,offset:1,limit:1})
+  const legacy=await run('readRows',{attachmentId:stored,offset:1,limit:1})
+  assert.equal(legacy.tables[0].rows[0].values[0],long)
+  const preview=await run('readRows',{attachmentId:stored,offset:1,limit:1,view:'preview'})
   assert.equal(preview.tables[0].rows[0].values[0].length,256)
   assert.ok(preview.tables[0].nextCellOffset)
   const full=await run('readRows',{attachmentId:stored,offset:1,limit:1,view:'rows'})
