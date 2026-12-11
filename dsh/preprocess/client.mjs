@@ -29,6 +29,7 @@ window.__ModuleLoader__.load({
       .yh-preprocess .yh-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:12px; }
       .yh-preprocess .yh-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr)); gap:12px; }
       .yh-preprocess .yh-meta { font-size:13px; color:var(--yh-muted); }
+      .yh-preprocess .yh-table-scroll { max-width:100%; overflow-x:auto; }
       .yh-preprocess .yh-table { border-collapse:collapse; width:100%; font-size:14px; margin:8px 0 16px; }
       .yh-preprocess .yh-table caption { text-align:left; font-weight:600; margin-bottom:4px; }
       .yh-preprocess .yh-table td,.yh-preprocess .yh-table th { text-align:left; vertical-align:top; padding:7px 0; border-bottom:1px solid var(--yh-line); }
@@ -198,10 +199,10 @@ window.__ModuleLoader__.load({
             field("原文列", h("select", {value:task.column, disabled, onChange:e => preview(task.sheet, e.target.value)},
               !task.column && option("", "选择原文列"), ...(task.columns || [{column:task.column}]).map(c => option(c.column, c.column + (c.header ? " · " + c.header : "")))))),
           !task.column && meta(Object.entries(task.columnExamples || {}).filter(([, v]) => v.length).map(([col, v]) => col + " 列 · " + v.join(" / ")).join("　")),
-          task.total ? h("table", {className:"yh-table"},
+          task.total ? h("div", {className:"yh-table-scroll"}, h("table", {className:"yh-table"},
             h("caption", null, task.previewLimited ? "原文样例 · 预览前 " + task.previewRows + " 行" : "原文样例 · 共 " + task.total + " 行正文"),
             h("tbody", null, ...(task.samples || []).map(s => h("tr", {key:s.row}, h("th", {scope:"row"}, "第 " + s.row + " 行"),
-              h("td", {className:"yh-text"}, s.text + (s.truncated ? "…" : ""), s.context && meta(s.context)))))) : meta(!task.column ? "请选择要提取术语的原文列。" : task.previewLimited ? "预览范围内没有正文，确认后会读取整列。" : "这一列没有正文，请选择其他列。"),
+              h("td", {className:"yh-text"}, s.text + (s.truncated ? "…" : ""), s.context && meta(s.context))))))) : meta(!task.column ? "请选择要提取术语的原文列。" : task.previewLimited ? "预览范围内没有正文，确认后会读取整列。" : "这一列没有正文，请选择其他列。"),
           task.previewLimited && task.column && button("从整表补充样例", () => preview(task.sheet, task.column, true), disabled),
           field("提取范围", h("textarea", {value:scope, disabled, placeholder:"例如 只提取角色名、技能名和道具名，跳过通用动词。", onChange:e => setScope(e.target.value)})),
           meta("提取完成后会自动复核术语价值和分类，再导出结果。"),
@@ -385,3 +386,4 @@ window.__ModuleLoader__.load({
     return {inject:["slots","connection","sessions","uiWorkspace","layout"], apply};
   },
 });
+
