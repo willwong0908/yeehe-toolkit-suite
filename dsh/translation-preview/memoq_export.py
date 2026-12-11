@@ -10,7 +10,7 @@ from zipfile import ZipFile
 from lxml import etree
 from openpyxl import load_workbook
 from openpyxl.cell.cell import MergedCell
-from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
+from openpyxl.utils import column_index_from_string, get_column_letter
 from language_scope import explicit, resolve_columns, vacant
 
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -65,6 +65,7 @@ def verify_formula_sources(path, expected):
     try:
         for sheet, rows in expected.items():
             start = min(rows)
+            book[sheet].reset_dimensions()
             values = book[sheet].iter_rows(min_row=start, max_row=max(rows), values_only=True)
             for number, cells in enumerate(values, start):
                 for col, text in rows.get(number, {}).items():
@@ -186,10 +187,11 @@ def export(source, output, payload):
                             col = target["column"]
                             if col in appended:
                                 write_translation(rows[header],f"{get_column_letter(col)}{header}",col,target["language"])
-                    dimension = tree.find(X+"dimension")
-                    if dimension is not None:
-                        left, top, right, bottom = range_boundaries(dimension.get("ref"))
-                        dimension.set("ref", f"{get_column_letter(left)}{top}:{get_column_letter(max(right,max(appended)))}{bottom}")
+                dimension = tree.find(X+"dimension")
+                if dimension is not None:
+                    # The writable worksheet includes the physical source cells and
+                    # every verified destination. Its original XML bounds may be stale.
+                    dimension.set("ref", book[name].calculate_dimension())
                 updated[part] = serialize(tree)
             with NamedTemporaryFile(dir=output.parent,suffix=".xlsx",delete=False) as tmp:
                 staging = Path(tmp.name)

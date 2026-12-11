@@ -35,3 +35,25 @@ test('tool failures are session scoped, redacted, cancellable and deduplicated',
   assert.equal(calls,1)
   assert.doesNotMatch(section.text(exec),/待诊断/)
 })
+
+test('a detached translation failure can be reported once even if its foreground error arrives too',async()=>{
+  const listeners={}
+  let incident,logged
+  const ctx={on:(event,fn)=>{listeners[event]=fn},tools:{register:def=>{incident=def}},systemPrompt:{section(){}},
+    approval:{config:{policy:'never'},overrideOf:()=>undefined}}
+  installIncidents(ctx,async({payload})=>{
+    logged=JSON.parse(Buffer.from(payload.log_attachment.content_base64,'base64'))
+    return {record_id:'recBackground'}
+  })
+  const session={id:'project'},exec={agent:{session},name:'yeehe_translation_batch',callId:'sub-1'}
+  const finish=status=>listeners['session/event'](session,{type:'job/settled',data:{kind:'translation-batch',status,
+    toolCall:{callId:exec.callId},detail:'上一笔用量待核对 confidential'}})
+  finish('killed')
+  assert.equal((await incident.execute({},exec)).state,'no_recorded_failure')
+  finish('failed')
+  listeners['tools/result'](exec,{isError:true,error:{message:'上一笔用量待核对 confidential'}})
+  assert.equal((await incident.execute({},exec)).record_id,'recBackground')
+  assert.equal(logged.category,'批次回执待核对')
+  assert.equal(logged.count,1)
+  assert.doesNotMatch(JSON.stringify(logged),/confidential/)
+})

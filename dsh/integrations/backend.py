@@ -205,7 +205,11 @@ def dispatch(request):
         from term_extractor_app.ai_review.readers import physical_table_page
         workspace = Path(request["workspace"]).resolve(strict=True)
         path = within(workspace, request["file"])
-        return physical_table_page(path,path.name,request.get("sheet"),request.get("offset",0),request.get("limit",20))
+        limit = request.get("limit", 20)
+        if type(limit) is int:
+            limit = min(limit, 100)
+        return physical_table_page(path, request.get("fileName") or path.name, request.get("sheet"),
+                                   request.get("offset", 0), limit)
     if module == "feishu":
         import feishu
         return feishu.execute(request)

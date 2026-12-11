@@ -20,20 +20,38 @@ def table(path, sheet, headers_only, bulk_options=None, filename=None):
             cached_book = None
             def values(ws):
                 nonlocal cached_book
-                if ws.max_column is None or ws.max_row is None:
-                    ws.calculate_dimension(force=True)
+                # Some producers save a dimension of A1 even when sheetData has more
+                # rows and columns. Stream the actual cells, including for previews.
+                ws.reset_dimensions()
+                if not bulk_options:
+                    yield from ws.iter_rows(values_only=True)
+                    return
                 records = ws.iter_rows()
                 hints = (bulk_options.get('columnHints') or {}).get(ws.title)
                 header = (hints or {}).get('headerRow', 1)
                 start = (hints or {}).get('dataStartRow', header + 1)
-                if not 0 <= header < start or start > (ws.max_row or 1) + 1:
+                if not 0 <= header < start:
                     raise ValueError(f'{ws.title} 的表头或正文起始行超出范围')
-                headers = (None,) * (ws.max_column or 1)
+                headers = ()
                 for number in range(1, start):
-                    cells = next(records, ())
+                    cells = next(records, None)
+                    if cells is None and number > 1:
+                        raise ValueError(f'{ws.title} 的表头或正文起始行超出范围')
                     if number == header:
-                        headers = tuple(cell.value for cell in cells)
-                        headers += (None,) * max(0, (ws.max_column or 0) - len(headers))
+                        headers = tuple(cell.value for cell in cells or ())
+                # A mapping can use columns whose headers are blank (or no header
+                # at all). Inspect their physical width only when it is needed.
+                if hints:
+                    needed = max(hints.get('sourceCol') or 0, hints.get('targetCol') or 0,
+                                 *hints.get('contextCols', []),
+                                 *(target['column'] - 1 for target in hints.get('targets', [])))
+                    if needed > len(headers):
+                        width = len(headers)
+                        for row in ws.iter_rows(values_only=True):
+                            width = max(width, len(row))
+                            if width >= needed:
+                                break
+                        headers += (None,) * max(0, width - len(headers))
                 yield headers
                 sources, targets, _ = resolve_columns(headers, bulk_options['scope'], hints)
                 cached_rows, cached_number = None, 0
@@ -48,7 +66,9 @@ def table(path, sheet, headers_only, bulk_options=None, filename=None):
                             if cached_book is None:
                                 cached_book = load_workbook(stack.enter_context(path.open('rb')), read_only=True, data_only=True)
                                 stack.callback(cached_book.close)
-                            cached_rows = cached_book[ws.title].iter_rows(values_only=True)
+                            cached_sheet = cached_book[ws.title]
+                            cached_sheet.reset_dimensions()
+                            cached_rows = cached_sheet.iter_rows(values_only=True)
                         cached = next(islice(cached_rows, number-cached_number-1, None), ())
                         cached_number = number
                         for i in formulas:
@@ -62,7 +82,7 @@ def table(path, sheet, headers_only, bulk_options=None, filename=None):
                 if not names.keys() <= {ws.title for ws in sheets}:
                     raise ValueError('指定的工作表不存在于当前范围')
                 sheets = [ws for ws in sheets if ws.title in names]
-            yield [(s.title, values(s) if bulk_options else s.iter_rows(values_only=True)) for s in sheets]
+            yield [(s.title, values(s)) for s in sheets]
     elif suffix in ('.csv', '.tsv'):
         if sheet and sheet != 'table':
             raise ValueError('文本表格应选择 table')
@@ -177,6 +197,8 @@ def inspect(path, options):
                 remaining -= len(entry["pending"])
                 continue
             rows = [] if headers_only else list(islice(records, offset, offset + limit))
+            if isinstance(headers, tuple):
+                rows = [row + (None,) * max(0, len(headers) - len(row)) for row in rows]
             result.append(dict(name=name, headers=headers, firstDataRow=offset+2, rows=rows))
     return result
 

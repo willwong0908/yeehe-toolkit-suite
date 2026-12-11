@@ -22,7 +22,8 @@ const string={type:'string'},required={type:'string',required:true}
 export const batchParameters={
   sourceLanguage:required,targetLanguage:required,requirements:string,fileId:string,resumeBatchId:string,
   rows:{type:'array',required:true,items:{type:'object',additionalProperties:false,properties:{
-    source:required,context:string,batchId:string,row:{type:'integer'},
+    source:{...required,description:'传本次要翻译的文本。试译可以传选段并注明来源坐标。写回整格时需要完整原文对应的译文。'},
+    context:string,batchId:string,row:{type:'integer'},
     sheet:string,excelRow:{type:'integer'},sourceCol:{type:'integer'},targetCol:{type:'integer'},
   }}},
 }
@@ -73,7 +74,12 @@ function preparePacket(rows,sourceLanguage,targetLanguage,requirements,guide,use
   return {messages,deliveryRows,promptLimits,directId}
 }
 
-export async function translateBatch({selection,fileKey,args,guide,userText,evidenceFor,generate,save,retry,signal,validate}){
+export function batchResult(generationId,receipt){
+  return {generationId,model:receipt.selection.model,...(receipt.recovery && {recovery:receipt.recovery}),
+    rows:receipt.rows.map((r,i)=>({generationRow:i+1,translation:r.translation}))}
+}
+
+export async function translateBatch({selection,fileKey,args,guide,userText,evidenceFor,generate,save,retry,signal,validate,startJob}){
   signal?.throwIfAborted()
   if(!selection)throw Error('请先选择翻译模型。')
   const {rows,sourceLanguage,targetLanguage,requirements}=args
@@ -86,12 +92,12 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
   if(draft&&draft.scope!==scope)throw Error('批次编号与原任务的模型、原文、坐标或范围不符。')
   if(args.resumeBatchId&&!retry?.workbookBatchId&&!draft){
     const completed=retry?.read?.(args.resumeBatchId)
-    if(completed?.scope===scope)return result(completed)
+    if(completed?.scope===scope)return batchResult(generationId,completed)
     throw Error('找不到与所选范围一致的试译进度。')
   }
   if(!draft&&retry?.workbookBatchId){
     const completed=retry.read(generationId)
-    if(completed?.scope===scope)return result(completed)
+    if(completed?.scope===scope)return batchResult(generationId,completed)
   }
   if(!draft){
     const packet=preparePacket(rows,sourceLanguage,targetLanguage,requirements,guide,userText,evidenceFor,
@@ -100,31 +106,26 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
     draft=retry?.readDraft?.(generationId)||{scope,packet,translations:{},sequence:0}
   }
   const completed=retry?.read(generationId)
-  if(completed)return result(completed)
+  if(completed)return batchResult(generationId,completed)
   const running=retry?.pending.get(generationId)
   if(running)return running
-  function result(receipt){
-    return {generationId,model:receipt.selection.model,...(receipt.recovery && {recovery:receipt.recovery}),
-      rows:receipt.rows.map((r,i)=>({generationRow:i+1,translation:r.translation}))}
-  }
   const persist=()=>retry?.writeDraft?.(generationId,draft)
   const all=rows.map((_,i)=>i+1)
   const missing=()=>all.filter(id=>draft.translations[id]===undefined)
   const partial=()=>({state:'incomplete',resumeBatchId:generationId,reason:draft.block?.reason,
     translated:all.length-missing().length,remaining:missing().length})
+  if(draft.hold&&(draft.hold.code==='managed_model_duplicate'||!retry?.explicitResume||draft.hold.turn===retry.turn)){
+    const messages={managed_upstream_credentials:'上游凭据或模型权限被拒绝，修复上游配置后再续跑。',
+      managed_upstream_quota:'上游模型额度不足，恢复额度后再续跑。',
+      managed_model_duplicate:'网关已登记该编号，本地缺少完整译文回执。请核对原请求记录，勿重新提交。'}
+    throw Object.assign(Error((messages[draft.hold.code]||'上一笔请求已登记或回执待核对，请先核对网关记录。')+' 续跑编号 '+generationId),
+      {...draft.hold})
+  }
+  // Return the checkpoint before registering a job. An unchanged partial
+  // result must not issue another failure notification.
+  if(draft.block&&(!retry?.explicitResume||draft.block.turn===retry.turn))return partial()
   const run=async()=>{
-    if(draft.hold&&(!retry?.explicitResume||draft.hold.turn===retry.turn)){
-      const messages={managed_upstream_credentials:'上游凭据或模型权限被拒绝，修复上游配置后再续跑。',
-        managed_upstream_quota:'上游模型额度不足，恢复额度后再续跑。'}
-      throw Object.assign(Error((messages[draft.hold.code]||'上一笔请求已登记或回执待核对，请先核对网关记录。')+' 续跑编号 '+generationId),
-        {...draft.hold})
-    }
-    // A new user turn explicitly requesting resume may spend on unresolved rows.
-    // Reopening the tool or receiving a background notification cannot do that.
-    if(draft.block){
-      if(!retry?.explicitResume||draft.block.turn===retry.turn)return partial()
-      delete draft.block
-    }
+    if(draft.block)delete draft.block
     const {packet}=draft
     const original=JSON.parse(packet.messages[1].content)
     let recovery
@@ -218,8 +219,9 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
     const receipt={fileKey,scope,selection,targetLanguage,rows:packet.deliveryRows.map((row,i)=>({...row,translation:draft.translations[i+1]})),
       ...(recovery && {recovery}),...(packet.promptLimits.length && {promptLimits:packet.promptLimits})}
     save(generationId,receipt)
-    return result(receipt)
+    return batchResult(generationId,receipt)
   }
+  if(startJob)return startJob(generationId,run)
   if(!retry)return run()
   const work=run()
   retry.pending.set(generationId,work)

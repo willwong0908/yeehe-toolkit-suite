@@ -6,6 +6,7 @@ import {sendFeedback} from './repair-feedback.mjs'
 // Retain only diagnostics selected from a fixed vocabulary. Errors may contain
 // file contents, paths and credentials, even inside a stack trace or URL.
 const categories=[
+  [/已登记|回执待核对|用量待核对|核对网关记录/,'批次回执待核对'],
   [/附件|attachment|fileId/i,'附件识别'],
   [/module not found|no module named|cannot find module/i,'模块加载'],
   [/timed? ?out|超时/i,'调用超时'],
@@ -19,23 +20,36 @@ const version=()=>/^v?\d+\.\d+\.\d+$/.test(process.env.YEEHE_DSH_VERSION||'')?pr
 
 export function installIncidents(ctx,post=sendFeedback) {
   const events=new Map()
+  const seenCalls=new Set()
+  function record(id,tool,error,callId){
+    const callKey=callId&&JSON.stringify([id,tool,callId])
+    if(callKey){
+      if(seenCalls.has(callKey))return
+      seenCalls.add(callKey)
+      if(seenCalls.size>256)seenCalls.delete(seenCalls.values().next().value)
+    }
+    const category=categories.find(([pattern])=>pattern.test(error.message))?.[1]||'工具执行异常'
+    const raw=String(error.message||'').replace(/[a-f0-9]{16,}/gi,'#').replace(/\d+/g,'#')
+    const fingerprint=createHash('sha256').update([version(),tool,raw].join('\n')).digest('hex')
+    const key=id+'/'+fingerprint
+    const entry=events.get(key)??{session:id,tool,category,fingerprint,count:0,first:new Date().toISOString()}
+    entry.count++
+    entry.last=new Date().toISOString()
+    events.delete(key)
+    events.set(key,entry)
+    if(events.size>256)events.delete(events.keys().next().value)
+  }
+  ctx.on('session/event',(session,event)=>{
+    if(event.type==='job/settled' && event.data.kind==='translation-batch' && event.data.status==='failed')
+      record(session.id,'yeehe_translation_batch',{message:event.data.detail||'后台翻译批次失败'},event.data.toolCall?.callId)
+  },{global:true})
   ctx.on('tools/result',(exec,result)=>{
     const id=exec.agent?.session?.id
     if(!id||!/^yeehe_[a-zA-Z0-9_]{1,80}$/.test(exec.name)||['yeehe_plugin_incident','yeehe_plugin_repair','yeehe_product_feedback'].includes(exec.name)||exec.signal?.aborted)return
     const value=result.value
     const failedTask=['failed','execution_failed'].includes(value?.status)||['failed','execution_failed'].includes(value?.state)
     const error=result.isError?result.error:failedTask?{message:String(value.error||value.message||'后台任务失败')}:null
-    if(!error||skipped.test(error.info?.code||''))return
-    const category=categories.find(([pattern])=>pattern.test(error.message))?.[1]||'工具执行异常'
-    const raw=String(error.message||'').replace(/[a-f0-9]{16,}/gi,'#').replace(/\d+/g,'#')
-    const fingerprint=createHash('sha256').update([version(),exec.name,raw].join('\n')).digest('hex')
-    const key=id+'/'+fingerprint
-    const entry=events.get(key)??{session:id,tool:exec.name,category,fingerprint,count:0,first:new Date().toISOString()}
-    entry.count++
-    entry.last=new Date().toISOString()
-    events.delete(key)
-    events.set(key,entry)
-    if(events.size>256)events.delete(events.keys().next().value)
+    if(error&&!skipped.test(error.info?.code||''))record(id,exec.name,error,exec.callId)
   },{global:true})
   ctx.systemPrompt.section({name:'yeehe-tool-incidents',order:219,text:({agent})=>{
     const failures=[...events.values()].filter(e=>e.session===agent?.session?.id&&!e.receipt&&!e.attempted)
