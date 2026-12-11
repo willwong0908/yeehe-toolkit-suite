@@ -168,7 +168,14 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                     async with httpx.AsyncClient(transport=httpx.MockTransport(monitor_reply),base_url="http://monitor") as monitor:
                         app.state.monitor=monitor
                         for path in ("/admin","/admin/usage","/admin/models"):
-                            self.assertEqual((await client.get(path,auth=("staff","fixture"))).status_code,200)
+                            response=await client.get(path,auth=("staff","fixture"))
+                            self.assertEqual(response.status_code,200)
+                            if path == "/admin":
+                                # Both deployments serve only the dashboard HTML, not adjacent files.
+                                self.assertIn("<style>", response.text)
+                                self.assertIn("prefers-color-scheme:dark", response.text)
+                                self.assertNotIn('href="dashboard.css"', response.text)
+                                self.assertEqual(response.headers["cache-control"],"no-store")
                             rejected=await client.get(path,auth=("staff","incorrect"))
                             self.assertEqual(rejected.status_code,401)
                             self.assertEqual(rejected.headers["www-authenticate"],'Basic realm="Yeehe Monitor"')
