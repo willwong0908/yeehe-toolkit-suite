@@ -8,13 +8,14 @@ window.__ModuleLoader__.load({
       const [username,setUsername]=useState(''),[password,setPassword]=useState('')
       const [error,setError]=useState(''),[busy,setBusy]=useState(false)
       const [loading,setLoading]=useState(true)
-      const passwordRef=useRef(null),errorId='ymq-account-error'
+      const passwordRef=useRef(null),retrying=useRef(false),errorId='ymq-account-error'
       const loadStatus=useCallback(()=>{
-        setLoading(true);setError('')
+        if(retrying.current)return
+        retrying.current=true;setLoading(true)
         return call('accountStatus')
-          .then(a=>setAccount(a))
+          .then(a=>{setAccount(a);setError('')})
           .catch(e=>setError(e.message))
-          .finally(()=>setLoading(false))
+          .finally(()=>{retrying.current=false;setLoading(false)})
       },[call])
       useEffect(()=>{
         let alive=true
@@ -32,8 +33,8 @@ window.__ModuleLoader__.load({
           window.dispatchEvent(new Event('yeehe:memoq-account-changed'))
         }catch(e){
           setError(e.message)
-          if(op==='accountLogin'){setPassword('');passwordRef.current?.focus()}
-        }finally{setBusy(false);if(op!=='accountLogin')setPassword('')}
+          if(op==='accountLogin')passwordRef.current?.focus()
+        }finally{setBusy(false);setPassword('')}
       }
       const button=(label,onClick)=>h('button',{type:'button',disabled:busy,onClick},label)
       return h('section',{className:'ymq-account','aria-describedby':error?errorId:undefined},
@@ -63,3 +64,4 @@ window.__ModuleLoader__.load({
     }}
   }
 })
+
