@@ -15,6 +15,9 @@ async function main() {
     const page=browser.contexts()[0].pages()[0]
     page.setDefaultTimeout(20000)
     for (const [module,probe] of [['AI 审校','QA_ATTACHMENT_REVIEW'],['文件预处理','QA_ATTACHMENT_PREPROCESS']]) {
+      const events=path.join(profile,'requests.jsonl')
+      const requests=()=>fs.existsSync(events)?fs.readFileSync(events,'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse):[]
+      const previous=requests().length
       await page.getByRole('button',{name:module,exact:true}).first().click()
       const project=path.join(profile,'qa-projects',module)
       assert(!fs.existsSync(path.join(project,path.basename(file))))
@@ -33,6 +36,10 @@ async function main() {
       const reply=surface.getByText(new RegExp('^'+probe+' .*(finished|background|running)')).last()
       await reply.waitFor({timeout:90000})
       const answer=await reply.innerText()
+      const steps=requests().slice(previous).filter(r=>r.probe===probe&&r.runCode&&r.innerTools?.length)
+      assert.deepEqual(steps.map(r=>r.innerTools),[module==='AI 审校'
+        ? ['yeehe_read_table','yeehe_review_prepare','yeehe_review_start']
+        : ['yeehe_read_table','yeehe_preprocess_classic_start']])
       if(module==='AI 审校') {
         assert.match(answer,/finished/)
         assert.match(answer,/processed.*[1-9]/)

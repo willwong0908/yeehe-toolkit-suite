@@ -15,6 +15,9 @@ async function main(){
   try{
     const page=browser.contexts()[0].pages()[0]
     page.setDefaultTimeout(10000)
+    function steps(records,probe){
+      return records.filter(r=>r.runCode&&r.probe===probe&&r.innerTools?.length).map(r=>r.innerTools)
+    }
     async function open(module){
       await page.getByRole('button',{name:module,exact:true}).first().click()
       if(!await page.locator('.yt-project').count()){
@@ -92,7 +95,8 @@ async function main(){
     const translation=await open('AI 翻译')
     if(process.argv[3]==='large-workbook'){
       const folder=path.join(directory,'qa-projects','AI 翻译')
-      const events=()=>fs.readFileSync(path.join(directory,'requests.jsonl'),'utf8').trim().split(/\r?\n/).map(JSON.parse)
+      const history=path.join(directory,'requests.jsonl')
+      const events=()=>fs.existsSync(history)?fs.readFileSync(history,'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse):[]
       const before=events().length, files=new Set(fs.readdirSync(folder)), started=Date.now()
       await page.locator('input[type=file]').first().setInputFiles(path.join(folder,'workload.xlsx'))
       await translation.locator('[contenteditable=true]').first().fill('QA_FAST_WORKBOOK 翻译英语并导出')
@@ -106,7 +110,8 @@ async function main(){
       const elapsed=Date.now()-started
       const calls=events().slice(before), batches=calls.filter(r=>r.translationRows)
       assert.equal(batches.reduce((sum,r)=>sum+r.translationRows,0),12000)
-      console.log(JSON.stringify({elapsedMs:elapsed,modelBatches:batches.length,coordinatorCalls:calls.length-batches.length,output:completed}))
+      assert.deepEqual(steps(calls,'QA_FAST_WORKBOOK'),[['yeehe_read_table','yeehe_translation_file']])
+      console.log(JSON.stringify({elapsedMs:elapsed,modelBatches:batches.length,coordinatorCalls:calls.filter(r=>r.runCode).length,output:completed}))
       return
     }
     if(process.argv[3]==='fast-workbook'){
@@ -126,6 +131,7 @@ async function main(){
         assert(receipt?.toolResult.includes('written: '+expected),JSON.stringify(receipt?.toolResult))
         assert.equal(models.reduce((n,r)=>n+r.translationRows,0),expected)
         assert(models.every(r=>r.model===model))
+        assert.deepEqual(steps(calls,'QA_FAST_WORKBOOK'),[['yeehe_read_table','yeehe_translation_file']])
         console.log(JSON.stringify({model,batchSizes:models.map(r=>r.translationRows),completion:receipt.toolResult}))
       }
       return
@@ -145,6 +151,7 @@ async function main(){
       assert(batches.length>1)
       const coordinator=calls.filter(r=>r.model==='chat'&&r.runCode)
       assert.equal(coordinator.length,3)
+      assert.deepEqual(steps(calls,'QA_REVIEW_BACKGROUND'),[['yeehe_read_table','yeehe_review_prepare','yeehe_review_start']])
       console.log(JSON.stringify({elapsedMs:Date.now()-started,batches:batches.map(r=>r.reviewIds.length),coordinatorRequests:coordinator.length}))
       return
     }
@@ -169,6 +176,8 @@ async function main(){
     }
     if(process.argv[3]==='plugin-repair'){
       await send(translation,'QA_PLUGIN_REPAIR_CHECK','QA repair checkout OK')
+      const calls=fs.readFileSync(path.join(directory,'requests.jsonl'),'utf8').trim().split(/\r?\n/).map(JSON.parse)
+      assert.deepEqual(steps(calls,'QA_PLUGIN_REPAIR_CHECK').slice(-2),[['skill'],['yeehe_plugin_repair']])
       const repairs=path.join(directory,'qa-projects','AI 翻译','.yeehe-plugin-repairs','review')
       assert(fs.readdirSync(repairs).some(ticket=>fs.existsSync(path.join(repairs,ticket,'operations.py'))))
       console.log('Desktop agent created a review-plugin repair checkout in its own workspace.')
@@ -314,6 +323,12 @@ async function main(){
     const translatorRequests=requests.filter(r=>r.model==='translator')
     assert.equal(translatorRequests.length,3)
     assert.equal(requests.filter(r=>r.model==='reviewer').length,1)
+    assert.deepEqual(steps(requests,'QA_TRANSLATE'),[['yeehe_read_table','yeehe_translation_file']])
+    assert.deepEqual(steps(requests,'QA_REVIEW'),[['yeehe_read_table','yeehe_review_prepare','yeehe_review_start']])
+    assert.deepEqual(steps(requests,'QA_TRIAL'),Array.from({length:2},()=>[['skill'],['yeehe_read_table','yeehe_translation_batch']]).flat())
+    for(const marker of ['QA_EXPORT_LAST','QA_BYPASS','QA_FOLLOW']){
+      assert.deepEqual(steps(requests,marker),[['skill'],['yeehe_read_table','yeehe_translation_export']])
+    }
     assert.equal(translatorRequests[0].reasoning_effort,null)
     assert(translatorRequests.slice(1).every(r=>r.reasoning_effort==='high'))
     assert(requests.filter(r=>r.model==='reviewer').every(r=>r.reasoning_effort==='low'))
