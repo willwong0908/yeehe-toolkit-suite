@@ -14,12 +14,33 @@ def _cell_to_text(value: Any) -> str:
     return str(value).strip()
 
 
-def _sheet_columns(sheet: Any) -> list[dict[str, Any]]:
-    header_row = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), None)
-    headers = [_cell_to_text(value) for value in header_row] if header_row else []
+def _normalize_layout(header_row: int | None, data_start_row: int | None) -> tuple[int, int]:
+    """把外部传入的表头行/正文起始行归一化为 openpyxl 的 1 基行号。
+
+    缺省回落到 1 / 2，与历史行为完全一致；无表头场景约定 header_row=0。
+    """
+    header = int(header_row) if header_row is not None else 1
+    data_start = int(data_start_row) if data_start_row is not None else max(header + 1, 2)
+    if header < 0:
+        raise ValueError("表头行号不能为负数（无表头请传 0）")
+    if header and data_start <= header:
+        raise ValueError("正文起始行必须在表头行之后")
+    if data_start < 1:
+        raise ValueError("正文起始行号至少为 1")
+    return header, data_start
+
+
+def _sheet_columns(sheet: Any, header_row: int = 1, data_start_row: int = 2) -> list[dict[str, Any]]:
+    if header_row:
+        header_cells = next(
+            sheet.iter_rows(min_row=header_row, max_row=header_row, values_only=True), None
+        )
+        headers = [_cell_to_text(value) for value in header_cells] if header_cells else []
+    else:
+        headers = []
     used_indexes: set[int] = {index for index, header in enumerate(headers) if header}
 
-    for row in sheet.iter_rows(min_row=2, values_only=True):
+    for row in sheet.iter_rows(min_row=data_start_row, values_only=True):
         for index, value in enumerate(row):
             if _cell_to_text(value):
                 used_indexes.add(index)
@@ -34,28 +55,35 @@ def _sheet_columns(sheet: Any) -> list[dict[str, Any]]:
     ]
 
 
-def read_excel_headers(path: Path) -> dict[str, Any]:
+def read_excel_headers(
+    path: Path,
+    header_row: int | None = None,
+    data_start_row: int | None = None,
+) -> dict[str, Any]:
+    layout = _normalize_layout(header_row, data_start_row)
     try:
         with open_review_workbook(path) as workbook:
-            return _read_headers_from_workbook(workbook)
+            return _read_headers_from_workbook(workbook, layout)
     except Exception:
         # A small number of malformed exports cannot be traversed in read-only
         # mode.  Preserve the old compatibility path for those files only.
         workbook = open_review_workbook(path, read_only=False)
         try:
-            return _read_headers_from_workbook(workbook)
+            return _read_headers_from_workbook(workbook, layout)
         finally:
             workbook.close()
 
 
-def _read_headers_from_workbook(workbook: Any) -> dict[str, Any]:
+def _read_headers_from_workbook(
+    workbook: Any, layout: tuple[int, int] = (1, 2)
+) -> dict[str, Any]:
     headers_by_sheet: dict[str, list[str]] = {}
     columns_by_sheet: dict[str, list[dict[str, Any]]] = {}
     ordered_headers: list[str] = []
     seen: set[str] = set()
 
     for sheet in workbook.worksheets:
-        columns = _sheet_columns(sheet)
+        columns = _sheet_columns(sheet, layout[0], layout[1])
         columns_by_sheet[sheet.title] = columns
         headers = [column["header"] for column in columns if column["header"]]
         headers_by_sheet[sheet.title] = headers
@@ -72,24 +100,42 @@ def _read_headers_from_workbook(workbook: Any) -> dict[str, Any]:
         "headers_by_sheet": headers_by_sheet,
         "columns_by_sheet": columns_by_sheet,
         "sheet_names": list(headers_by_sheet.keys()),
+        "header_row": layout[0],
+        "data_start_row": layout[1],
     }
 
 
-def read_excel_items(path: Path, source_column: str, target_column: str, source_file: str) -> list[dict[str, Any]]:
+def read_excel_items(
+    path: Path,
+    source_column: str,
+    target_column: str,
+    source_file: str,
+    header_row: int | None = None,
+    data_start_row: int | None = None,
+) -> list[dict[str, Any]]:
+    header_line, data_start = _normalize_layout(header_row, data_start_row)
     with open_review_workbook(path) as workbook:
         items: list[dict[str, Any]] = []
         order = 0
 
         for sheet in workbook.worksheets:
-            header_row = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), None)
-            headers = [_cell_to_text(value) for value in header_row] if header_row else []
+            if header_line:
+                header_cells = next(
+                    sheet.iter_rows(min_row=header_line, max_row=header_line, values_only=True),
+                    None,
+                )
+                headers = [_cell_to_text(value) for value in header_cells] if header_cells else []
+            else:
+                headers = []
             if source_column not in headers or target_column not in headers:
                 continue
 
             source_index = headers.index(source_column)
             target_index = headers.index(target_column)
 
-            for row_number, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), start=2):
+            for row_number, row in enumerate(
+                sheet.iter_rows(min_row=data_start, values_only=True), start=data_start
+            ):
                 source_text = _cell_to_text(row[source_index]) if source_index < len(row) else ""
                 target_text = _cell_to_text(row[target_index]) if target_index < len(row) else ""
                 if not source_text and not target_text:
@@ -125,6 +171,10 @@ def read_excel_items(path: Path, source_column: str, target_column: str, source_
 
 def read_excel_items_by_mapping(path: Path, mapping: dict[str, Any], source_file: str) -> list[dict[str, Any]]:
     validate_excel_mapping(mapping)
+    # 整簿默认布局，可被每个 sheet_config 的 header_row/data_start_row 覆盖；缺省维持 1/2。
+    default_header, default_data_start = _normalize_layout(
+        mapping.get("header_row"), mapping.get("data_start_row")
+    )
     with open_review_workbook(path) as workbook:
         sheet_map = {sheet.title: sheet for sheet in workbook.worksheets}
         items: list[dict[str, Any]] = []
@@ -140,6 +190,11 @@ def read_excel_items_by_mapping(path: Path, mapping: dict[str, Any], source_file
             if not isinstance(mappings, list):
                 continue
 
+            _, data_start = _normalize_layout(
+                sheet_config.get("header_row", default_header),
+                sheet_config.get("data_start_row", default_data_start),
+            )
+
             for column_mapping in mappings:
                 source_index = _as_column_index(column_mapping.get("source_column"))
                 target_index = _as_column_index(column_mapping.get("target_column"))
@@ -154,8 +209,8 @@ def read_excel_items_by_mapping(path: Path, mapping: dict[str, Any], source_file
                 ) + 1
 
                 for row_number, row in enumerate(
-                    sheet.iter_rows(min_row=2, max_col=max_column, values_only=True),
-                    start=2,
+                    sheet.iter_rows(min_row=data_start, max_col=max_column, values_only=True),
+                    start=data_start,
                 ):
                     source_text = _cell_to_text(row[source_index]) if source_index < len(row) else ""
                     target_text = _cell_to_text(row[target_index]) if target_index < len(row) else ""
