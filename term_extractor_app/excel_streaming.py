@@ -101,15 +101,20 @@ def page(rows, offset=0, limit=20, *, column_offset=None, cell_offset=0, compact
         # A styled, otherwise empty row can have thousands of physical cells.
         # Keep absolute coordinates and bound the work spent looking past blanks.
         scan_limit = max(512, limit) if compact else limit
+        # Resume from the iterator position. Row numbers are 1-based for
+        # Excel/CSV and 0 for a document or XLIFF header, so number-1 is not
+        # a stable next offset.
+        position = offset
         for number, row in islice(rows, offset, offset + scan_limit + 1):
-            if number > offset + scan_limit:
-                next_offset = number - 1
+            if position >= offset + scan_limit:
+                next_offset = position
                 break
             if compact:
                 width = len(row)
                 while width and row[width - 1] in (None, ''):
                     width -= 1
                 if not width:
+                    position += 1
                     continue
                 row = row[:width]
             values = []
@@ -123,12 +128,13 @@ def page(rows, offset=0, limit=20, *, column_offset=None, cell_offset=0, compact
                 values.append(x)
             size = sum(len(str(x)) for x in values)
             if len(result) == limit or (result and chars + size > 8192):
-                next_offset = number - 1
+                next_offset = position
                 break
             chars += size
             has_more_cols |= len(row) > column_offset + 12
             clipped.extend(cut)
             result.append({"row":number, "values":values})
+            position += 1
         return {"rows":result, "firstColumn":column_offset+1,
                 "nextOffset":next_offset,
                 "nextColumnOffset":column_offset+12 if has_more_cols else None,

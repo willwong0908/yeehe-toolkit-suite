@@ -183,7 +183,12 @@ export function apply(ctx) {
     if(args.file===undefined)return selectAttachment(files,args.fileId)
     if(args.fileId!==undefined)throw Error('项目文件用 file，聊天附件用 fileId，请选择其中一个。')
     const ref=workspaceAttachment(id,args.file)
-    filePath(ref)
+    const workspacePath=filePath(ref)
+    const name=basename(workspacePath)
+    const named=files.filter(f=>f.name===name||f.name===args.file)
+    if(named.some(f=>{
+      try{return (f[localSource]?.path?realpathSync(f[localSource].path):filePath(f))!==workspacePath}catch{return true}
+    }))throw Error('「'+name+'」同时对应聊天附件和项目内另一份文件。请用 fileId 指定聊天附件，或用能区分的项目路径指定工作区文件。')
     return ref
   }
   const userTurns=new Map(), currentFiles=new Map()
@@ -568,6 +573,7 @@ export function apply(ctx) {
       const original=ref.name
       ref=await convertAttachment(id,ref,format,exec.signal)
       info.convertedFrom=original
+      if(format.convertFrom==='xls')info.conversionNotice='这份读取来自转换后的 .xlsx。直接读取原 .xls 的单元格不保证相同；没有转换组件时只能预览原文件，整表翻译需要先转换。'
     }
     if(!format.table){
       const result={...info,file:args.file??ref.name,format:format.ext,outputFormat:format.output,tool:format.ext==='docx'&&!skillEnabled()?'yeehe_translation_word':'yeehe_translation_file'}
@@ -680,8 +686,11 @@ export function apply(ctx) {
       const shared=ctx.get('yeeheTableReader')
       const preview=shared?.readPage?await sharedPage(shared,ref,{view:'preview',sheet:args.sheet,limit:8},exec.signal)
         :await contextSheets(ref,{sheet:args.sheet,limit:8},exec.signal)
+      const convertedNote=format.convertFrom==='xls'
+        ?'此预览来自转换后的 .xlsx，不要沿用直接读取原 .xls 的列位置；两者单元格不保证相同。'
+        :''
       return {state:'needs_mapping',...(args.file===undefined?{fileId:ref.attachmentId}:{file:args.file}),tool:reader,
-        preview,reason:`根据预览确定原译列和正文首行并提交 layouts。需要其他位置时用 ${reader} 翻页。`}
+        preview,reason:convertedNote+`根据预览确定原译列和正文首行并提交 layouts。需要其他位置时用 ${reader} 翻页。`}
     }
     turn.controller.signal.throwIfAborted()
     const key=snapshotId([ref.attachmentId,options,languages])

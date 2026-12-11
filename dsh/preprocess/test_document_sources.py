@@ -145,6 +145,37 @@ def test_installed_neighbor_loader(tmp_path):
     assert json.loads(result.stdout)["data"]["rows"][1]["values"][0] == "One selected input"
 
 
+def test_window_page_does_not_repeat_a_zero_numbered_header_row():
+    from term_extractor_app.excel_streaming import page
+    rows = [(number, (f"row-{number}",)) for number in range(13)]
+    def numbers(offset):
+        result = page(iter(rows), offset, 5, column_offset=0)
+        return [row["row"] for row in result["rows"]], result["nextOffset"]
+    assert numbers(0) == ([0, 1, 2, 3, 4], 5)
+    assert numbers(5) == ([5, 6, 7, 8, 9], 10)
+    assert numbers(10) == ([10, 11, 12], None)
+    excel = [(number, (f"row-{number}",)) for number in range(1, 14)]
+    def excel_numbers(offset):
+        result = page(iter(excel), offset, 5, column_offset=0)
+        return [row["row"] for row in result["rows"]], result["nextOffset"]
+    assert excel_numbers(0) == ([1, 2, 3, 4, 5], 5)
+    assert excel_numbers(5) == ([6, 7, 8, 9, 10], 10)
+
+
+def test_document_snapshot_pages_do_not_repeat_the_last_row(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "state"))
+    (project / "lines.txt").write_text("\n".join(f"段落 {i}" for i in range(1, 13)), encoding="utf-8")
+    def call(**args):
+        return backend.dispatch(dict(op="read_rows", workspace=str(project), sessionId="s", file="lines.txt", limit=5, **args))
+    first = call()
+    assert [row["row"] for row in first["rows"]] == [0, 1, 2, 3, 4]
+    second = call(offset=first["nextOffset"])
+    assert [row["row"] for row in second["rows"]] == [5, 6, 7, 8, 9]
+    assert second["rows"][0]["values"][0] == "段落 5"
+
+
 def test_read_rows_pages_columns_and_cell_text_without_changing_processing(tmp_path, monkeypatch):
     project = tmp_path/"project"
     project.mkdir()

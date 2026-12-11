@@ -7,8 +7,6 @@ import threading
 import time
 from functools import partial
 from pathlib import Path
-from uuid import uuid4
-
 from packet_recovery import recover_review_rows
 from term_extractor_app.ai_review import review_service, shared_provider
 from term_extractor_app.ai_review.database import get_connection
@@ -304,7 +302,23 @@ class AgentAdapter:
             self.recover_review_rows = recover_review_rows
 
     async def send_prompt(self, request, attempt=1):
-        key = uuid4().hex
+        # The same unfinished items keep this id across a process restart, so
+        # the managed ledger can recognize the logical batch. A different item
+        # set is a different batch.
+        meta = request.metadata if isinstance(request.metadata, dict) else {}
+        package = meta.get("package")
+        if isinstance(package, list) and package and all(isinstance(item, dict) and "id" in item for item in package):
+            # Database row ids survive a restart. Compact wire ids restart at 1
+            # in every package, so they cannot identify a batch by themselves.
+            rows = [str(item["id"]) for item in package]
+        else:
+            wire = meta.get("wire_ids")
+            rows = [str(item) for item in wire] if isinstance(wire, list) and wire else None
+        if rows:
+            identity = [str(self.task), request.task_type, rows]
+        else:
+            identity = [str(self.task), request.task_type, meta.get("package_index"), meta.get("batch_json") or request.prompt]
+        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
         started = time.monotonic()
         packet = {"packetId":key, "taskId":self.task, "messages":copy.deepcopy(request.messages),
                   "kind":request.task_type, "batchNo":request.metadata.get("package_index", 1), "response":None}

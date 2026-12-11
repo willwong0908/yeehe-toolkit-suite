@@ -26,12 +26,17 @@ function bridge(){
       if(process.env[key])env[key]=process.env[key]
     env.YEEHE_AI_REVIEW_DATA_ROOT=join(env.DSH_HOME,'yeehe-feishu')
     const child=spawn(process.env.YEEHE_PYTHON||'python',['-I','-X','utf8','-u',fileURLToPath(new URL('./backend.py',import.meta.url))],
-      {env,windowsHide:true,stdio:['pipe','pipe','ignore']})
+      {env,windowsHide:true,stdio:['pipe','pipe','pipe']})
     const pending=[]
+    let err=''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data',part=>{err=(err+part).slice(-1200)})
     const worker={child,pending}
     const fail=()=>{
       if(current===worker)current=undefined
-      for(const entry of pending.splice(0))entry.reject(Error('memoQ 进程已退出；写操作请先回读现状'))
+      const detail=err.trim()
+      const message=detail?'memoQ 进程已退出；写操作请先回读现状\n'+detail:'memoQ 进程已退出；写操作请先回读现状'
+      for(const entry of pending.splice(0))entry.reject(Error(message))
     }
     child.on('error',fail);child.on('close',fail);child.stdin.on('error',fail)
     createInterface({input:child.stdout}).on('line',line=>{
@@ -41,7 +46,7 @@ function bridge(){
         const reply=JSON.parse(line)
         if(!reply.ok)throw Error(reply.error)
         entry.resolve(reply.data)
-      }catch(e){entry.reject(e)}
+      }catch(e){entry.reject(e instanceof SyntaxError&&err.trim()?Error('memoQ 引擎未返回结果。\n'+err.trim()):e)}
     })
     return worker
   }
@@ -75,11 +80,15 @@ export function apply(ctx){
   ctx.skills.registerProvider(()=>({name:skillName,list:async()=>[{...skill,rank:BUNDLED_SKILL_RANK,locator:skillFile}],
     get:async()=>({...skill,content:await readFile(skillFile,'utf8')})}))
   const admitted=ctx.yeeheWorkbench.skillTools?.(skillName,['yeehe_memoq'])
-  ctx.tools.register(defineTool({name:'yeehe_memoq',description:'用当前公司账号操作 memoQ。除常用操作外，apiRequest 可按 yeehe-memoq 技能调用公司 memoQ 接口。',
+  ctx.tools.register(defineTool({name:'yeehe_memoq',description:'用当前公司账号操作 memoQ。调用形式是 {op, args}，业务字段放在 args 里。除常用操作外，apiRequest 可按 yeehe-memoq 技能调用公司 memoQ 接口。',
     parameters:{op:{type:'string',required:true,enum:Object.keys(operations)},
       args:{type:'object',properties:{},additionalProperties:true,description:'按操作传参，具体字段见 yeehe-memoq 技能。'}},
     output:{schema:{type:'object',additionalProperties:true},render:(_args,r)=>[{type:'text',text:JSON.stringify(r)}]},
-    async execute({op,args={}},exec){
+    async execute(input,exec){
+      if(!input||typeof input!=='object'||Array.isArray(input))throw Error('请使用 {op, args} 调用。')
+      const extra=Object.keys(input).filter(key=>key!=='op'&&key!=='args')
+      if(extra.length)throw Error('请把 '+extra.join('、')+' 放进 args。调用形式是 {op, args:{...}}。')
+      const {op,args={}}=input
       const session=exec.agent.session
       if(!general(ctx,session))throw Error('请在通用对话中操作 memoQ')
       await ctx.yeeheWorkbench.requireKey()

@@ -56,6 +56,7 @@ class ReviewProject:
                 CREATE TABLE IF NOT EXISTS dsh_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS dsh_started(run_id TEXT PRIMARY KEY,mode TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS dsh_run_routes(run_id TEXT PRIMARY KEY,signature TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS dsh_managed_review_key_versions(run_id TEXT PRIMARY KEY,version INTEGER NOT NULL);
             """)
             current = db.execute("SELECT value FROM dsh_meta WHERE key='session'").fetchone()
         if current:
@@ -72,6 +73,8 @@ class ReviewProject:
                 JOIN file_batches b ON b.id=t.batch_id WHERE t.status IN ('pending','running','recovering'))""",(self.sid,))
             db.execute("""DELETE FROM dsh_started WHERE NOT EXISTS (SELECT 1 FROM file_batches b
                 JOIN review_tasks t ON t.batch_id=b.id WHERE json_extract(b.metadata_json,'$.workspace_run_id')=dsh_started.run_id)""")
+            db.execute("""DELETE FROM dsh_managed_review_key_versions WHERE NOT EXISTS (
+                SELECT 1 FROM dsh_started WHERE dsh_started.run_id=dsh_managed_review_key_versions.run_id)""")
         review_service.recover_interrupted_review_tasks()
 
     def workspace_path(self, relative):
@@ -353,6 +356,9 @@ class ReviewProject:
         return any(hashlib.sha256(prefix + str(port).encode() + suffix).hexdigest() == saved
                    for port in range(1, 65536))
 
+    def uses_managed_review(self):
+        return (self.engine.identity.get("route") or {}).get("provider") == "yeehe-managed"
+
     def resume_run(self, run_id):
         from term_extractor_app.ai_review.workflow_service import _monitor_session_tasks
 
@@ -371,6 +377,13 @@ class ReviewProject:
                            or (link["status"] == "completed_with_errors" and link["failed_count"] > 0)}
                 if not pending or any(link["status"] in {"pending", "running", "recovering"} for link in links):
                     return {"runId":run_id,"tasks":self.run_tasks(run_id),"alreadyStarted":True}
+                if self.uses_managed_review():
+                    version = db.execute("SELECT version FROM dsh_managed_review_key_versions WHERE run_id=?",
+                                         (run_id,)).fetchone()
+                    if version is None or version[0] != 1:
+                        # Previously dispatched batches used random identifiers. Their
+                        # original gateway receipt cannot be matched from row IDs alone.
+                        raise ValueError("旧版托管审校的计费回执待核对。已保留原任务和完成结果，未发送新的模型请求。请先核对原请求回执，不要重新提交。")
                 if pending & self.engine.agent_identity.keys():
                     # The terminal status can be visible during export/cleanup. Release
                     # SQLite before waiting and recheck all task states after waking.
@@ -429,6 +442,8 @@ class ReviewProject:
         with get_connection() as db:
             db.execute("INSERT INTO dsh_started VALUES (?,?)",(run_id,mode))
             db.execute("INSERT OR REPLACE INTO dsh_run_routes VALUES (?,?)",(run_id,self.run_signature()))
+            if mode == "agent" and self.uses_managed_review():
+                db.execute("INSERT INTO dsh_managed_review_key_versions VALUES (?,1)", (run_id,))
         # One model/key snapshot is shared by all target languages for this run.
         with self.engine.lock:
             self.engine.run_identity[run_id] = dict(self.engine.identity)
@@ -449,6 +464,7 @@ class ReviewProject:
                 with get_connection() as db:
                     db.execute("DELETE FROM dsh_started WHERE run_id=?",(run_id,))
                     db.execute("DELETE FROM dsh_run_routes WHERE run_id=?",(run_id,))
+                    db.execute("DELETE FROM dsh_managed_review_key_versions WHERE run_id=?", (run_id,))
             raise
         finally:
             self.engine.context.creating_agent = False
@@ -659,9 +675,15 @@ class ReviewProject:
                 return {"filename":item["original_filename"],"total":len(doc.blocks),
                         "blocks":[block_excerpt(b.to_dict(),text_offset) for b in doc.blocks[offset:offset+limit]],
                         "nextOffset":offset+limit if offset+limit<len(doc.blocks) else None}
-            read_page = jsonl_page if ext in JsonLinesReader.extensions else physical_table_page
-            return read_page(Path(item["stored_path"]), reader_name, a.get("sheet"),
-                             a.get("offset", 0), a.get("limit", 20))
+            if ext in JsonLinesReader.extensions:
+                return jsonl_page(Path(item["stored_path"]), reader_name, a.get("sheet"),
+                                  a.get("offset", 0), a.get("limit", 20))
+            # Existing callers that omit view keep full physical rows.
+            return physical_table_page(Path(item["stored_path"]), reader_name, a.get("sheet"),
+                                       a.get("offset", 0), a.get("limit", 20),
+                                       view=a.get("view") or "rows",
+                                       column_offset=a.get("columnOffset", 0),
+                                       cell_offset=a.get("cellOffset", 0))
         if op == "inspect":
             if a.get("detectFeedback"):
                 for filename in a["files"]:

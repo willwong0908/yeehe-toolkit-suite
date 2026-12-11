@@ -89,3 +89,66 @@ test('the desktop report ignores once, accepts a reason later, and keeps learnin
   await button('保存原因').props.onClick()
   assert.deepEqual(writes, ['', reason])
 })
+
+test('a failed review with no completed rows can still open its report', async () => {
+  const instances = new Map(), effects = [], slots = new Map()
+  let plugin, hooks, cursor
+  const h = (type, props, ...children) => ({ type, props: props || {}, children })
+  function useState(initial) {
+    const state = hooks, index = cursor++
+    if (!(index in state)) state[index] = typeof initial === 'function' ? initial() : initial
+    return [state[index], value => { state[index] = typeof value === 'function' ? value(state[index]) : value }]
+  }
+  const react = {
+    createElement: h, Fragment: Symbol('fragment'), useState,
+    useRef: value => useState(() => ({ current: value }))[0],
+    useEffect(fn, deps) {
+      const state = hooks, index = cursor++, previous = state[index]
+      if (!previous || !deps || deps.some((val, i) => val !== previous.deps?.[i]))
+        effects.push(() => { previous?.cleanup?.(); state[index] = { deps, cleanup: fn() } })
+    },
+  }
+  const window = new EventTarget()
+  window.__ModuleLoader__ = { load: entry => { plugin = entry.factory(() => react) } }
+  runInNewContext(readFileSync(new URL('./client.mjs', import.meta.url), 'utf8'), {
+    window, document: new EventTarget(), CustomEvent, setTimeout: () => 1, clearTimeout() {},
+  })
+  plugin.apply({ slots: { inject: (_, fn) => fn(), register: ({ name }, fn) => slots.set(name, fn) } })
+  const opened = []
+  const panel = slots.get('yeehe.workbench.tool')({
+    sessionId: 'project', view: 'tasks', openReport: task => opened.push(task.id),
+    rpc: async (_service, request) => {
+      assert.equal(request.op, 'status')
+      return { tasks: [
+        { id: 'failed', target_language: '英语', completed_count: 0, total_count: 4, status: 'failed' },
+        { id: 'waiting', target_language: '日语', completed_count: 0, total_count: 4, status: 'pending' },
+      ] }
+    },
+  })
+  function render() {
+    const elements = []
+    function visit(node, path) {
+      if (Array.isArray(node)) return node.forEach((child, i) => visit(child, `${path}/${child?.props?.key ?? i}`))
+      if (!node?.type) return
+      if (typeof node.type === 'function') {
+        const id = `${path}/${node.type.name}`
+        if (!instances.has(id)) instances.set(id, [])
+        hooks = instances.get(id); cursor = 0
+        return visit(node.type(node.props), id)
+      }
+      elements.push(node)
+      visit(node.children, path)
+    }
+    visit(panel, 'tasks')
+    effects.splice(0).forEach(fn => fn())
+    return elements
+  }
+  render()
+  await tick()
+  const buttons = render().filter(el => el.type === 'button' && el.children[0] === '打开报告')
+  assert.equal(buttons.length, 2)
+  assert.equal(buttons[0].props.disabled, false)
+  assert.equal(buttons[1].props.disabled, true)
+  await buttons[0].props.onClick()
+  assert.deepEqual(opened, ['failed'])
+})

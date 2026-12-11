@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
+import { existsSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname, isAbsolute } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
@@ -116,10 +117,12 @@ function invokeBackend(op, args, sessionId, workspace, signal, identity, attachm
       if (process.env[key] !== undefined) env[key] = process.env[key]
     }
     const child = spawn(process.env.YEEHE_PYTHON || 'python', ['-I', '-X', 'utf8', backendPath], {
-      env, cwd: dirname(backendPath), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], signal: runSignal,
+      env, cwd: dirname(backendPath), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], signal: runSignal,
     })
     const chunks = []
-    let bytes = 0
+    let bytes = 0, err = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', part => { err = (err + part).slice(-1200) })
     child.on('error', error => {
       reject(error.code === 'ENOENT' ? new Error('未找到 Python，请安装 Python 和 openpyxl。') : error)
     })
@@ -140,7 +143,7 @@ function invokeBackend(op, args, sessionId, workspace, signal, identity, attachm
         if (code !== 0) throw new Error('预处理进程提前退出。')
         resolve(reply.data)
       } catch (error) {
-        reject(error instanceof SyntaxError ? new Error('预处理引擎未返回结果，请检查 Python 和 openpyxl。') : error)
+        reject(error instanceof SyntaxError ? new Error(err.trim() ? ('预处理引擎未返回结果，请检查 Python 和 openpyxl。\n' + err.trim()) : '预处理引擎未返回结果，请检查 Python 和 openpyxl。') : error)
       }
     })
     child.stdin.end(JSON.stringify({ ...args, op, workspace, sessionId, _identity:identity, _attachments:attachments }), 'utf8')
@@ -273,12 +276,26 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
   if(op==='inspect_source') args={includeHeaders:false,...args}
   const needsInputs=['inspect_source','read_rows','preview','classic_start'].includes(op)
   const files=needsInputs?(ctx.get('yeeheTranslationPreview')?.preprocessAttachments?.(session.id)||[]):[]
+  const projectFile=value=>{
+    if(typeof value!=='string'||!value.trim()||isAbsolute(value)||value.split(/[\\/]/).includes('..'))return null
+    const path=resolve(project.cwd,value)
+    const child=relative(project.cwd,path)
+    if(!child||child==='..'||child.startsWith('..'+sep)||isAbsolute(child))return null
+    try{return existsSync(path)?realpathSync(path):null}catch{return null}
+  }
+  const sameFile=(left,right)=>{try{return !!left&&!!right&&realpathSync(left)===realpathSync(right)}catch{return false}}
   const resolveFile=value=>{
     const byId=files.find(f=>f.id===value)
     if(byId)return byId.id
-    const named=files.filter(f=>f.name===value)
+    const named=files.filter(f=>f.name===value||f.name===basename(String(value)))
     if(named.length>1)throw Error('同名附件有多个，请用 inspect_source 返回的 fileId。')
-    return named[0]?.id||value
+    if(named.length===1){
+      const disk=projectFile(value)
+      if(disk&&!sameFile(named[0].path,disk))
+        throw Error('「'+basename(String(value))+'」同时对应聊天附件和项目内另一份文件。请用 fileId 指定聊天附件，或用能区分的项目路径指定工作区文件。')
+      return named[0].id
+    }
+    return value
   }
   if(args.file)args={...args,file:resolveFile(args.file)}
   if(args.path)args={...args,path:resolveFile(args.path)}

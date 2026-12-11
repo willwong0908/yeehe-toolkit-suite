@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {mkdtempDisposable, mkdir, writeFile} from 'node:fs/promises'
+import {mkdtemp, mkdir, rm, writeFile} from 'node:fs/promises'
 import {registerHooks} from 'node:module'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -17,7 +17,8 @@ test('shared-table references and frozen review IDs reach prepare without listin
   }})
   let apply
   try{({apply}=await import('./index.mjs'))}finally{hook.deregister()}
-  const tmp=await mkdtempDisposable(join(tmpdir(),'review-mapping-'))
+  const path=await mkdtemp(join(tmpdir(),'review-mapping-'))
+  const tmp={path, remove:()=>rm(path,{recursive:true,force:true})}
   const project={sessionId:'review-input',module:'review',cwd:join(tmp.path,'workspace'),resources:{targetLanguage:'英语'}}
   await mkdir(project.cwd)
   const previous=process.env.LOCALAPPDATA
@@ -32,6 +33,7 @@ test('shared-table references and frozen review IDs reach prepare without listin
     await tmp.remove()
   })
   const upload={id:'upload-id',name:'attached.csv',path:join(tmp.path,'uploaded-bytes')}
+  const uploads=[upload]
   await writeFile(upload.path,'source,target\n你好,Hello from chat')
   await writeFile(join(project.cwd,'local.csv'),'source,target\n你好,Hello from file')
   let shared=true
@@ -41,7 +43,7 @@ test('shared-table references and frozen review IDs reach prepare without listin
     yeeheWorkbench:{requireKey:async()=>{},requireProject:async()=>project,getProject:()=>project,registerCleaner:(_key,value)=>{cleanup=value;return ()=>{}}},
     get(name){if(name==='skills')return this.skills
       if(name==='yeeheTableReader'&&shared)return {}
-      if(name==='yeeheTranslationPreview')return {reviewAttachments:()=>[upload]}
+      if(name==='yeeheTranslationPreview')return {reviewAttachments:()=>uploads}
     },
     sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
     skills:{registerProvider(){}},tools:{register(tool,{when}){tools.set(tool.name,tool);visibility.set(tool.name,when)}},
@@ -75,4 +77,24 @@ test('shared-table references and frozen review IDs reach prepare without listin
   const {files:[snapshot]}=await run('attached',{fileId:upload.id})
   assert.equal(snapshot.tables[0].rows[1].values[1],'Hello from chat')
   assert.equal((await prepare(snapshot.attachmentId)).targets[0].samples[0].target_text,'Hello from chat')
+  const clashPath=join(tmp.path,'chat-local.csv')
+  await writeFile(clashPath,'source,target\n你好,Hello from the other local')
+  uploads.push({id:'clash-id',name:'local.csv',path:clashPath})
+  await assert.rejects(prepare('local.csv'),/同时对应/)
+  uploads.pop()
+  const onlyPath=join(tmp.path,'only.csv')
+  await writeFile(onlyPath,'source,target\n你好,Only chat')
+  uploads.push({id:'only-id',name:'only.csv',path:onlyPath})
+  assert.equal((await prepare('only.csv')).targets[0].samples[0].target_text,'Only chat')
+  const long='长'.repeat(400)
+  await writeFile(join(project.cwd,'long.csv'),'source,target\n'+long+',Hello')
+  const stored=(await run('inspect',{files:['long.csv']})).files[0].attachmentId
+  const legacy=await run('readRows',{attachmentId:stored,offset:1,limit:1})
+  assert.equal(legacy.tables[0].rows[0].values[0],long)
+  const preview=await run('readRows',{attachmentId:stored,offset:1,limit:1,view:'preview'})
+  assert.equal(preview.tables[0].rows[0].values[0].length,256)
+  assert.ok(preview.tables[0].nextCellOffset)
+  const full=await run('readRows',{attachmentId:stored,offset:1,limit:1,view:'rows'})
+  assert.equal(full.tables[0].rows[0].values[0],long)
+  assert.match(tools.get('yeehe_review_readRows').description,/从 0/)
 })

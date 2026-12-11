@@ -10,15 +10,19 @@ export function workers() {
       if (process.env[key] !== undefined) env[key] = process.env[key]
     }
     const child = spawn(process.env.YEEHE_PYTHON || 'python',['-I','-X','utf8','-u',backend],{
-      windowsHide:true, stdio:['pipe','pipe','ignore'], env
+      windowsHide:true, stdio:['pipe','pipe','pipe'], env
     })
     const pending = []
-    let buffer = Buffer.alloc(0)
+    let buffer = Buffer.alloc(0), err = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', part => { err = (err + part).slice(-1200) })
     const slot = {child,pending}
     live.set(project.sessionId,slot)
     function fail() {
       if (live.get(project.sessionId) === slot) live.delete(project.sessionId)
-      for (const entry of pending.splice(0)) entry.reject(new Error('审校进程已退出。请重新打开项目并检查任务状态。'))
+      const detail = err.trim()
+      const message = detail ? '审校进程已退出。\n' + detail : '审校进程已退出。请重新打开项目并检查任务状态。'
+      for (const entry of pending.splice(0)) entry.reject(new Error(message))
     }
     child.on('error',fail)
     child.on('close',fail)
@@ -35,7 +39,10 @@ export function workers() {
           const result=JSON.parse(line.toString('utf8'))
           if (!result.ok) throw new Error(result.error || '审校失败')
           request.resolve(result.data)
-        } catch (error) { request.reject(error) }
+        } catch (error) {
+          if (error instanceof SyntaxError && err.trim()) request.reject(new Error('审校引擎未返回结果。\n' + err.trim()))
+          else request.reject(error)
+        }
       }
     })
     return slot

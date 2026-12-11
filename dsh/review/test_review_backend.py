@@ -853,6 +853,65 @@ def test_agent_reads_and_prepares_physical_rows(tmp_path):
         w.close()
 
 
+@pytest.mark.parametrize("route_provider,legacy", [
+    ("yeehe-managed", False), ("yeehe-managed", True), ("yeehe-auto", False),
+])
+def test_resume_reuses_the_logical_batch_idempotency_key(tmp_path, route_provider, legacy):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "again.csv").write_text("中文,en\n" + "\n".join(
+        f"续跑{i},Again {i}" for i in range(8)), encoding="utf-8-sig")
+    resources = {"sourceLanguage": "中文", "targetLanguage": "英语"}
+    route = {"provider": route_provider, "model": "auto", "reasoningEffort": "low"}
+    identity = {"key": "fixture-unused", "provider": "yeehe-auto", "model": "auto", "protocol": "openai-completions",
+                "baseURL": "http://127.0.0.1:62001/v1", "route": route, "dedicated": False, "accountId": "fixture"}
+    w = Worker(tmp_path, workspace, "stable-key")
+    try:
+        aid = w.call("inspect", files=["again.csv"])["files"][0]["attachmentId"]
+        run = w.call("prepare", attachments=[aid], _resources=resources)["runId"]
+        w.call("start", mode="agent", runId=run, _resources=resources, _identity=identity)
+        first = None
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and first is None:
+            packet = w.call("next", runId=run, _identity=identity)
+            if packet["state"] == "packet":
+                first = packet
+            else:
+                time.sleep(.05)
+        assert first and first["packetId"]
+        sources = [row["source"] for row in input_rows(first["messages"][-1]["content"])]
+        w.close()
+        if legacy:
+            # Model the previous install stopping after dispatch but before a
+            # local result. Its database did not have a request-key version.
+            db_path, = (tmp_path / "user").rglob("app.sqlite3")
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("DROP TABLE dsh_managed_review_key_versions")
+        w = Worker(tmp_path, workspace, "stable-key")
+        if legacy:
+            original = w.call("status", _resources=resources)
+            for _ in range(2):
+                with pytest.raises(ValueError, match="计费回执待核对"):
+                    w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=identity)
+            assert w.call("status", _resources=resources)["tasks"] == original["tasks"]
+            assert w.call("next", runId=run, _identity=identity)["state"] != "packet"
+            return
+        w.call("start", mode="agent", runId=run, resume=True, _resources=resources, _identity=identity)
+        again = None
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and again is None:
+            packet = w.call("next", runId=run, _identity=identity)
+            if packet["state"] == "packet":
+                again = packet
+            else:
+                time.sleep(.05)
+        assert again["packetId"] == first["packetId"]
+        assert again["messages"] == first["messages"]
+        assert [row["source"] for row in input_rows(again["messages"][-1]["content"])] == sources
+    finally:
+        w.close()
+
+
 def test_resume_partial_agent_review_preserves_successful_rows(tmp_path):
     workspace = tmp_path / "project"
     workspace.mkdir()

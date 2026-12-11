@@ -47,9 +47,11 @@ function python(payload,signal) {
   if (payload.module === 'feishu') env.YEEHE_AI_REVIEW_DATA_ROOT = join(env.DSH_HOME || join(env.LOCALAPPDATA,'YeeheToolkit','DSH'),'yeehe-feishu')
   return new Promise((resolve,reject)=>{
     const child=spawn(process.env.YEEHE_PYTHON||'python',['-I','-X','utf8',join(here,'backend.py')],{
-      cwd:here,windowsHide:true,env,stdio:['pipe','pipe','ignore'],signal:signal?AbortSignal.any([signal,timeout]):timeout})
+      cwd:here,windowsHide:true,env,stdio:['pipe','pipe','pipe'],signal:signal?AbortSignal.any([signal,timeout]):timeout})
     const chunks=[]
-    let size=0
+    let size=0, err=''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data',part=>{err=(err+part).slice(-1200)})
     child.on('error',reject)
     child.stdin.on('error',error=>{if(error.code!=='EPIPE') reject(error)})
     child.stdout.on('data',chunk=>{
@@ -63,10 +65,16 @@ function python(payload,signal) {
         if(!reply.ok) throw new Error(reply.error||'操作未完成')
         if(code!==0) throw new Error('本地任务引擎提前退出')
         resolve(reply.data)
-      } catch(error){reject(error instanceof SyntaxError?new Error('本地任务引擎未返回结果'):error)}
+      } catch(error){reject(error instanceof SyntaxError?new Error(err.trim()?('本地任务引擎未返回结果\n'+err.trim()):'本地任务引擎未返回结果'):error)}
     })
     child.stdin.end(JSON.stringify(payload),'utf8')
   })
+}
+function toolArgs(input){
+  if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('请使用 {op, args} 调用。')
+  const extra=Object.keys(input).filter(key=>key!=='op'&&key!=='args')
+  if(extra.length)throw new Error('请把 '+extra.join('、')+' 放进 args。调用形式是 {op, args:{...}}。')
+  return {op:input.op, args:input.args??{}}
 }
 function validate(module,op,args){
   if(!Object.hasOwn(operations[module],op) || !args || Array.isArray(args) || typeof args!=='object') throw new Error('操作格式无效')
@@ -159,13 +167,13 @@ export function apply(ctx){
   ctx.provide('yeeheTableReader',{readPage})
   const skillTools=(skill,names)=>ctx.yeeheWorkbench?.skillTools?.(skill,names) ?? (()=>true)
   const legacyTable=skillTools('yeehe-search',['yeehe_read_table'])
-  ctx.tools.register(defineTool({name:'yeehe_read_table',description:'为业务任务读取表格坐标和附件标识。view=preview 预览有效行，rows 返回完整物理行。翻页沿用返回的 offset 游标。',
-    parameters:{view:{type:'string',enum:['preview','rows']},file:{type:'string',description:'工作区文件路径，与 fileId 二选一。'},
+  ctx.tools.register(defineTool({name:'yeehe_read_table',description:'为业务任务读取表格坐标和附件标识。只选列或浏览时显式传 view:"preview"：截断长单元格，每页约 12 列。省略 view 或传 view:"rows" 返回完整物理行。行游标 offset 从 0 开始，0 是第一行，翻页传入返回的 nextOffset。列游标 columnOffset 从 0 开始，预览未到表尾时传入返回的 nextColumnOffset，不要把第一页当成整表。',
+    parameters:{view:{type:'string',enum:['preview','rows'],description:'preview 为截断分页；省略或 rows 返回完整物理行。'},file:{type:'string',description:'工作区文件路径，与 fileId 二选一。'},
       fileId:{type:'string',description:'当前会话的附件标识；只有一个表格附件时可省略。'},sheet:{type:'string'},
-      offset:{type:'integer',description:'从 0 开始的物理行偏移。'},limit:{type:'integer',description:'每页 1 至 100 行，默认 20。'},
-      columnOffset:{type:'integer'},cellOffset:{type:'integer'},sheetOffset:{type:'integer'}},
+      offset:{type:'integer',description:'行游标，从 0 开始。下一页传入上次返回的 nextOffset。'},limit:{type:'integer',description:'每页 1 至 100 行，默认 20。'},
+      columnOffset:{type:'integer',description:'列游标，从 0 开始。preview 每页约 12 列，下一页传入 nextColumnOffset。'},cellOffset:{type:'integer'},sheetOffset:{type:'integer'}},
     output:{schema:{type:'object',additionalProperties:true},render:(_args,v)=>[{type:'text',text:JSON.stringify(v)}]},
-    execute:({file,fileId,view,sheet,sheetOffset,offset,limit,columnOffset,cellOffset},exec)=>{
+    execute:({file,fileId,view='rows',sheet,sheetOffset,offset,limit,columnOffset,cellOffset},exec)=>{
       if(file&&fileId)throw Error('读取工作区文件用 file，读取会话附件用 fileId，请选择其中一个。')
       const {session}=exec.agent
       const files=(!file||isAbsolute(file))?ctx.get('yeeheTranslationPreview')?.tableAttachments?.(session.id)||[]:[]
@@ -186,9 +194,12 @@ export function apply(ctx){
       const source=attachment&&!attachment.workspaceFile
         ?{workspace:dirname(attachment.path),file:basename(attachment.path),fileName:attachment.name}
         :{workspace:session.header.cwd,file:attachment?.path||file}
-      return readPage({...source,sheet,view,sheetOffset,offset,limit,columnOffset,cellOffset},exec.signal).then(result=>({
-        ...result,...(attachment?{fileId:attachment.id,name:attachment.name}:{file,name:basename(file)}),
-      }))
+      return readPage({...source,sheet,view,sheetOffset,offset,limit,columnOffset,cellOffset},exec.signal).then(result=>{
+        const name=attachment?.name||basename(file)
+        const xls=/\.xls$/i.test(name)&&!/\.xlsx$/i.test(name)
+        return {...result,...(attachment?{fileId:attachment.id,name}:{file,name}),
+          ...(xls?{xlsNotice:'此预览直接读取原始 .xls。整表翻译会先转换成 .xlsx 再读取和回填；没有转换组件时翻译会要求先转换。两份内容不保证逐格相同，确定列时请以翻译工具返回的预览为准。'}:{})}
+      })
     }
   }),{when:scope=>{
     const session=scope.agent?.session
@@ -230,13 +241,16 @@ export function apply(ctx){
       provider:skillName,source:'bundled',resourceBase:{kind:'directory',path:dirname(skillPath)}}
     ctx.skills.registerProvider(()=>({name:skillName,list:async()=>[{...skill,rank:BUNDLED_SKILL_RANK,locator:skillPath}],
       get:async()=>({...skill,content:await readFile(skillPath,'utf8')})}))
-    const description=title+'。参数和示例见 '+skillName+'。'+(module==='feishu'?'在所选群的项目会话中操作。':'可在当前工作区的普通对话或本功能项目中直接使用。')
+    const description=title+'。参数和示例见 '+skillName+'。调用形式是 {op, args}，业务字段放在 args 里。'+(module==='feishu'?'在所选群的项目会话中操作。':'可在当前工作区的普通对话或本功能项目中直接使用。')
     const loaded=skillTools(skillName,['yeehe_'+module])
     ctx.tools.register(defineTool({name:'yeehe_'+module,description,
       parameters:{op:{type:'string',required:true,enum:Object.keys(operations[module]).filter(op=>!ownerOnly.has(op)),description:'要执行的操作'},
                   args:{type:'object',properties:{},additionalProperties:true,description:Object.entries(operations[module]).filter(([op])=>!ownerOnly.has(op)).map(([op,keys])=>op+'('+keys.join(', ')+')').join('；')}},
       output:{schema:{type:'object',additionalProperties:true},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]},
-      execute:({op,args={}},exec)=>perform(ctx,module,op,args,exec.agent?.session?.id,exec,exec.signal)}),
+      execute:(input,exec)=>{
+        const {op,args}=toolArgs(input)
+        return perform(ctx,module,op,args,exec.agent?.session?.id,exec,exec.signal)
+      }}),
       {when:scope=>available(ctx,module,scope.agent?.session) &&
         (Boolean(ctx.yeeheWorkbench.getProject(scope.agent.session.id)) || loaded(scope))})
     ctx.inject(['connection'],host=>host.connection.fetch.register({
