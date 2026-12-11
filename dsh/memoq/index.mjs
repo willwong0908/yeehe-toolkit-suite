@@ -70,13 +70,14 @@ export function apply(ctx){
     'memoQ 使用说明')
   const worker=bridge()
   ctx.on('dispose',()=>worker.close())
-  const skill={name:skillName,provider:skillName,source:'bundled',description:'公司 memoQ 项目、文档、术语库和记忆库操作。',
+  const skill={name:skillName,provider:skillName,source:'bundled',description:'在通用对话中操作公司 memoQ 项目、文档、术语库和翻译记忆。',
     invocation:{modelInvocable:true,userInvocable:true},resourceBase:{kind:'directory',path:fileURLToPath(new URL('./skills/yeehe-memoq/',import.meta.url))}}
   ctx.skills.registerProvider(()=>({name:skillName,list:async()=>[{...skill,rank:BUNDLED_SKILL_RANK,locator:skillFile}],
     get:async()=>({...skill,content:await readFile(skillFile,'utf8')})}))
+  const admitted=ctx.yeeheWorkbench.skillTools?.(skillName,['yeehe_memoq'])
   ctx.tools.register(defineTool({name:'yeehe_memoq',description:'用当前公司账号操作 memoQ。除常用操作外，apiRequest 可按 yeehe-memoq 技能调用公司 memoQ 接口。',
     parameters:{op:{type:'string',required:true,enum:Object.keys(operations)},
-      args:{type:'object',properties:{},additionalProperties:true,description:Object.entries(operations).map(([op,keys])=>op+'('+keys.join(', ')+')').join('；')}},
+      args:{type:'object',properties:{},additionalProperties:true,description:'按操作传参，具体字段见 yeehe-memoq 技能。'}},
     output:{schema:{type:'object',additionalProperties:true},render:(_args,r)=>[{type:'text',text:JSON.stringify(r)}]},
     async execute({op,args={}},exec){
       const session=exec.agent.session
@@ -114,7 +115,7 @@ export function apply(ctx){
       if(!await ctx.yeeheWorkbench.confirmAction(exec,'修改「'+plan.project.name+'」以下 '+lines.length+' 份文档的'+role+'交期为 '+plan.deadline+'？\n'+lines.join('\n'),{requiresWrite:true}))return {cancelled:true}
       exec.signal?.throwIfAborted()
       return call(op,{plan},account)
-    }}),{when:({agent})=>general(ctx,agent?.session)})
+    }}),{when:step=>general(ctx,step.agent?.session) && (!admitted || admitted(step))})
   ctx.inject(['connection'],host=>host.connection.fetch.register({path:'/api/yeehe/memoq-account',methods:['POST'],requestBody:'buffered',
     async fetch(request){
       const msg=await request.json().catch(()=>null)

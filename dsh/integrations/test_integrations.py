@@ -319,3 +319,43 @@ def test_general_table_reader_preserves_first_record_and_scopes_paths(tmp_path):
     assert second["nextOffset"] is None
     with pytest.raises(ValueError):
         bridge.dispatch({**args,"file":"../outside.tsv"})
+
+
+def test_preview_keeps_physical_coordinates_but_omits_formatting_only_cells(tmp_path):
+    book=Workbook()
+    sheet=book.active
+    sheet.title="UI"
+    sheet["B2"]="开"*300
+    sheet["N9"]=0
+    sheet["A16"]=False
+    sheet["T200"].number_format="0.0"
+    book.create_sheet("Story")["A1"]="another sheet"
+    path=tmp_path/"sample.xlsx"
+    book.save(path)
+    book.close()
+    def read(**kwargs):
+        return bridge.dispatch(dict(module="table",op="read",workspace=tmp_path,file=path.name,
+                                    view="preview",**kwargs))
+    doc=read(limit=2)
+    assert doc["sheets"]==["UI","Story"] and len(doc["tables"])==1
+    first=doc["tables"][0]
+    assert [r["row"] for r in first["rows"]]==[2,9]
+    assert first["rows"][0]["values"]==[None,"开"*256]
+    assert first["clippedCells"]==[[2,2]]
+    assert read(cellOffset=first["nextCellOffset"])["tables"][0]["rows"][0]["values"][1]=="开"*44
+    assert read(columnOffset=first["nextColumnOffset"])["tables"][0]["rows"][1]["values"]==[None,0]
+    last=read(offset=first["nextOffset"])["tables"][0]
+    assert last["rows"]==[{"row":16,"values":[False]}] and last["nextOffset"] is None
+    assert read(sheetOffset=1)["tables"][0]["name"]=="Story"
+    assert read(sheetOffset=2)["tables"]==[]
+
+
+def test_semicolon_csv_coordinates_match_preprocessing(tmp_path):
+    from term_extractor_app.excel_streaming import source_table_rows
+    path=tmp_path/"source.csv"
+    path.write_bytes('ID;原文\r\n1;"长\r\n文本"\r\n2;短句\r\n'.encode("utf-16"))
+    preview=bridge.dispatch(dict(module="table",op="read",workspace=tmp_path,file=path.name,view="preview"))
+    with source_table_rows(path,"CSV") as (_, _, rows):
+        physical=[{"row":n,"values":values} for n, values in rows]
+    assert physical==preview["tables"][0]["rows"]
+    assert physical[1]=={"row":2,"values":["1","长\r\n文本"]}

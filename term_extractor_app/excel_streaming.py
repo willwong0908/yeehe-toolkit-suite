@@ -7,7 +7,9 @@ worksheet-sized list or DataFrame.
 
 from __future__ import annotations
 
+import codecs
 import csv
+import io
 from itertools import chain, islice
 from contextlib import contextmanager
 from pathlib import Path
@@ -87,39 +89,105 @@ def data_rows(rows, header_row, data_start):
     return header, iter(())
 
 
-def page(rows, offset=0, limit=20, *, column_offset=None, cell_offset=0):
+def page(rows, offset=0, limit=20, *, column_offset=None, cell_offset=0, compact=False, cell_chars=256):
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("请提供有效的读取位置与行数（1 至 100）")
     if column_offset is not None:
-        if any(type(v) is not int or v < 0 for v in (column_offset, cell_offset)):
+        if any(type(v) is not int or v < 0 for v in (column_offset, cell_offset)) or cell_chars not in (128, 256):
             raise ValueError("列和单元格文本的读取位置须为非负整数")
         result, clipped, chars = [], [], 0
-        has_more_rows = has_more_cols = False
-        for number, row in islice(rows, offset, offset + limit + 1):
+        next_offset = None
+        has_more_cols = False
+        # A styled, otherwise empty row can have thousands of physical cells.
+        # Keep absolute coordinates and bound the work spent looking past blanks.
+        scan_limit = max(512, limit) if compact else limit
+        for number, row in islice(rows, offset, offset + scan_limit + 1):
+            if number > offset + scan_limit:
+                next_offset = number - 1
+                break
+            if compact:
+                width = len(row)
+                while width and row[width - 1] in (None, ''):
+                    width -= 1
+                if not width:
+                    continue
+                row = row[:width]
             values = []
             cut = []
             for i, x in enumerate(row[column_offset:column_offset+12], column_offset + 1):
                 if not isinstance(x, (int, float, bool)) and x is not None:
                     text = str(x)
-                    if len(text) > cell_offset + 256:
+                    if len(text) > cell_offset + cell_chars:
                         cut.append([number, i])
-                    x = text[cell_offset:cell_offset + 256]
+                    x = text[cell_offset:cell_offset + cell_chars]
                 values.append(x)
             size = sum(len(str(x)) for x in values)
             if len(result) == limit or (result and chars + size > 8192):
-                has_more_rows = True
+                next_offset = number - 1
                 break
             chars += size
             has_more_cols |= len(row) > column_offset + 12
             clipped.extend(cut)
             result.append({"row":number, "values":values})
         return {"rows":result, "firstColumn":column_offset+1,
-                "nextOffset":offset+len(result) if has_more_rows else None,
+                "nextOffset":next_offset,
                 "nextColumnOffset":column_offset+12 if has_more_cols else None,
-                **({"clippedCells":clipped, "nextCellOffset":cell_offset+256} if clipped else {})}
+                **({"clippedCells":clipped, "nextCellOffset":cell_offset+cell_chars} if clipped else {})}
     chunk = list(islice(rows, offset, offset + limit + 1))
     return {"rows": [{"row": n, "values": [x if isinstance(x, (int, float, str, bool)) or x is None else str(x) for x in v]} for n, v in chunk[:limit]],
             "nextOffset": offset + limit if len(chunk) > limit else None}
+
+
+def sniff_delimiter(text):
+    sample = text[:8192]
+    try:
+        return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+    except csv.Error:
+        # Sniffer can count an embedded newline as a record boundary. On
+        # ambiguity, compare widths of parsed records, including quoted fields.
+        candidates = []
+        for delimiter in ",;\t|":
+            reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter, strict=True)
+            try:
+                widths = [len(row) for row in islice(reader, 24) if row]
+            except csv.Error:
+                continue
+            if len(widths) >= 2 and widths[0] > 1 and len(set(widths)) == 1:
+                candidates.append(delimiter)
+        return candidates[0] if len(candidates) == 1 else ","
+
+
+@contextmanager
+def delimited_table_rows(path, filename):
+    with path.open("rb") as stream:
+        prefix = stream.read(65536)
+    if prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        try:
+            codecs.getincrementaldecoder("utf-8-sig")().decode(prefix)
+            encoding = "utf-8-sig"
+        except UnicodeDecodeError:
+            try:
+                from charset_normalizer import from_bytes
+                match = from_bytes(prefix).best()
+            except (ImportError, ValueError):
+                match = None
+            if match and match.encoding:
+                encoding = match.encoding
+            else:
+                # Keep the legacy review reader's fallback for non-UTF files.
+                # An incomplete final character in the prefix is normal.
+                for encoding in ("gb18030", "latin-1"):
+                    try:
+                        codecs.getincrementaldecoder(encoding)().decode(prefix)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+    with path.open(encoding=encoding, newline="") as stream:
+        delimiter = "\t" if Path(filename).suffix.lower() == ".tsv" else sniff_delimiter(stream.read(8192))
+        stream.seek(0)
+        yield csv.reader(stream, delimiter=delimiter), encoding, delimiter
 
 
 @contextmanager
@@ -129,19 +197,8 @@ def source_table_rows(path, selected):
         sheet = suffix[1:].upper()
         if selected and selected != sheet:
             raise ValueError("找不到指定的工作表")
-        with path.open("rb") as binary:
-            prefix = binary.read(65536)
-        if prefix.startswith((b"\xff\xfe",b"\xfe\xff")):
-            encoding = "utf-16"
-        else:
-            import codecs
-            try:
-                codecs.getincrementaldecoder("utf-8-sig")().decode(prefix, final=False)
-                encoding = "utf-8-sig"
-            except UnicodeDecodeError:
-                encoding = "gb18030"
-        with path.open(encoding=encoding,newline="") as stream:
-            yield [sheet],sheet,enumerate(csv.reader(stream, delimiter="\t" if suffix == ".tsv" else ","),start=1)
+        with delimited_table_rows(path, path.name) as (rows, _encoding, _delimiter):
+            yield [sheet],sheet,enumerate(rows,start=1)
         return
     if suffix == ".xls":
         from term_extractor_app.ai_review.excel_compat import open_review_workbook

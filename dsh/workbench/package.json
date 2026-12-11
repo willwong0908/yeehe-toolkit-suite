@@ -16,6 +16,7 @@
     "office-preview-retention.mjs",
     "task-delivery.mjs",
     "help.mjs",
+    "skill-tools.mjs",
     "sidebar-installs.mjs",
     "plugin-repair.mjs",
     "plugin-incidents.mjs",
@@ -42,6 +43,7 @@
     "dsh": "0.2.2-rc.5"
   },
   "dependencies": {
+    "@deepseek-ai/dsh-skill": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
     "@deepseek-ai/dsh-credentials": "0.2.2-rc.5",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.5",

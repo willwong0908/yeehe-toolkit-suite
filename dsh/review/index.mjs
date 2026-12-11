@@ -20,11 +20,11 @@ const mapping = {type:'object',additionalProperties:false,properties:{attachment
   source_pointer:str,target_pointer:str}}
 const ops = {
   status:['查看当前审校项目的任务和语言、进度、待确认学习问题。',{}],
-  readRows:['按物理行读取表格，按段落读取文档。offset、limit 用于翻页，文档长段落可传 textOffset 查看后文。attachmentId 接受 attached 列表中的 id 或识别后返回的 attachmentId。',{attachmentId:req,sheet:str,offset:integer,limit:integer,textOffset:integer}],
-  inspect:['读取当前工作区文件和附件 ID，表格从第一行开始。',{files:{...strings,required:true}}],
+  readRows:['读取已入库的审校附件、文档段落或 JSONL 记录。offset、limit 翻页，textOffset 查看长段后文；兼容旧表格调用。',{attachmentId:req,sheet:str,offset:integer,limit:integer,textOffset:integer}],
+  inspect:['识别工作区审校文档、返回附件 ID 与预览；支持旧表格调用。',{files:{...strings,required:true}}],
   attached:['列出当前项目对话的附件。指定 fileId 可识别反馈结果表，或取得待审文件的 attachmentId 和实际内容。',{fileId:str,asReviewInput:{type:'boolean',description:'仅在用户明确要求把导出的结果表作为原始文本重新审校时使用。'}}],
   importFeedback:['导入本项目已填写 agree/disagree 的审校结果 Excel，理由可选。使用 attached 返回的 fileId。caseOnly 是本次直接记为个案的条数，learningSubmitted 表示已提交后台学习。',{fileId:req}],
-  prepare:['冻结并预览多语言审校映射和用户本轮要求。attachments 与 mappings 的 attachment_id 可使用本会话附件列表 id 或识别后的 attachmentId。表格列索引从 0 开始；非表格可用指针。',{attachments:strings,text:str,
+  prepare:['按当前要求准备审校。映射的 attachment_id 可用聊天 fileId、已入库的 attachmentId 或项目表格相对路径。每条映射已给出文件时可省略 attachments。',{attachments:strings,text:str,
     mappings:{type:'array',items:mapping},sourceLanguage:str,targetLanguages:strings,requirements:str,template:str,termBase:str,translationMemory:str,remoteBases:strings}],
   start:[`对 prepare 返回的 runId 调用一次。传 exportFiles:true 导出 Excel，false 仅要统计；两者都会自动推进整个任务，最多并发 ${parallelBatches} 批。background 时结束本轮等通知，finished 时读取 reports。仅需分步启动时省略 exportFiles。用户明确要求续跑时，以原 runId 传 resume:true 补审未成功的条目，保留已审结果。`,{runId:req,resume:{type:'boolean'},exportFiles:{type:'boolean'}}],
   next:['分步启动时，用 start 返回的 runId 调用一次以推进整个任务。background 表示已在后台运行，结束本轮等通知。finished 含各语向统计；需要 Excel 时传 exportFiles:true。',{runId:req,exportFiles:{type:'boolean'}}],
@@ -38,6 +38,7 @@ const ops = {
   lookupTM:['仅在需要核实历史译法时，用有歧义的原文短语搜索本任务选定的记忆库。',{runId:req,query:req,sourceLanguage:req,targetLanguage:req}],
 }
 const manual = new Set([...Object.keys(ops),'ignore','legacyDiscover','legacyList','legacyImport','legacyRuleSources','legacyRules','importLegacyRules','resources','feedbackFile','editMemory','restoreMemory','answerLearning','retryLearning','options'])
+const ordinaryTable = name => /\.(?:xls[xm]?|csv|tsv)$/i.test(name)
 const readOnly = new Set(['readRows','status','report','anchor','evidence','memory','lookupTM'])
 for (const op of ['projectMemoQ','projectMemoQLogin','projectMemoQLogout','listRemoteBases','setRemoteBases','saveTemplate',
   'pendingFiles','resumeAttachment','removeAttachment','resourceCatalog','learningActivity','memoryRevision']) manual.add(op)
@@ -132,9 +133,11 @@ export function apply(ctx) {
     const r=project.resources||{}
     return [
       '当前审校语向（来自聊天框）：'+JSON.stringify({sourceLanguage:r.sourceLanguage||'auto',targetLanguage:r.targetLanguage||'auto'}),
-      '以明确选择的语种限定列和任务范围。auto 才需要识别。即使文件包含其他语言，也只审所选语向，不询问是否改做其他语种。自行读各表，按需用 readRows 查看其他位置。向 prepare 传每张待审表的映射，列索引从 0 开始，header_row 为实际表头行或 0，data_start_row 为正文首行（从 1 开始）。',
-      '审校对话中的附件先用 yeehe_review_attached 列出，再传 fileId 识别；普通文件的 files[0].attachmentId 用于 readRows 和 prepare。readRows 也接受列表中的 id，返回的 attachmentId 可用于 prepare。无需复制附件到工作区。直接发送已填写的反馈结果表或要求从中学习时，对 kind=feedbackWorkbook 调用 yeehe_review_importFeedback，按返回结果报告；仅要求查看时不提交。',
-      `将本次范围内的语向和映射一起交给 prepare。交付时一次调用 yeehe_review_start({runId,exportFiles:true})，跟随对话模型和单独指定模型都由插件调度，整个任务最多并发 ${parallelBatches} 批。background 时结束本轮等通知，finished 时交付 reports。`,
+      ctx.get('yeeheTableReader')
+        ? '普通 Excel、CSV、TSV 用 yeehe_read_table({view:"preview"}) 查看一次，已知映射可直接准备。把返回的 fileId 或工作区 file 用作 prepare 的 attachment_id。'
+        : '用 yeehe_review_attached 识别聊天附件，工作区文件用 inspect。已有预览足够判断时直接准备审校。',
+      'prepare 按所选语向和实际内容填写每张表的 scope、从零开始的列索引、header_row（无表头为 0）及 data_start_row（从 1 开始）。收到已填写的反馈表且用户要求学习时用 importFeedback；只预览则展示。读取文档、识别反馈表及报告细节可加载 yeehe-review 技能。',
+      '交付用 yeehe_review_start({runId,exportFiles:true})。background 时等待通知，finished 时交付 reports。',
       '后台回执和任务停止通知都不是用户要求。停止或中断后禁止自动重新准备或启动。仅当用户在新消息明示继续时，用 status 查询原 runId，再以 resume:true 继续。'
     ].join('\n')
   }})
@@ -314,9 +317,12 @@ export function apply(ctx) {
     }
     return response
   }
+  const coreTools=new Set(['status','prepare','start','interruptRun','anchor','importFeedback'])
   registerReviewIntake(ctx,call)
   for (const [op,[description,parameters]] of Object.entries(ops)) {
-    ctx.tools.register(defineTool({name:'yeehe_review_'+op,description,parameters,
+    const toolName='yeehe_review_'+op
+    const skillVisible=coreTools.has(op)?null:ctx.yeeheWorkbench.skillTools?.(name,[toolName])
+    ctx.tools.register(defineTool({name:toolName,description,parameters,
       output:{schema:object,render:(_args,out)=>[{type:'text',text:JSON.stringify(out)}]},
       async execute(args,exec) {
         const session=exec.agent?.session
@@ -325,10 +331,18 @@ export function apply(ctx) {
         const resolveAttachment=async id=>{
           const files=ctx.get('yeeheTranslationPreview')?.reviewAttachments(session.id)||[]
           const file=files.find(f=>f.id===id)
-          if(!file?.path)return id
-          if(ctx.sandboxPolicy.resolve({session}).mode==='read-only')throw Error('识别聊天附件需要写入审校项目，请切换到允许工作区修改的模式。')
-          const inspected=await call(session.id,'inspectStaged',{path:file.path,name:file.name,chatFileId:file.id,detectFeedback:true,physical:true})
-          if(inspected.kind==='feedbackWorkbook')throw Error('这是审校反馈结果表，请使用 yeehe_review_attached 识别后按需要导入反馈。')
+          let inspected
+          if(file?.path){
+            if(ctx.sandboxPolicy.resolve({session}).mode==='read-only')throw Error('识别聊天附件需要写入审校项目，请切换到允许工作区修改的模式。')
+            inspected=await call(session.id,'inspectStaged',{
+              path:file.path,name:file.name,chatFileId:file.id,detectFeedback:true,physical:true,tablePreview:false,
+            },exec.signal)
+          }else if(op==='prepare'&&ordinaryTable(id)){
+            inspected=await call(session.id,'inspect',{files:[id],physical:true,tablePreview:false,detectFeedback:true},exec.signal)
+          }else{
+            return id
+          }
+          if(inspected.kind==='feedbackWorkbook')throw Error('此文件是审校反馈表。聊天中的反馈表可用 yeehe_review_importFeedback 导入；需要重新审校时请先明确指定。')
           const attachmentId=inspected.files?.[0]?.attachmentId
           if(!attachmentId)throw Error('附件识别未返回审校附件 ID，请用 yeehe_review_attached 查看识别结果。')
           return attachmentId
@@ -353,7 +367,7 @@ export function apply(ctx) {
           const ids=new Set([...(args.attachments||[]),...(args.mappings||[]).map(mapping=>mapping.attachment_id)])
           const resolved=new Map()
           for(const id of ids)resolved.set(id,await resolveAttachment(id))
-          args={...args,...(args.attachments?{attachments:args.attachments.map(id=>resolved.get(id))}:{}),
+          args={...args,attachments:(args.attachments||[...ids]).map(id=>resolved.get(id)),
             ...(args.mappings?{mappings:args.mappings.map(mapping=>({...mapping,attachment_id:resolved.get(mapping.attachment_id)}))}:{})}
         }
         if(op==='start'){
@@ -363,7 +377,13 @@ export function apply(ctx) {
           return call(session.id,'next',{runId:startArgs.runId,exportFiles},exec.signal)
         }
         return call(session.id,op,['prepare','inspect'].includes(op)?{...args,physical:true}:args,exec.signal)
-      }}),{when:({agent})=>ctx.yeeheWorkbench.getProject(agent.session.id)?.module==='review'})
+      }}),{when:scope=>{
+        const id=scope.agent?.session?.id
+        if(!id||ctx.yeeheWorkbench.getProject(id)?.module!=='review')return false
+        if(!skillVisible||!ctx.get('yeeheTableReader'))return true
+        if((op==='next'||op==='submit')&&driver.current(id))return true
+        return skillVisible(scope)
+      }})
   }
   const skill={name,description:'读取多语言文件并确认映射，并发审校、按需查证、导出和回溯结果。',invocation:{modelInvocable:true,userInvocable:true},
     provider:name,source:'bundled',resourceBase:{kind:'directory',path:dirname(skillPath)}}

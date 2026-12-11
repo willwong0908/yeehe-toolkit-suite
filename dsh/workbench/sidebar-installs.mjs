@@ -49,7 +49,7 @@ function template(profile, panel, title) {
     'client.js':client, 'icon.svg':original('icon.svg')}
 }
 
-export function sidebarInstalls(ctx) {
+export function sidebarInstalls(ctx,when) {
   const records = new Map()
   let registry, pending, dirty = false, disposed = false
   const file = join(ctx.profileContext.dir, 'yeehe-sidebar-installs.json')
@@ -117,7 +117,7 @@ export function sidebarInstalls(ctx) {
   refresh()
   ctx.tools.register(defineTool({
     name:'yeehe_sidebar_plugin',
-    description:'生成当前 DSH 侧栏插件文件，或在原生 plugin_manager 安装前登记观察、安装后查询桌面实际状态。查询不会重装。',
+    description:'创建侧栏时用 template 生成 DSH 骨架。安装前 watch，用原生 plugin_manager 安装，再用 status 核实桌面插槽。',
     parameters:{action:{type:'string',required:true,enum:['template','watch','status']},
       panel:{type:'string',description:'侧栏 id，与 main key 相同'}, title:{type:'string'},
       package:{type:'string',description:'现有插件的完整包名，默认 @local/<panel>'}},
@@ -151,15 +151,16 @@ export function sidebarInstalls(ctx) {
       }[state]
       return {...result,...(next ? {next} : {})}
     },
-  }))
+  }),when ? {when:step=>Boolean(recent(step.agent?.id)) || when(step)} : undefined)
   function recent(session, pkg) {
     if (pkg) return records.get(JSON.stringify([session,pkg]))
     return [...records.values()].filter(r => r.session === session).sort((a,b) => b.since.localeCompare(a.since))[0]
   }
   ctx.systemPrompt.section({name:'yeehe-sidebar-install',order:218,text:({agent})=>{
     const record = recent(agent?.id)
-    return '为用户创建左侧插件时，先用 yeehe_sidebar_plugin(template) 获取随本机 DSH 的骨架，写入工作区，补业务逻辑。已有插件可直接使用。安装前用 watch 登记实际包名和 panel，再用原生 plugin_manager 安装并启用。回执丢失、断线或重启后用 status 核实；不要因缺回执重复安装。ready 表示两个客户端插槽就绪，功能验收另需打开面板实际操作。'
-      + (record ? ' 当前会话最近一次桌面检查：'+JSON.stringify({package:record.package,panel:record.panel,...record.observed,receipt:record.receipt}) : '')
+    if(!record || record.observed?.state==='ready')return ''
+    return '侧栏插件安装待核实，可调用 yeehe_sidebar_plugin(status)：'
+      + JSON.stringify({package:record.package,panel:record.panel,state:record.observed?.state})
   }})
   return async observed => {
     if (!['sidebar','main'].every(k => Array.isArray(observed[k]) && observed[k].length <= 1024 && observed[k].every(s=>typeof s==='string' && s.length<=256))) throw Error('无效的桌面插槽列表')

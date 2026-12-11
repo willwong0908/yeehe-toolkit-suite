@@ -785,6 +785,40 @@ if __name__ == "__main__":
 
 
 
+def test_table_staged_for_mapping_skips_preview_until_requested(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    path = workspace / "source.csv"
+    path.write_text("src,dst\n你好,Hello\n", encoding="utf-8")
+    worker = Worker(tmp_path, workspace, "direct-table")
+    try:
+        ref = dict(name=path.name, path=str(path), chatFileId="chat-id", physical=True)
+        stored = worker.call("inspectStaged", **ref, tablePreview=False)["files"][0]
+        aid = stored["attachmentId"]
+        assert "tables" not in stored
+        plan = worker.call("prepare", attachments=[aid], physical=True, mappings=[{
+            "attachment_id": aid, "scope": "table", "language": "英语", "header_row": 1,
+            "data_start_row": 2, "source_column_index": 0, "target_column_index": 1,
+        }])
+        assert plan["targets"][0]["samples"][0]["target_text"] == "Hello"
+        preview = worker.call("inspectStaged", **ref)["files"][0]
+        assert preview["attachmentId"] == aid
+        assert preview["tables"][0]["rows"][1]["values"] == ["你好", "Hello"]
+        assert "previewPending" not in preview
+        assert worker.call("inspectStaged", **ref)["files"][0] == preview
+
+        book = Workbook()
+        book.active.title = "审校结果"
+        book.create_sheet("_review_meta")
+        book.save(workspace / "feedback.xlsx")
+        assert worker.call("inspect", files=["feedback.xlsx"], physical=True,
+                           detectFeedback=True, tablePreview=False)["kind"] == "feedbackWorkbook"
+        with pytest.raises(ValueError, match="相对路径"):
+            worker.call("inspect", files=["../outside.xlsx"], detectFeedback=True, physical=True)
+    finally:
+        worker.close()
+
+
 def test_agent_reads_and_prepares_physical_rows(tmp_path):
     ws = tmp_path/"project"
     ws.mkdir()

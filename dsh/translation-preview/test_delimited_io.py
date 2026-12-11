@@ -21,7 +21,7 @@ def plan(source, file_name, header, target=2):
 
 @pytest.mark.parametrize('name,delimiter,codec,bom', [
     ('UI.csv',',','utf-8',codecs.BOM_UTF8),('UI.tsv','\t','utf-16-le',codecs.BOM_UTF16_LE),
-    ('UI.csv',';','utf-8',b''),
+    ('UI.csv',';','utf-8',b''), ('UI.csv','|','utf-8',b''), ('UI.csv',';','utf-16-le',codecs.BOM_UTF16_LE),
 ])
 def test_detect_preview_fill_and_reparse(tmp_path,name,delimiter,codec,bom):
     src, out = tmp_path/'attachment', tmp_path/name
@@ -57,6 +57,26 @@ def test_headerless_first_row_and_new_target(tmp_path):
     receipt = export(src,out,dict(query,rows=[{**r,'translation':v} for r,v in zip(pending,['First','Second'])],expected=pending))
     assert receipt['written']==2
     assert out.read_bytes()=='这是第一条,First\n这是第二条,Second'.encode()
+
+
+def test_utf16_semicolon_quoted_last_column_matches_shared_preview(tmp_path):
+    src, out = tmp_path/'ChatAttachment', tmp_path/'result.csv'
+    raw = 'ID;原文\r\n1;"长\r\n文本"\r\n2;短句\r\n'.encode('utf-16')
+    src.write_bytes(raw)
+    from term_extractor_app.excel_streaming import delimited_table_rows
+    with delimited_table_rows(src, 'actual.csv') as (rows, _, _):
+        assert list(rows) == [['ID','原文'],['1','长\r\n文本'],['2','短句']]
+    layout = dict(headerRow=1, dataStartRow=2, sourceCol=2, sourceLanguage='中文',
+                  targets=[dict(column=3, language='英语')])
+    query = dict(fileName='actual.csv', bulk=True, columnHints={'table':layout},
+                 scope=dict(sourceLanguages=['中文'],targetLanguages=['英语']))
+    sheet, = inspect(src, query)
+    data = [dict(sheet='table',**r) for r in sheet['pending']]
+    assert [r['source'] for r in data] == ['长\r\n文本','短句']
+    assert export(src,out,dict(query,rows=[{**r,'translation':'Result'} for r in data],expected=data))['written']==2
+    assert [row for row,_ in read_delimited(out,'actual.csv')[0]] == [
+        ['ID','原文','英语'],['1','长\r\n文本','Result'],['2','短句','Result']]
+    assert src.read_bytes()==raw
 
 
 def test_existing_target_mismatch_and_existing_output_fail_closed(tmp_path):

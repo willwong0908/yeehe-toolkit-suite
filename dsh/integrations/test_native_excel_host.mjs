@@ -13,14 +13,23 @@ export async function verifyNativeExcel(ctx,workspace,bindProject,onCall=()=>{})
     const id=randomUUID()
     const {agent}=await ctx.agents.create({sessionId:id,meta:{cwd:workspace},agentOptions:model})
     if(module)await bindProject(id,module)
-    const toolSet=await ctx.tools.resolve({agent,selection:model,signal})
+    let toolSet=await ctx.tools.resolve({agent,selection:model,signal})
     sets.push(toolSet)
     const names=ctx.tools.schemas(agent,toolSet).map(i=>i.name).filter(n=>n.startsWith('yeehe_')).sort()
-    const hasMemoQ=ctx.tools.definitions().some(tool=>tool.name==='yeehe_memoq')
-    assert(names.includes('yeehe_help') && names.includes('yeehe_read_table'))
     const scopedTools=names.filter(name=>['yeehe_diff','yeehe_search','yeehe_memoq','yeehe_feishu'].includes(name))
-    const generalTools=hasMemoQ?['yeehe_diff','yeehe_memoq','yeehe_search']:['yeehe_diff','yeehe_search']
-    assert.deepEqual(scopedTools,module?['yeehe_'+module]:generalTools)
+    assert.deepEqual(scopedTools,module?['yeehe_'+module]:[])
+    assert.equal(names.includes('yeehe_read_table'),module==='diff')
+    if(!module){
+      assert.deepEqual(names,[],'a fresh general chat starts with native tools')
+      for(const name of ['yeehe-diff','yeehe-search']){
+        const {results}=await ctx.tools.execute({agent,toolSet,signal,calls:[{
+          type:'tool-call',id:randomUUID(),name:'skill',arguments:JSON.stringify({name}),
+        }]})
+        assert.ok(!(results[0].result||results[0]).isError)
+      }
+      toolSet=await ctx.tools.resolve({agent,selection:model,signal})
+      sets.push(toolSet)
+    }
     async function call(module,op,args,failure){
       onCall(module,op)
       const {results}=await ctx.tools.execute({agent,toolSet,signal,calls:[{

@@ -11,6 +11,7 @@ import {createActivity} from './activity.mjs'
 import {installOfficePreviewRetention} from './office-preview-retention.mjs'
 import {sidebarInstalls} from './sidebar-installs.mjs'
 import {installHelp} from './help.mjs'
+import {skillToolActivation} from './skill-tools.mjs'
 import {installIncidents} from './plugin-incidents.mjs'
 import {installPluginRepair} from './plugin-repair.mjs'
 import {installProductFeedback} from './product-feedback.mjs'
@@ -25,19 +26,23 @@ export const name = 'yeehe-workbench'
 export const inject = ['llm','settings','credentials','agents','tools','systemPrompt','sessionProjections','sessionQuery','approval','sandboxPolicy']
 export function apply(ctx) {
   installOfficePreviewRetention(ctx)
+  const skillTools=skillToolActivation(ctx)
+  const maintenance=skillTools('yeehe-desktop-maintenance',[
+    'yeehe_plugin_incident','yeehe_plugin_repair','yeehe_product_feedback','yeehe_sidebar_plugin',
+  ])
   let receiveSlots
   ctx.inject(['profileContext','pluginManager'], scope => {
-    const receive = sidebarInstalls(scope)
+    const receive = sidebarInstalls(scope,maintenance)
     receiveSlots = receive
     scope.effect(() => () => { if (receiveSlots === receive) receiveSlots = undefined })
   })
   const traced = batchTracing(ctx)
-  installIncidents(ctx)
-  const registerHelp = installHelp(ctx)
-  installProductFeedback(ctx)
+  installIncidents(ctx,undefined,maintenance)
+  const registerHelp = installHelp(ctx,skillTools('yeehe-desktop-help',['yeehe_help']))
+  installProductFeedback(ctx,undefined,maintenance)
   registerHelp('产品建议', '在通用对话或项目对话中直接说出希望小助手怎么改。',
     '例如「希望审校报告支持按问题类型排序」。小助手将功能名称和建议摘要提交到维护团队的反馈清单。发送前会显示飞书反馈表和实际摘要，确认后才提交，与会话审批模式无关。在对话中查看反馈记录编号。', {inGeneralChat:true})
-  ctx.inject(['sandboxPolicy','approval'],installPluginRepair)
+  ctx.inject(['sandboxPolicy','approval'],host=>installPluginRepair(host,maintenance))
   const monitor=taskMonitor(ctx)
   const activity=createActivity()
   ctx.on('dispose',activity.dispose)
@@ -88,7 +93,7 @@ export function apply(ctx) {
       return {removed:true}
     }catch(e){if(acquired&&!changesStarted)endRemoval(id,false);throw e}finally{removing.delete(id)}
   }
-  ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey:requireAccount, registerCleaner, registerHelp, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
+  ctx.provide('yeeheWorkbench', {getProject, requireProject, languageOptions, requireKey:requireAccount, registerCleaner, registerHelp, skillTools, isPreviewDirectory, projectModel:(id,module)=>projectModel(ctx,id,module),
     shouldPauseForGatewayError:error=>gatewayHoldCodes.has(error?.code),
     confirmAction:(exec,question,options)=>confirmAction(ctx,exec,question,options),
     executionJson:async(route,id,messages,purpose,signal,batch,trace)=>{
