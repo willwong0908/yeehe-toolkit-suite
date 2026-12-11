@@ -65,12 +65,12 @@ window.__ModuleLoader__.load({
       .yx-excel th{font-weight:550;white-space:nowrap}.yx-excel .yx-value{min-height:unset;white-space:pre-wrap;text-align:left}
       .yx-excel .yx-value{width:100%;border:0;padding:3px 2px;text-decoration:underline;text-underline-offset:3px}
       .yx-excel .yx-value{font-weight:400;color:inherit;text-decoration:none}.yx-excel .yx-value:hover{text-decoration:underline}
-      .yx-excel strong[data-change=removed]{color:color-mix(in srgb,#cf344c 75%,var(--dsw-alias-label-primary,CanvasText));font-weight:700}
-      .yx-excel strong[data-change=added]{color:color-mix(in srgb,#248258 75%,var(--dsw-alias-label-primary,CanvasText));font-weight:700}
+      .yx-excel strong[data-change=removed]{color:color-mix(in srgb,var(--dsw-alias-label-danger,#cf344c) 75%,var(--dsw-alias-label-primary,CanvasText));font-weight:700}
+      .yx-excel strong[data-change=added]{color:color-mix(in srgb,var(--dsw-alias-label-success,#248258) 75%,var(--dsw-alias-label-primary,CanvasText));font-weight:700}
       .yx-excel .yx-filename{display:block;font-weight:500}.yx-excel .yx-filename + small{display:block}
       .yx-excel dialog{background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-label-primary,CanvasText);border:1px solid var(--edge);
         box-sizing:border-box;border-radius:12px;width:min(420px,calc(100% - 28px));max-height:85vh;padding:22px;margin:auto}
-      .yx-excel dialog::backdrop{background:#16171960}.yx-excel dialog h3{margin:0 0 12px}
+      .yx-excel dialog::backdrop{background:rgb(0 0 0 / .4)}.yx-excel dialog h3{margin:0 0 12px}
       .yx-excel dialog:has(.yx-paired){width:min(560px,calc(100% - 28px))}
       .yx-excel .yx-paired h4{margin:8px 0 0;font-size:14px;font-weight:600}
       .yx-excel .yx-paired .yx-cols,.yx-excel .yx-pair-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}

@@ -4,47 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>管理台 · 译禾小助手</title>
-  <style>
-    *{box-sizing:border-box}
-    :root{color-scheme:light;--ink:#242720;--muted:#62675e;--edge:#d9ddd5;--bg:#f6f7f4;--green:#42684b}
-    body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
-    header{background:#222720;color:white;padding:16px max(16px,calc((100vw - 1080px)/2));display:flex;align-items:center;gap:16px}
-    header strong{font-size:18px}header span{border-left:1px solid #646a60;padding-left:16px;color:#e0e3dc}
-    main{max-width:1128px;margin:auto;padding:28px 24px 48px}
-    h1,h2,p{margin:0}h1{font-size:28px}h2{font-size:18px}
-    .head,.bar,nav,.summary{display:flex;align-items:center;gap:14px}
-    .head,.bar{justify-content:space-between;flex-wrap:wrap}
-    nav{border-bottom:1px solid var(--edge);margin:18px 0;gap:24px}
-    button,input{font:inherit;color:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible{outline:3px solid #6b90bd;outline-offset:2px}
-    nav button{background:none;border:0;border-bottom:3px solid transparent;padding:9px 0;color:var(--muted)}
-    nav button[aria-pressed=true]{border-color:var(--ink);font-weight:650;color:var(--ink)}
-    input,.reload{background:white;border:1px solid var(--edge);padding:5px 9px;border-radius:5px}
-    .summary,article{background:white;border:1px solid var(--edge);border-radius:12px;padding:22px 25px}
-    .summary{gap:52px;align-items:baseline;margin-bottom:14px}
-    .summary span,.bar small,.stamp,.note{color:var(--muted);font-size:13px}
-    .summary strong{display:block;font-size:28px}.summary div:first-child strong{font-size:34px}
-    #usage-range{color:var(--muted);margin:0 0 8px}#usage-range:empty{display:none}
-    #monitor-frame{display:block;width:100%;height:calc(100vh - 185px);min-height:420px;background:white;border:1px solid var(--edge);border-radius:12px}
-    .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:12px;margin:16px 0}.fields label{display:grid;gap:4px}select{font:inherit;color:inherit;padding:6px;background:white;border:1px solid var(--edge);border-radius:5px}.picker-list{max-height:42vh;overflow:auto}.picker-list input[type=number]{width:80px}article+article{margin-top:12px}
-    .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;margin-top:9px}
-    th,td{text-align:right;padding:12px 9px;border-bottom:1px solid #e5e8e1}
-    th{font-size:12px;font-weight:550;color:var(--muted)}th:first-child,td:first-child{text-align:left;padding-left:0}
-    tr:last-child td{border:0}.warn{color:#985126}.error{color:#a1342e}
-    .note{margin-top:10px}.feedback{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
-    [role=switch]{border:0;background:#8c9188;border-radius:20px;width:36px;height:22px;padding:3px;vertical-align:middle}
-    [role=switch]:before{content:"";display:block;background:white;border-radius:50%;width:16px;height:16px}
-    [role=switch][aria-checked=true]{background:var(--green)}[role=switch][aria-checked=true]:before{margin-left:auto}
-    button:disabled{opacity:.55;cursor:default}[hidden]{display:none!important}
-    @media(max-width:600px){main{padding:18px 12px}header{padding:12px 16px}.summary,article{padding:15px 12px}.summary{gap:26px}.summary strong,.summary div:first-child strong{font-size:23px}.bar{gap:4px}th,td{font-size:12px;padding:10px 5px}h1{font-size:24px}}
-    nav{overflow-x:auto}nav button{white-space:nowrap}
-    .route-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:16px;margin:14px 0 0}
-    .route-list>div{border-left:3px solid var(--edge);padding-left:12px}.route-list .current{border-color:var(--green)}
-    .route-list small,.route-list strong{display:block}.route-list small,dialog small{color:var(--muted)}
-    dialog{width:min(550px,94vw);max-height:88vh;border:1px solid var(--edge);padding:22px;border-radius:12px;color:var(--ink);background:white}
-    dialog::backdrop{background:#1a211b66}dialog h3{margin:14px 0 0}dialog .fields{margin:12px 0}dialog textarea{font:inherit;width:100%;min-height:95px}
-    .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}.primary{background:var(--green);color:white;border-color:var(--green)}
-    .danger{color:#962e28}#staff-sheet{color:var(--green)}td button+button{margin-left:7px}
-  </style>
+  <link rel="stylesheet" href="dashboard.css">
 </head>
 <body>
 <header><strong>译禾小助手</strong><span>管理台</span></header>
