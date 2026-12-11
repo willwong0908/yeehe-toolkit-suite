@@ -121,13 +121,11 @@ export async function translateBatch({selection,fileKey,args,guide,userText,evid
     throw Object.assign(Error((messages[draft.hold.code]||'上一笔请求已登记或回执待核对，请先核对网关记录。')+' 续跑编号 '+generationId),
       {...draft.hold})
   }
+  // Return the checkpoint before registering a job. An unchanged partial
+  // result must not issue another failure notification.
+  if(draft.block&&(!retry?.explicitResume||draft.block.turn===retry.turn))return partial()
   const run=async()=>{
-    // A new user turn explicitly requesting resume may spend on unresolved rows.
-    // Reopening the tool or receiving a background notification cannot do that.
-    if(draft.block){
-      if(!retry?.explicitResume||draft.block.turn===retry.turn)return partial()
-      delete draft.block
-    }
+    if(draft.block)delete draft.block
     const {packet}=draft
     const original=JSON.parse(packet.messages[1].content)
     let recovery

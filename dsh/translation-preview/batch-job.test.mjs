@@ -95,6 +95,18 @@ test('inspecting an ambiguous managed receipt never replays the request',async t
   assert.equal(app.jobs.size,1)
 })
 
+test('reading an incomplete trial in the same turn does not notify a second failure',async t=>{
+  let calls=0
+  const app=host(t,async()=>{calls++;return {items:[],partialReason:'settled'}})
+  app.inline()
+  await app.turn('first')
+  const receipt=await app.batch(args)
+  assert.equal(receipt.state,'incomplete')
+  assert.deepEqual(await app.batch({...args,resumeBatchId:receipt.resumeBatchId}),receipt)
+  assert.equal(calls,1)
+  assert.equal(app.jobs.size,1)
+})
+
 test('a user cancellation stops detached work and a fast batch keeps its inline result',async t=>{
   const release=Promise.withResolvers()
   const app=host(t,async(_route,_id,_messages,_purpose,signal)=>{
