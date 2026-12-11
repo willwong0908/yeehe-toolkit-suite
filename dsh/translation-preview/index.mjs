@@ -444,7 +444,7 @@ export function apply(ctx) {
     tableAttachments(id){
       if(!['translate','review','preprocess'].includes(ctx.yeeheWorkbench.getProject(id)?.module))return []
       return (syncFiles(id).fileTurn?.files||[]).filter(ref=>/\.(?:xlsx?|xlsm|csv|tsv)$/i.test(ref.name))
-        .map(ref=>({id:ref.attachmentId,name:ref.name,path:filePath(ref)}))
+        .map(ref=>({id:ref.attachmentId,name:ref.name,path:filePath(ref),workspaceFile:!!ref.localPath}))
     },
     removeReviewAttachments:id=>serial(id,()=>clearProject(id)),
     forgetPreprocessAttachments:id=>store(db=>forgetFiles(id,db)),
@@ -827,6 +827,7 @@ export function apply(ctx) {
   }
   register('yeehe_translation_batch',`选段试译时只翻译传入的片段，行列坐标可标明出处。要回填整个译文格时提供该格对应的完整原文。每批最多 32 条，传语向、原文、同行上下文及已查到的 batchId/row。手动发起独立批次时，建议同时不超过 ${parallelBatches} 批。running 时结束本轮等后台通知，用 yeehe_translation_batch_status 查询 resumeBatchId。完成后用生成编号统一回填。incomplete 时由用户确认后带原条目及 resumeBatchId 续译缺行。整表翻译直接调用 yeehe_translation_workbook。`,batchParameters,async(id,args,exec)=>{
     if(!exec.snapshot&&args.resumeBatchId&&Array.isArray(args.rows)&&!args.rows.length)return batchStatus(id,args.resumeBatchId)
+    if(!exec.snapshot&&ctx.sandboxPolicy.resolve({session:exec.agent.session}).mode==='read-only')throw Error('当前会话处于只读模式。')
     const turn=exec.snapshot?.turn||executionTurns.get(id)
     turn?.controller.signal.throwIfAborted()
     if(!turn)throw Error('请在本次翻译对话中发起任务。')

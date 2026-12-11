@@ -22,15 +22,15 @@ function host(t,generate){
   }
   const project={module:'translate',cwd:dir,resources:{executionModel:{provider:'yeehe-managed',model:'writer'}}}
   const tools={},events={},jobs=new Map(),id='trial'
-  let waitForCompletion=false
+  let waitForCompletion=false, mode='workspace-write'
   apply({
     jobs:{start(spec){const key='job-'+jobs.size;jobs.set(key,spec.run({}));return key},
       async wait(key,timeout){assert.ok(timeout>0&&timeout<120_000);if(waitForCompletion)await jobs.get(key).done}},
-    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},llm:{},
+    sandboxPolicy:{resolve:()=>({mode})},llm:{},
     effect(){},provide(){},inject(){},get(){},on:(event,fn)=>{events[event]=fn},tools:{register:tool=>{tools[tool.name]=tool}},
     yeeheWorkbench:{getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},executionJson:generate}
   })
-  return {jobs,events,inline(){waitForCompletion=true},
+  return {jobs,events,readOnly(){mode='read-only';events['session/event']({id},{type:'sandbox/mode'})},inline(){waitForCompletion=true},
     async turn(turnId){
       const messages=[{id:turnId,role:'user',source:{kind:'user'},content:[{type:'text',text:'Translate selected rows.'}]}]
       await Array.fromAsync(events['llm/stream']({sessionId:id,messages},async function*(){}))
@@ -125,4 +125,18 @@ test('a user cancellation stops detached work and a fast batch keeps its inline 
   const quick=await app.batch(args)
   assert.deepEqual(quick.rows,[{generationRow:1,translation:'打开'}])
   assert.ok(quick.generationId)
+})
+
+test('read-only mode keeps receipt lookup available without starting another translation',async t=>{
+  let calls=0
+  const app=host(t,async()=>{calls++;return {items:[{id:1,translation:'打开'}]}})
+  app.inline()
+  await app.turn('first')
+  const done=await app.batch(args)
+  app.readOnly()
+  await app.turn('after-mode-change')
+  await assert.rejects(app.batch(args),/只读模式/)
+  assert.equal((await app.status(done.generationId)).state,'completed')
+  assert.equal(calls,1)
+  assert.equal(app.jobs.size,1)
 })

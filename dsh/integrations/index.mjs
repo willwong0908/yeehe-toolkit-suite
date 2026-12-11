@@ -173,8 +173,12 @@ export function apply(ctx){
       }else if(isAbsolute(file)){
         attachment=files.find(ref=>ref.path&&relative(ref.path,file)==='')
       }
-      const source=attachment?{workspace:dirname(attachment.path),file:basename(attachment.path),fileName:attachment.name}
-        :{workspace:session.header.cwd,file}
+      if(attachment&&!attachment.path)throw Error('请重新添加该附件。')
+      // Only genuine chat uploads may use their own cache directory. Local
+      // references must pass the ordinary workspace boundary check in Python.
+      const source=attachment&&!attachment.workspaceFile
+        ?{workspace:dirname(attachment.path),file:basename(attachment.path),fileName:attachment.name}
+        :{workspace:session.header.cwd,file:attachment?.path||file}
       return python({module:'table',op:'read',...source,sheet,offset,limit},exec.signal)
     }
   }),{when:({agent})=>Boolean(agent?.session?.header?.cwd)})
