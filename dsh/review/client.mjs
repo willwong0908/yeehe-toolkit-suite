@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     const labels={issue:"不通过",clean:"通过"};
     const css=`
       .yr{font:inherit;color:inherit;overflow-wrap:anywhere}.yr *{box-sizing:border-box}.yr section,.yr article,.yr details{margin:12px 0}
-      .yr{--yr-danger:var(--dsw-alias-label-danger,#cf4556);--yr-ok:var(--dsw-alias-label-success,#2d9c65);--yr-neutral:var(--dsw-alias-label-tertiary,#858994)}
+      .yr{--yr-danger:var(--dsw-alias-label-danger,light-dark(#cf4556,#f7a29d));--yr-ok:var(--dsw-alias-label-success,light-dark(#2d9c65,#9bd9b5));--yr-neutral:var(--dsw-alias-label-tertiary,light-dark(#858994,#b6bac2))}
       .yr h2,.yr h3,.yr h4{font-weight:650;margin:10px 0;font-size:1.04em}.yr p{margin:6px 0;white-space:pre-wrap}
       .yr small{color:var(--dsw-alias-label-secondary,currentColor)}.yr .actions{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:8px 0}
       .yr input,.yr textarea,.yr select,.yr button{font:inherit;color:inherit;background:var(--dsw-alias-bg-base,Canvas);border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:7px;padding:6px 9px;min-width:0}
@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
       .yr details>summary{font-weight:600}.yr .minus,.yr .plus{padding:6px 8px;border-inline-start:3px solid;margin:6px 0}
       .yr .plus{border-color:var(--yr-ok);background:color-mix(in srgb,var(--yr-ok) 13%,transparent)}
       .yr .minus{border-color:var(--yr-danger);background:color-mix(in srgb,var(--yr-danger) 12%,transparent)}
-      .yr del,.yr ins{font-weight:650}.yr pre{white-space:pre-wrap;font:inherit}.yr [role=alert]{color:var(--dsw-alias-label-danger,#b64c43)}
+      .yr del,.yr ins{font-weight:650}.yr pre{white-space:pre-wrap;font:inherit}.yr [role=alert]{color:var(--dsw-alias-label-danger,light-dark(#b64c43,#f7a29d))}
       .yr [data-outcome]{--outcome:var(--yr-neutral);border-inline-start:3px solid var(--outcome)}
       .yr [data-outcome="clean"]{--outcome:var(--yr-ok)}.yr [data-outcome="issue"],.yr [data-outcome="failed"]{--outcome:var(--yr-danger)}
       .yr .outcome{background:color-mix(in srgb,var(--outcome) 14%,transparent);border-radius:4px;padding:2px 6px;display:inline-block}

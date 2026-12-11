@@ -747,7 +747,7 @@ window.__ModuleLoader__.load({
           .yh-task-lines{max-height:76px;max-width:100%;overflow:auto}
           .yh-task-line{width:min(190px,100%);min-width:140px;display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;font-size:12px;line-height:1.25;margin:0 0 5px}
           .yh-task-line progress{appearance:none;width:100%;height:4px;border:0;border-radius:3px;overflow:hidden;accent-color:#df5969}
-          .yh-task-line progress::-webkit-progress-bar{background:var(--dsw-alias-border-l3,#dedada)}
+          .yh-task-line progress::-webkit-progress-bar{background:var(--dsw-alias-border-l3,light-dark(#dedada,#4a4a4a))}
           .yh-task-line progress::-webkit-progress-value{background:#df5969;border-radius:3px;transition:width .18s}
           .yh-task-line progress:indeterminate{appearance:auto}
           @media(prefers-reduced-motion:reduce){.yh-task-line progress::-webkit-progress-value{transition:none}}
