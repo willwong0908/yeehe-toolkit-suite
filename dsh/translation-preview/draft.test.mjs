@@ -24,7 +24,7 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   const updates=[],deliveries=[]
   const modelRequests=[],modelRoutes=[]
   let coordinator={provider:'yeehe-auto',model:'auto'}
-  let holdModel,partialReply
+  let holdModel,partialReply,convertedPath
   const jobs=new Map()
   apply({jobs:{start(spec){const id='job-'+jobs.size;jobs.set(id,spec.run({id,updateProgress(){}}));return id},wait:id=>jobs.get(id).done},sandboxPolicy:{resolve:()=>({mode})},llm:{resolveCallConfig:async route=>route},on:(event,fn)=>{if(event==='llm/stream')stream=fn; if(event==='session/event')sessionEvent=fn},effect(){},yeeheWorkbench:{projectModel:()=>coordinator,taskDelivery:()=>({update:(...args)=>updates.push(args),finish:(...args)=>deliveries.push(args)}),getProject:()=>project,requireProject:()=>project,registerCleaner:()=>()=>{},
     executionJson:async (_route,_id,messages)=>{
@@ -35,7 +35,8 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
       if(partialReply)return partialReply(request)
       return {items:request.rows.map(({id})=>({id,translation:'Open'}))}
     }},
-    provide:(_,value)=>{service=value},tools:{register:t=>tools[t.name]=t},get:()=>({fileHostPath:()=>join(dir,ref.name)}),
+    provide:(_,value)=>{service=value},tools:{register:t=>tools[t.name]=t},get:key=>key==='officeKit'?
+      {convertTo:async()=>({path:convertedPath})}:{fileHostPath:()=>join(dir,ref.name)},
     inject:(_,fn)=>fn({connection:{fetch:{register:r=>endpoint=r.fetch}}})})
   // DSH rejects the complete plugin if any nested object omits this flag.
   function checkParameter(schema,path){
@@ -222,6 +223,31 @@ test('native file and mention uploads ignore persisted mapping drafts and honor 
   project.resources.targetLanguage='英语'
   const attachFile=(name,turnId)=>Array.fromAsync(stream({messages:[{...message,id:turnId,
     content:[{type:'text',text:'翻译 @"'+name+'"'}]}],sessionId:id},async function*(){}))
+  const trialBook='trial.xlsx',fullCell='操作说明'.repeat(32)+'结束。'
+  execFileSync(python,['-c','from openpyxl import Workbook;import sys;w=Workbook();s=w.active;s["A1"]="步骤";s["A19"]=sys.argv[2];w.save(sys.argv[1]);w.close()',join(dir,trialBook),fullCell])
+  await attachFile(trialBook,'trial-source')
+  const trial=source=>tools.yeehe_translation_batch.execute({sourceLanguage:'中文',targetLanguage:'英语',
+    rows:[{sheet:'Sheet',excelRow:19,sourceCol:1,targetCol:2,source}]},exec)
+  const exportTrial=receipt=>tools.yeehe_translation_export.execute({generationIds:[receipt.generationId],
+    layouts:[{sheet:'Sheet',headerRow:1,dataStartRow:2,sourceCol:1,sourceLanguage:'中文',targets:[{column:2,language:'英语'}]}]},exec)
+  const beforeTrial=modelRequests.length
+  const excerpt=fullCell.slice(0,27)
+  const partialTrial=await trial(excerpt)
+  assert.equal(modelRequests.length,beforeTrial+1)
+  assert.equal(modelRequests.at(-1).rows[0].source,excerpt)
+  const originalWorkbook=readFileSync(join(dir,trialBook))
+  await assert.rejects(exportTrial(partialTrial),/原文不符/)
+  assert.deepEqual(readFileSync(join(dir,trialBook)),originalWorkbook)
+  const validTrial=await trial(fullCell)
+  assert.equal(modelRequests.length,beforeTrial+2)
+  assert.equal(modelRequests.at(-1).rows[0].source,fullCell)
+  assert.equal((await exportTrial(validTrial)).written,1)
+  convertedPath=join(dir,trialBook)
+  writeFileSync(join(dir,'legacy.xls'),'office converter fixture')
+  await attachFile('legacy.xls','trial-legacy')
+  const converted=await exportTrial(await trial(fullCell))
+  assert.equal(converted.written,1)
+  assert.match(converted.file,/\.xlsx$/)
   const fileTask=(args={})=>tools.yeehe_translation_file.execute(args,exec)
   for(const [name,source,options,expected] of [
     ['greeting.txt','开始\r\n开始\r\n',{},'Open\r\nOpen\r\n'],

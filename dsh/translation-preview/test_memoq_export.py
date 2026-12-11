@@ -9,6 +9,52 @@ from table_input import inspect
 from language_scope import columns
 
 
+@pytest.mark.parametrize("existing_target", [False, True])
+def test_underreported_dimensions_preview_scan_and_export(tmp_path, existing_target):
+    from lxml import etree
+    original, source, output = (tmp_path / n for n in ("fixture.xlsx", "attachment.xlsx", "translated.xlsx"))
+    book = Workbook()
+    ws = book.active
+    ws.append(["步骤", "English"] if existing_target else ["步骤"])
+    for i in range(1, 19):
+        ws.append([f"第 {i} 步"])
+    if existing_target:
+        ws["B5"] = "Keep this"
+    book.save(original)
+    book.close()
+    with ZipFile(original) as src, ZipFile(source, "w") as dst:
+        for info in src.infolist():
+            body = src.read(info)
+            if info.filename == "xl/worksheets/sheet1.xml":
+                root = etree.fromstring(body)
+                root.find("{*}dimension").set("ref", "A1")
+                body = etree.tostring(root)
+            dst.writestr(info, body)
+
+    query = {"physical": True, "paged": True, "limit": 16}
+    first, = inspect(source, query)
+    assert len(first["rows"]) == 16 and first["rows"][1][0] == "第 1 步"
+    last, = inspect(source, dict(query, offset=first["nextOffset"]))
+    assert last["rows"][-1][0] == "第 18 步" and last["nextOffset"] is None
+    layout = {"Sheet": {"headerRow": 1, "dataStartRow": 2, "sourceCol": 1, "sourceLanguage": "zh",
+                        "targets": [{"column": 2, "language": "en"}]}}
+    scope = {"sourceLanguages": ["zh"], "targetLanguages": ["en"]}
+    batch, = inspect(source, dict(bulk=True, scope=scope, columnHints=layout, firstRow=2, lastRow=19))
+    expected_rows = [n for n in range(2, 20) if not (existing_target and n == 5)]
+    assert [r["excelRow"] for r in batch["pending"]] == expected_rows
+    rows = [dict(r, sheet="Sheet", translation=f"Step {r['excelRow']-1}") for r in batch["pending"]]
+    assert export(source, output, dict(rows=rows, expected=rows, scope=scope, columnHints=layout))["written"] == len(rows)
+    result = load_workbook(output, read_only=True)
+    try:
+        assert result.active.calculate_dimension() == "A1:B19"
+        translated = list(result.active.values)
+        assert translated[0][1] == ("English" if existing_target else "en")
+        assert translated[4][1] == ("Keep this" if existing_target else "Step 4")
+        assert translated[-1] == ("第 18 步", "Step 18")
+    finally:
+        result.close()
+
+
 def test_scan_and_write_generic_text_210_rows(tmp_path):
     from lxml import etree
     source, template, output = (tmp_path / n for n in ("input.xlsx", "template.xlsx", "output.xlsx"))

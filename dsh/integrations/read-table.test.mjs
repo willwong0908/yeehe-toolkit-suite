@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict'
+import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
+import {registerHooks} from 'node:module'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import test from 'node:test'
+
+const hook=registerHooks({resolve(specifier,context,next){
+  const stubs={'@deepseek-ai/dsh-tools':'export const defineTool=t=>t','@deepseek-ai/dsh-skill':'export const BUNDLED_SKILL_RANK=1'}
+  return Object.hasOwn(stubs,specifier)?{url:'data:text/javascript,'+stubs[specifier],shortCircuit:true}:next(specifier,context)
+}})
+let apply
+try{({apply}=await import('./index.mjs'))}finally{hook.deregister()}
+
+test('read a current chat attachment by ID or original path, preserving workspace boundaries and pagination',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'yeehe-read-table-'))
+  t.after(()=>rm(root,{recursive:true,force:true}))
+  const cwd=join(root,'project'),path=join(root,'cached-file')
+  await mkdir(cwd)
+  await writeFile(path,Array.from({length:105},(_,i)=>'row-'+i+'\tvalue').join('\n'))
+  const attachment={id:'first',name:'source.tsv',path}
+  const bySession=new Map([['project',[attachment]]])
+  let read
+  apply({effect(){},provide(){},inject(){},skills:{registerProvider(){}},systemPrompt:{section(){}},
+    tools:{register(tool){if(tool.name==='yeehe_read_table')read=tool.execute}},
+    get:()=>({tableAttachments:id=>bySession.get(id)||[]})})
+  const run=(args,id='project')=>read(args,{agent:{session:{id,header:{cwd}}}})
+  const first=await run({fileId:'first',limit:150})
+  assert.equal(first.tables[0].rows.length,100)
+  assert.equal(first.tables[0].nextOffset,100)
+  assert.deepEqual((await run({file:path,offset:100})).tables[0].rows.at(-1),{row:105,values:['row-104','value']})
+  assert.equal((await run({})).tables[0].rows[0].row,1)
+  assert.throws(()=>run({fileId:'first'},'other'),/没有可读取/)
+  await assert.rejects(run({file:path},'other'),/当前项目文件夹/)
+  bySession.get('project').push({...attachment,id:'second'})
+  const choice=await run({fileId:'source.tsv'})
+  assert.deepEqual(choice,{state:'select_file',files:[{fileId:'first',name:'source.tsv'},{fileId:'second',name:'source.tsv'}]})
+})
