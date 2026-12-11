@@ -29,7 +29,8 @@ window.__ModuleLoader__.load({
       .yh-preprocess .yh-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:12px; }
       .yh-preprocess .yh-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr)); gap:12px; }
       .yh-preprocess .yh-meta { font-size:13px; color:var(--yh-muted); }
-      .yh-preprocess .yh-table { border-collapse:collapse; width:100%; font-size:14px; margin:8px 0 16px; }
+      .yh-preprocess .yh-table { border-collapse:collapse; width:100%; font-size:14px; margin:8px 0 16px; display:block; overflow-x:auto; -webkit-overflow-scrolling:touch; }
+      .yh-preprocess .yh-table thead,.yh-preprocess .yh-table tbody { display:table; width:100%; min-width:max-content; }
       .yh-preprocess .yh-table caption { text-align:left; font-weight:600; margin-bottom:4px; }
       .yh-preprocess .yh-table td,.yh-preprocess .yh-table th { text-align:left; vertical-align:top; padding:7px 0; border-bottom:1px solid var(--yh-line); }
       .yh-preprocess .yh-table th { width:56px; font-size:12px; font-weight:500; color:var(--yh-muted); }
