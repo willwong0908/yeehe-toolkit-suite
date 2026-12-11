@@ -590,7 +590,7 @@ class TermExtractionService:
             input_file_count = len(explicit_files)
             detected_types = {
                 "excel" if Path(item).suffix.lower() in {".xlsx", ".xlsm", ".xls"}
-                else "csv" if Path(item).suffix.lower() in {".csv", ".tsv"}
+                else "csv" if Path(item).suffix.lower() in {".csv", ".tsv", ".psv"}
                 else "document" if Path(item).suffix.lower() == ".yhsegments"
                 else "xliff" if Path(item).suffix.lower() in {".xlf", ".xliff"}
                 else "unsupported"

@@ -40,6 +40,12 @@ test('read a current chat attachment by ID or original path, preserving workspac
   bySession.set('local',[{id:'local-ref',name:'local.tsv',path:local,workspaceFile:true}])
   assert.deepEqual((await run({fileId:'local-ref',view:'preview'},'local')).tables[0].rows[0],{row:1,values:['workspace','value']})
   assert.equal((await run({file:'local.tsv',view:'preview'},'local')).file,'local.tsv')
+  await writeFile(join(cwd,'dialogue.csv'),'Ava | Ready\nKai | Wait\n')
+  await writeFile(join(cwd,'dialogue.psv'),'ID|Source\n1|Ready\n')
+  const preview=async file=>(await run({file,view:'preview'},'local')).tables[0].rows.map(row=>row.values)
+  assert.deepEqual(await preview('dialogue.csv'),[['Ava | Ready'],['Kai | Wait']])
+  assert.deepEqual(await preview('dialogue.psv'),[['ID','Source'],['1','Ready']])
+
   bySession.get('project').push({...attachment,id:'second'})
   const choice=await run({fileId:'source.tsv'})
   assert.deepEqual(choice,{state:'select_file',files:[{fileId:'first',name:'source.tsv'},{fileId:'second',name:'source.tsv'}]})

@@ -74,7 +74,7 @@ def header_key(label, choices):
 def sheet_headers(doc):
     if doc.file_type == "excel":
         return {s["name"]: {c["index"]: str(c["header"]) for c in s["columns"]} for s in doc.structure["sheets"]}
-    if doc.file_type in ("csv", "tsv"):
+    if doc.file_type in ("csv", "tsv", "psv"):
         return {"table": dict(enumerate(doc.structure.get("headers", [])))}
     return {}
 

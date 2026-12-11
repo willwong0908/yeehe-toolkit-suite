@@ -38,7 +38,7 @@ const ops = {
   lookupTM:['仅在需要核实历史译法时，用有歧义的原文短语搜索本任务选定的记忆库。',{runId:req,query:req,sourceLanguage:req,targetLanguage:req}],
 }
 const manual = new Set([...Object.keys(ops),'ignore','legacyDiscover','legacyList','legacyImport','legacyRuleSources','legacyRules','importLegacyRules','resources','feedbackFile','editMemory','restoreMemory','answerLearning','retryLearning','options'])
-const ordinaryTable = name => /\.(?:xls[xm]?|csv|tsv)$/i.test(name)
+const ordinaryTable = name => /\.(?:xls[xm]?|csv|tsv|psv)$/i.test(name)
 const readOnly = new Set(['readRows','status','report','anchor','evidence','memory','lookupTM'])
 for (const op of ['projectMemoQ','projectMemoQLogin','projectMemoQLogout','listRemoteBases','setRemoteBases','saveTemplate',
   'pendingFiles','resumeAttachment','removeAttachment','resourceCatalog','learningActivity','memoryRevision']) manual.add(op)

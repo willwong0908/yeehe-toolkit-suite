@@ -15,7 +15,7 @@ const taskId = { type: 'string', required: true, description: '此会话内预�
 const scope = { type: 'string', required: true, description: '本次术语收录与排除范围。' }
 const fileInput = {type:'string',required:true,description:'聊天 fileId、唯一附件名或工作区相对路径。'}
 const fields = {type:'array',items:{type:'string'},description:'对 JSON 或 XML 选择 read_rows 实际返回的正文路径。'}
-const tableInput = name => /\.(xlsx|xlsm|xls|ods|csv|tsv)$/i.test(name)
+const tableInput = name => /\.(xlsx|xlsm|xls|ods|csv|tsv|psv)$/i.test(name)
 const operations = {
   read_rows: {description:'分页读取预处理文档、结构化字段、转换后的 Office 文件；可兼容旧表格调用。offset、columnOffset、cellOffset 从 0 起。',parameters:{
     file:fileInput,sheet:{type:'string'},fields,fieldOffset:{type:'integer'},fieldPrefix:{type:'string'},offset:{type:'integer'},limit:{type:'integer'},columnOffset:{type:'integer'},cellOffset:{type:'integer'}}},
@@ -286,7 +286,7 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
   const label=value=>files.find(f=>f.id===value)?.name||value
   // The shared physical table reader calls CSV/TSV "table"; saved extraction
   // tasks and the desktop picker use "CSV"/"TSV" for the same single sheet.
-  const delimitedSheet=file=>label(file)?.match(/\.(csv|tsv)$/i)?.[1].toUpperCase()
+  const delimitedSheet=file=>label(file)?.match(/\.(csv|tsv|psv)$/i)?.[1].toUpperCase()
   if(args.sheet==='table'&&delimitedSheet(args.file))args={...args,sheet:delimitedSheet(args.file)}
   if(op==='classic_start'&&args.files){
     args={...args,files:args.files.map(file=>{

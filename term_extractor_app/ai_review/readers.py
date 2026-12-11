@@ -14,7 +14,7 @@ from xml.etree import ElementTree as ET
 
 from openpyxl.utils import get_column_letter
 
-from ..excel_streaming import delimited_table_rows, sniff_delimiter as _sniff_delimiter
+from ..excel_streaming import delimited_table_rows, table_delimiter
 from .excel_compat import open_review_workbook, ExcelCompatibilityError
 from .inline_xml import inner_xml
 from .types import ReaderBlock, ReaderDocument
@@ -184,12 +184,12 @@ def delimited_rows(path, filename):
 
 class DelimitedReader(TabularReader):
     name = "delimited"
-    extensions = (".csv", ".tsv")
+    extensions = (".csv", ".tsv", ".psv")
 
     def read(self, path: Path, original_filename: str) -> ReaderDocument:
         raw = path.read_bytes()
         text, encoding = decode_text(raw)
-        delimiter = "\t" if Path(original_filename).suffix.lower() == ".tsv" else _sniff_delimiter(text)
+        delimiter = table_delimiter(text, original_filename)
         try:
             # Preserve quoted cell line breaks while accepting CR, LF and CRLF records.
             rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
@@ -256,7 +256,7 @@ def physical_table_page(path, filename, sheet=None, offset=0, limit=20, *, view=
             result = read_rows(rows)
         except UnicodeDecodeError:
             text, _ = decode_text(path.read_bytes())
-            delimiter = "\t" if suffix == ".tsv" else _sniff_delimiter(text)
+            delimiter = table_delimiter(text, filename)
             result = read_rows(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
     return {"sheets": ["table"], "tables": [{"name": "table", **result}]}
 

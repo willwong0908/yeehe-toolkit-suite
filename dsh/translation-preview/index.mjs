@@ -483,7 +483,7 @@ export function apply(ctx) {
   ctx.provide('yeeheTranslationPreview',{isPreview,status,feedback:(id,text)=>act(id,'feedback',{text}),
     tableAttachments(id){
       if(!['translate','review','preprocess'].includes(ctx.yeeheWorkbench.getProject(id)?.module))return []
-      return (syncFiles(id).fileTurn?.files||[]).filter(ref=>/\.(?:xlsx?|xlsm|csv|tsv)$/i.test(ref.name))
+      return (syncFiles(id).fileTurn?.files||[]).filter(ref=>/\.(?:xlsx?|xlsm|csv|tsv|psv)$/i.test(ref.name))
         .map(ref=>({id:ref.attachmentId,name:ref.name,path:ref[localSource]?.path||filePath(ref),workspaceFile:!!ref[localSource]?.workspace}))
     },
     removeReviewAttachments:id=>serial(id,()=>clearProject(id)),

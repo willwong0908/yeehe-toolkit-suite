@@ -21,7 +21,7 @@ def plan(source, file_name, header, target=2):
 
 @pytest.mark.parametrize('name,delimiter,codec,bom', [
     ('UI.csv',',','utf-8',codecs.BOM_UTF8),('UI.tsv','\t','utf-16-le',codecs.BOM_UTF16_LE),
-    ('UI.csv',';','utf-8',b''), ('UI.csv','|','utf-8',b''), ('UI.csv',';','utf-16-le',codecs.BOM_UTF16_LE),
+    ('UI.csv',';','utf-8',b''), ('UI.psv','|','utf-8',b''), ('UI.csv',';','utf-16-le',codecs.BOM_UTF16_LE),
 ])
 def test_detect_preview_fill_and_reparse(tmp_path,name,delimiter,codec,bom):
     src, out = tmp_path/'attachment', tmp_path/name

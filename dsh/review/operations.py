@@ -239,7 +239,7 @@ class ReviewProject:
                 if not proposed and (matched_target or doc.file_type == "gettext"):
                     label = matched_target or file_target or (wanted_targets[0] if len(wanted_targets) == 1 else "auto")
                     proposed = [{"attachment_id":key,"target_pointer":"*","language":label}]
-            if target_choices and doc.file_type in {"excel","csv","tsv"} and not any("data_start_row" in m for m in proposed):
+            if target_choices and doc.file_type in {"excel","csv","tsv","psv"} and not any("data_start_row" in m for m in proposed):
                 raw.extend(scoped_table_mappings(doc,key,proposed,source_choices,target_choices))
                 handled.add(key)
             else:

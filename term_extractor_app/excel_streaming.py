@@ -138,15 +138,26 @@ def page(rows, offset=0, limit=20, *, column_offset=None, cell_offset=0, compact
             "nextOffset": offset + limit if len(chunk) > limit else None}
 
 
-def sniff_delimiter(text):
+DELIMITED_EXTENSIONS = frozenset({".csv", ".tsv", ".psv"})
+
+
+def table_delimiter(text, filename):
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".tsv":
+        return "\t"
+    if suffix == ".psv":
+        return "|"
+    # A pipe in a CSV is normal source text. Only an explicit .psv
+    # extension enables pipe splitting; retain legacy CSV dialects.
+    candidates_to_try = ",;\t"
     sample = text[:8192]
     try:
-        return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+        return csv.Sniffer().sniff(sample, delimiters=candidates_to_try).delimiter
     except csv.Error:
         # Sniffer can count an embedded newline as a record boundary. On
         # ambiguity, compare widths of parsed records, including quoted fields.
         candidates = []
-        for delimiter in ",;\t|":
+        for delimiter in candidates_to_try:
             reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter, strict=True)
             try:
                 widths = [len(row) for row in islice(reader, 24) if row]
@@ -185,7 +196,7 @@ def delimited_table_rows(path, filename):
                     except UnicodeDecodeError:
                         continue
     with path.open(encoding=encoding, newline="") as stream:
-        delimiter = "\t" if Path(filename).suffix.lower() == ".tsv" else sniff_delimiter(stream.read(8192))
+        delimiter = table_delimiter(stream.read(8192), filename)
         stream.seek(0)
         yield csv.reader(stream, delimiter=delimiter), encoding, delimiter
 
@@ -193,7 +204,7 @@ def delimited_table_rows(path, filename):
 @contextmanager
 def source_table_rows(path, selected):
     suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"}:
+    if suffix in DELIMITED_EXTENSIONS:
         sheet = suffix[1:].upper()
         if selected and selected != sheet:
             raise ValueError("找不到指定的工作表")

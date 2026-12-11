@@ -83,7 +83,7 @@ def table(path, sheet, headers_only, bulk_options=None, filename=None):
                     raise ValueError('指定的工作表不存在于当前范围')
                 sheets = [ws for ws in sheets if ws.title in names]
             yield [(s.title, values(s)) for s in sheets]
-    elif suffix in ('.csv', '.tsv'):
+    elif suffix in ('.csv', '.tsv', '.psv'):
         if sheet and sheet != 'table':
             raise ValueError('文本表格应选择 table')
         records, _, _, _ = read_delimited(path, filename or path)
