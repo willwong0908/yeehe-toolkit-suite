@@ -24,10 +24,10 @@ function local(payload,signal){
   })
 }
 
-export function installPluginRepair(ctx){
+export function installPluginRepair(ctx,when){
   ctx.tools.register(defineTool({
     name:'yeehe_plugin_repair',
-    description:'诊断译禾插件缺陷。checkout 获取当前插件工作副本；用工作区编辑工具修改并用模拟输入复现、验证。inspect 计算已发布源码的改动、语法校验和 patchHash。apply 在下次重启应用已验证补丁。report 通过内置反馈渠道提交该补丁及摘要。reset 在重启时恢复当前插件原版。',
+    description:'获取、检查、应用、提交或撤销译禾内置插件补丁。用原生工作区工具编辑与回归，inspect 核对指纹后再交付。',
     parameters:{op:{type:'string',required:true,enum:['checkout','inspect','apply','report','reset']},
       plugin:{type:'string',required:true,enum:plugins},ticket:{type:'string'},baseHash:{type:'string'},
       patchHash:{type:'string'},summary:{type:'string',description:'问题、复现和回归结果，仅写脱敏技术信息。'}},
@@ -75,7 +75,5 @@ export function installPluginRepair(ctx){
       }
       return response
     }
-  }))
-  ctx.systemPrompt.section({name:'yeehe-plugin-recovery',order:218,text:()=>
-    '译禾插件连续报错时先核对本轮任务、实际工具回执及可恢复状态，停止重复调用。已确认插件缺陷可用 yeehe_plugin_repair 获取工作副本、修复并用模拟数据回归，启用前核对差异，随后用 report 提交技术摘要和源码补丁。仅执行插件交付流程，不把用户文件、账号或聊天原文作为修复材料。'})
+  }),{when})
 }

@@ -113,7 +113,7 @@ class ReviewProject:
                 "remoteBases":session["memoq_term_base_ids"],"tasks":tasks,"run":dict(run) if run else None,
                 "questions":learning_qa.questions(self.sid),"memoryVersion":learning.memory_snapshot(self.sid)["version"]}
 
-    def inspect(self, files, staged_name=None, physical=False, adapter_name=None):
+    def inspect(self, files, staged_name=None, physical=False, adapter_name=None, table_preview=True):
         if not isinstance(files,list) or not 1 <= len(files) <= 50:
             raise ValueError("请添加 1 至 50 个工作区文件")
         registry = review_registry()
@@ -128,7 +128,7 @@ class ReviewProject:
                 hint = {"adapterName": adapter_name} if adapter_name else {}
                 suffix = Path(reader_name).suffix.lower()
                 if physical and suffix in ExcelReader.extensions + DelimitedReader.extensions:
-                    content = physical_table_page(Path(attachment["stored_path"]), reader_name)
+                    content = physical_table_page(Path(attachment["stored_path"]), reader_name) if table_preview else {"previewPending": True}
                     kind = "excel" if suffix in ExcelReader.extensions else suffix[1:]
                     manifest = {"filename": filename, "file_type": kind, **hint, **content}
                     store.update_attachment(attachment["id"],status="ready",file_type=kind,manifest_json=manifest)
@@ -143,6 +143,14 @@ class ReviewProject:
                 raise
             result.append({"attachmentId":attachment["id"],**manifest})
         return {"files":result}
+
+    def attachment_preview(self, item):
+        manifest = dict(item["manifest"])
+        if manifest.pop("previewPending", False):
+            name = manifest.get("adapterName") or item["original_filename"]
+            manifest.update(physical_table_page(Path(item["stored_path"]), name))
+            store.update_attachment(item["id"], manifest_json=manifest)
+        return {"attachmentId": item["id"], **manifest_preview(manifest)}
 
     def prepare(self, args, resources):
         attachments = list(dict.fromkeys(args.get("attachments") or []))
@@ -231,7 +239,7 @@ class ReviewProject:
                 if not proposed and (matched_target or doc.file_type == "gettext"):
                     label = matched_target or file_target or (wanted_targets[0] if len(wanted_targets) == 1 else "auto")
                     proposed = [{"attachment_id":key,"target_pointer":"*","language":label}]
-            if target_choices and doc.file_type in {"excel","csv","tsv"} and not any("data_start_row" in m for m in proposed):
+            if target_choices and doc.file_type in {"excel","csv","tsv","psv"} and not any("data_start_row" in m for m in proposed):
                 raw.extend(scoped_table_mappings(doc,key,proposed,source_choices,target_choices))
                 handled.add(key)
             else:
@@ -604,10 +612,13 @@ class ReviewProject:
             if row:
                 item = store.get_attachment(row[0])
                 if item and item["session_id"] == self.sid and Path(item["stored_path"]).is_file():
-                    return {"files":[{"attachmentId":row[0], **manifest_preview(item["manifest"])}]}
+                    if not a.get("tablePreview", True):
+                        return {"files":[{"attachmentId": row[0]}]}
+                    return {"files":[self.attachment_preview(item)]}
             if a.get("onlyCached"):
                 return {"files":[]}
-            result = self.inspect([a["path"]], a["name"], physical=True, adapter_name=a.get("adapterName"))
+            result = self.inspect([a["path"]], a["name"], physical=True, adapter_name=a.get("adapterName"),
+                                  table_preview=a.get("tablePreview", True))
             with get_connection() as db:
                 db.execute("INSERT OR REPLACE INTO dsh_chat_inputs VALUES (?,?,?)",(chat_id,stamp,result["files"][0]["attachmentId"]))
             return result
@@ -631,7 +642,7 @@ class ReviewProject:
             item=store.get_attachment(a["id"])
             if item["sent_at"] or not item["manifest"] or not Path(item["stored_path"]).is_file():
                 raise ValueError("此附件已使用或未完整读取，请重新选择文件")
-            return {"attachmentId":a["id"],**manifest_preview(item["manifest"])}
+            return self.attachment_preview(item)
         if op == "readRows":
             item = store.get_attachment(a["attachmentId"])
             if not item or item["session_id"] != self.sid:
@@ -652,7 +663,11 @@ class ReviewProject:
             return read_page(Path(item["stored_path"]), reader_name, a.get("sheet"),
                              a.get("offset", 0), a.get("limit", 20))
         if op == "inspect":
-            return self.inspect(a["files"], physical=a.get("physical", False))
+            if a.get("detectFeedback"):
+                for filename in a["files"]:
+                    if Path(filename).suffix.lower() == ".xlsx" and is_feedback_workbook(self.workspace_path(filename)):
+                        return {"kind": "feedbackWorkbook", "filename": filename}
+            return self.inspect(a["files"], physical=a.get("physical", False), table_preview=a.get("tablePreview", True))
         if op == "prepare":
             return self.prepare(a,resources)
         if op == "lookupTM":

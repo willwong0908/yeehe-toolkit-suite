@@ -18,29 +18,76 @@ from openpyxl import Workbook
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from translation_preview import ROOT, desktop_program, prepare, write_json
 
-TRANSLATE = """
-const ctx=await tools.yeehe_translation_context({fileId:"route.xlsx"});
-const row={source:"打开",sheet:"UI",excelRow:2,sourceCol:1,targetCol:2};
+TABLE_PREVIEW = """
+const page=await tools.yeehe_read_table({view:"preview",limit:2});
+if (!page.fileId || !page.tables[0]?.rows.length) throw Error("Chat attachment preview missing");
+"""
+TRANSLATION_LAYOUT = """
+const layouts=page.sheets.map(sheet=>({sheet,headerRow:1,dataStartRow:2,sourceCol:1,
+  sourceLanguage:"中文",targets:[{column:2,language:"英语"}]}));
+"""
+TRANSLATE = TABLE_PREVIEW + TRANSLATION_LAYOUT + """
+console.log(await tools.yeehe_translation_file({fileId:page.fileId,layouts}));
+"""
+MANUAL_ROW = TABLE_PREVIEW + TRANSLATION_LAYOUT + """
+const table=page.tables[0], entry=table.rows.find(r=>r.row===2);
+const row={source:entry.values[0],sheet:table.name,excelRow:entry.row,sourceCol:1,targetCol:2};
+"""
+TRIAL = MANUAL_ROW + """
 const generated=await tools.yeehe_translation_batch({sourceLanguage:"中文",targetLanguage:"英语",rows:[row]});
-console.log(await tools.yeehe_translation_export({fileId:"route.xlsx",layouts:[{sheet:"UI",headerRow:1,dataStartRow:2,sourceCol:1,sourceLanguage:"中文",targets:[{column:2,language:"英语"}]}],rows:[{...row,generationId:generated.generationId,generationRow:1}]}));
+console.log(JSON.stringify(generated));
 """
-REVIEW = """
-const inspected=await tools.yeehe_review_inspect({files:["review.xlsx"]});
-const attached=inspected.files[0].attachmentId;
-const plan=await tools.yeehe_review_prepare({attachments:[attached],mappings:[{attachment_id:attached,language:"英语",scope:"UI",header_row:1,data_start_row:2,source_column_index:0,target_column_index:1}],sourceLanguage:"中文"});
-const launched=await tools.yeehe_review_start({runId:plan.runId});
-console.log(launched);
-"""
-NEXT = """
-const current=await tools.yeehe_review_status({});
-const progress=await tools.yeehe_review_next({runId:current.run.id});
-console.log(progress);
-if(progress.tasks&&progress.tasks.some(t=>t.status==="completed")){
- const id=progress.tasks.find(t=>t.status==="completed").id;
- console.log(await tools.yeehe_review_report({taskId:id}));
- console.log(await tools.yeehe_review_export({taskId:id}));
-}
-"""
+
+def manual_export(row_properties):
+    return MANUAL_ROW + 'console.log(await tools.yeehe_translation_export({fileId:page.fileId,layouts,rows:[{...row,' + row_properties + '}]}));'
+
+
+def review(file=None, *, source=0, target=1):
+    preview = TABLE_PREVIEW if file is None else (
+        'const page=await tools.yeehe_read_table({view:"preview",limit:2,file:' + json.dumps(file) + '});')
+    return preview + """
+const sheet=page.tables[0].name;
+const plan=await tools.yeehe_review_prepare({mappings:[{attachment_id:page.fileId||page.file,scope:sheet,
+  source_column_index:SOURCE,target_column_index:TARGET,language:"英语",header_row:1,data_start_row:2}],
+  sourceLanguage:"中文",targetLanguages:["英语"]});
+const result=await tools.yeehe_review_start({runId:plan.runId,exportFiles:true});
+""".replace("SOURCE",str(source)).replace("TARGET",str(target)) + (
+        'console.log(result);' if file else
+        'console.log(JSON.stringify({state:result.state,reports:result.reports?.map(r=>({processed:r.processed,output:r.outputFile}))}));')
+
+
+def skill_step(name, outputs):
+    acknowledgement = "QA native skill loaded " + name
+    if not outputs:
+        return None, f'const result=await tools.skill({{name:"{name}"}}); if(result.name!=="{name}") throw Error("Skill missing"); console.log("{acknowledgement}");'
+    if acknowledgement not in outputs[0]:
+        return "QA skill load failed " + outputs[0][:300], None
+    return None
+
+
+def probe_turn(messages):
+    for index in reversed(range(len(messages))):
+        if messages[index]["role"]=="user":
+            marker=re.search(r"\bQA_[A-Z_]+\b",str(messages[index].get("content","")))
+            if marker:return index,marker[0]
+    return None,""
+
+
+def executed_tools(messages):
+    if not messages or messages[-1]["role"]!="tool":
+        return []
+    for message in reversed(messages[:-1]):
+        if message["role"]=="assistant":
+            names=[]
+            for call in message.get("tool_calls",[]):
+                fn=call["function"]
+                if fn["name"]=="run_code":
+                    code=json.loads(fn["arguments"])["code"]
+                    names.extend(re.findall(r"\btools\.(\w+)\s*\(",code))
+            return names
+    return []
+
+
 def review_rows(data):
     if data.get("tools") or not data.get("messages"):
         return []
@@ -71,34 +118,24 @@ def exchange(data):
     # Replay the coordinator deterministically; attachment ingestion, tool calls,
     # project scoping, worker, approvals and exports run through the desktop.
     probes = {
-        "QA_ATTACHMENT_REVIEW": """
-const {files}=await tools.yeehe_review_attached({});
-const id=files[0].fileId;
-const page=await tools.yeehe_review_readRows({attachmentId:id,limit:2});
-const again=await tools.yeehe_review_attached({fileId:id});
-if(again.files[0].attachmentId!==page.attachmentId)throw Error("Unstable attachment ID");
-const plan=await tools.yeehe_review_prepare({attachments:[id],mappings:[{attachment_id:id,scope:page.sheet||page.sheets[0],source_column_index:1,target_column_index:4,language:"英语",header_row:1,data_start_row:2}],sourceLanguage:"中文",targetLanguages:["英语"]});
-const result=await tools.yeehe_review_start({runId:plan.runId,exportFiles:true});
-console.log(JSON.stringify({state:result.state,reports:result.reports?.map(r=>({processed:r.processed,output:r.file||r.outputPath}))}));
+        "QA_ATTACHMENT_REVIEW": review(source=1,target=4),
+        "QA_ATTACHMENT_PREPROCESS": TABLE_PREVIEW + """
+const job=await tools.yeehe_preprocess_classic_start({mode:"nontrans",files:[{path:page.fileId,
+  layouts:{[page.tables[0].name]:{columns:["B"],headerRow:1,dataStartRow:2}}}]});
+console.log(JSON.stringify({job:job.job,status:job.status}));
 """,
-        "QA_ATTACHMENT_PREPROCESS": """
-const {files}=await tools.yeehe_preprocess_inspect_source({});
-if(files.length!==1||!files[0].fileId)throw Error("Attachment missing");
-const file=files[0].fileId;
-const page=await tools.yeehe_preprocess_read_rows({file,limit:2});
-const preview=await tools.yeehe_preprocess_preview({file,sheet:page.sheet,column:"B",headerRow:1,dataStartRow:2});
-const job=await tools.yeehe_preprocess_classic_start({mode:"nontrans",files:[{path:file,layouts:{[page.sheet]:{columns:["B"],headerRow:1,dataStartRow:2}}}]});
-console.log(JSON.stringify({task:preview.taskId,total:preview.total,job:job.job,status:job.status}));
-""",
-        "QA_ATTACHMENT_TRIGGER": 'await tools.yeehe_preprocess_read_rows({file:"missing-qa-input.xlsx",limit:1});',
+        "QA_ATTACHMENT_TRIGGER": 'await tools.yeehe_read_table({view:"preview",file:"missing-qa-input.xlsx",limit:1});',
     }
-    if any(t.get("function",{}).get("name")=="run_code" for t in data.get("tools",[])):
-        user = next((str(m["content"]) for m in reversed(messages) if m["role"]=="user" and any(key in str(m["content"]) for key in probes)),"")
+    coordinator = any(t.get("function",{}).get("name")=="run_code" for t in data.get("tools",[]))
+    turn,_ = probe_turn(messages) if coordinator else (None,"")
+    user = str(messages[turn]["content"]) if turn is not None else ""
+    outputs = [str(m.get("content","")) for m in messages[turn+1:] if m["role"]=="tool"] if turn is not None else []
+    if coordinator:
         for marker,code in probes.items():
             if marker in user:
                 if messages[-1]["role"]=="tool":
                     if marker=="QA_ATTACHMENT_TRIGGER":
-                        seen=any("待诊断：" in str(m["content"]) and "yeehe_preprocess_read_rows" in str(m["content"]) for m in messages if m["role"] in ("system","developer"))
+                        seen=any("待诊断：" in str(m["content"]) and "yeehe_read_table" in str(m["content"]) for m in messages if m["role"] in ("system","developer"))
                         return "QA incident observed" if seen else "QA incident absent",None
                     output=str(messages[-1]["content"])
                     return (marker+" "+output[-800:]),None
@@ -106,17 +143,24 @@ console.log(JSON.stringify({task:preview.taskId,total:preview.total,job:job.job,
     batch = translation_batch_fixture(data)
     if batch:
         return json.dumps({"items":[{"id":r["id"], "translation":f"QA {model} {r['id']}"} for r in batch]}),None
-    if model == "chat" and any(m.get("role")=="user" and "QA_FAST_WORKBOOK" in str(m.get("content")) for m in messages):
-        if messages[-1]["role"]=="tool":
-            output=str(messages[-1].get("content",""))
-            return ("QA workbook complete" if "completed" in output and "written" in output else "QA failed "+output[:420]),None
-        return None,'const c=await tools.yeehe_translation_context({});const w=c.sheets?c:await tools.yeehe_translation_context({fileId:c.files[0].fileId});const layouts=w.sheets.map(s=>({sheet:s.name,headerRow:1,dataStartRow:2,sourceCol:1,sourceLanguage:"中文",targets:[{column:2,language:"英语"}]}));console.log(await tools.yeehe_translation_workbook({layouts}));'
-    if model=="chat" and any(m.get("role")=="user" and "QA_PLUGIN_REPAIR_CHECK" in str(m.get("content")) for m in messages):
-        if messages[-1]["role"]=="tool":
-            output=str(messages[-1].get("content",""))
+    if model=="chat" and "QA_FAST_WORKBOOK" in user:
+        if outputs:
+            if "completed" in outputs[-1] and "written" in outputs[-1]:
+                return "QA workbook complete",None
+            if "running" in outputs[-1] and "jobId" in outputs[-1]:
+                notices=[str(m.get("content","")) for m in messages[turn+1:] if m["role"] in ("user","developer","system")]
+                delivered=any("completed" in text and "written" in text for text in notices)
+                return "QA workbook complete" if delivered else "QA workbook started",None
+            return "QA failed "+outputs[-1][:420],None
+        return None,TRANSLATE
+    if model=="chat" and "QA_PLUGIN_REPAIR_CHECK" in user:
+        admission=skill_step("yeehe-desktop-maintenance",outputs)
+        if admission:return admission
+        if len(outputs)>1:
+            output=outputs[-1]
             return ("QA repair checkout OK" if "index.mjs" in output and "baseHash" in output else "QA repair checkout failed "+output[:240]),None
         return None,'console.log(await tools.yeehe_plugin_repair({op:"checkout",plugin:"review"}));'
-    if model == "chat" and any(m.get("role") == "user" and "QA_SCOPE_PROBE" in str(m.get("content")) for m in messages):
+    if model=="chat" and "QA_SCOPE_PROBE" in user:
         # Read only model-facing instructions, excluding the user's probe message.
         prompt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") in ("system", "developer"))
         for marker in ("QA目标甲", "QA目标乙"):
@@ -146,54 +190,63 @@ console.log(JSON.stringify({task:preview.taskId,total:preview.total,job:job.job,
         if "Open window " in str(messages[-1]["content"]):
             return json.dumps({"items":[{"id":i,"has_issue":False,"issue":"","issue_type":"","suggestion":""} for i in ids]}),None
         return json.dumps({"items":[{"id":i,"has_issue":True,"issue":"Open 和 Close 方向相反","issue_type":"错译","suggestion":"Open"} for i in ids]},ensure_ascii=False),None
-    if "run_code" not in [t["function"]["name"] for t in data.get("tools",[])]:
-        return "QA",None
-    turn=next((i for i in reversed(range(len(messages))) if messages[i]["role"]=="user"
-               and re.search("QA_(TRANSLATE|REVIEW|FOLLOW|BYPASS|TRIAL|EXPORT_LAST|PRESENT)",str(messages[i].get("content","")))),None)
     if turn is None:return "QA",None
-    transcript=str(messages[turn].get("content",""))
+    transcript=user
     if "QA_REVIEW_BACKGROUND" in transcript:
         notice = next((str(m.get("content","")) for m in messages[turn+1:]
                        if m["role"] in ("user","developer","system") and "outputFile" in str(m.get("content",""))),None)
         if notice: return "QA background complete",None
-    previous=next((m for m in reversed(messages[turn+1:]) if m["role"]=="tool"),None)
-    if previous:
-        output=str(previous.get("content",""))
+    if any(marker in transcript for marker in ("QA_TRIAL","QA_EXPORT_LAST","QA_FOLLOW","QA_BYPASS")):
+        admission=skill_step("yeehe-translation",outputs)
+        if admission:return admission
+        outputs=outputs[1:]
+    if outputs:
+        output=outputs[-1]
         if "CODE_RUN_FAILED" in output or "ToolCallError" in output:
             if "QA_BYPASS" in transcript and "指定翻译模型" in output: return "QA rejected unapproved translation",None
             return "QA error "+output[:300],None
         if "QA_REVIEW_BACKGROUND" in transcript:
             return ("QA background started" if "background" in output and "jobId" in output else "QA error "+output[:300]),None
-        if "QA_REVIEW" in transcript and "outputFile" not in output and sum(m["role"]=="tool" for m in messages)<30:
-            time.sleep(.3)
-            return None,NEXT
+        if "QA_REVIEW" in transcript and not ("finished" in output and "outputFile" in output):
+            return "QA review export missing "+output[:300],None
+        if "QA_TRANSLATE" in transcript and not ("completed" in output and "written" in output):
+            return "QA translation export missing "+output[:300],None
+        if "QA_TRIAL" in transcript and "generationId" not in output:
+            return "QA trial receipt missing "+output[:300],None
         return "QA complete",None
     if "QA_PRESENT" in transcript:
         return None,'console.log(await tools.present({files:[{path:"route.xlsx",description:"工作簿预览验收"}]}));'
     if "QA_TRANSLATE" in transcript: return None,TRANSLATE
     if "QA_REVIEW_FOLLOW" in transcript or "QA_REVIEW_BACKGROUND" in transcript:
-        return None,REVIEW.replace('review.xlsx','review-large.xlsx').replace('start({runId:plan.runId})','start({runId:plan.runId,exportFiles:true})')
-    if "QA_REVIEW" in transcript: return None,REVIEW
-    if "QA_TRIAL" in transcript:return None,TRANSLATE.split("console.log(await tools.yeehe_translation_export")[0]+"console.log(generated);"
+        return None,review("review-large.xlsx")
+    if "QA_REVIEW" in transcript:return None,review("review.xlsx")
+    if "QA_TRIAL" in transcript:return None,TRIAL
     if "QA_EXPORT_LAST" in transcript:
         previous_text=" ".join(str(m.get("content","")) for m in messages[:turn] if m["role"]=="tool")
-        ids=re.findall(r"generationId: '([0-9a-f-]{36})'",previous_text)
+        ids=re.findall(r"""generationId["']?\s*:\s*["']([0-9a-f-]{36})["']""",previous_text)
         if not ids:return "QA error no specialist batch",None
-        return None,TRANSLATE.split("const generated=")[0]+f'const generated={{generationId:"{ids[-1]}"}};\nconsole.log(await tools.yeehe_translation_export'+TRANSLATE.split("console.log(await tools.yeehe_translation_export")[1]
+        return None,manual_export(f'generationId:"{ids[-1]}",generationRow:1')
     if "QA_FOLLOW" in transcript or "QA_BYPASS" in transcript:
-        return None,'console.log(await tools.yeehe_translation_export({fileId:"route.xlsx",layouts:[{sheet:"UI",headerRow:1,dataStartRow:2,sourceCol:1,sourceLanguage:"中文",targets:[{column:2,language:"英语"}]}],rows:[{sheet:"UI",excelRow:2,sourceCol:1,targetCol:2,source:"打开",translation:"Open from chat",used:[]}]}));'
+        return None,manual_export('translation:"Open from chat",used:[]')
     return "QA",None
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
 
+    def do_GET(self):
+        if self.path!="/v1/models" or self.headers.get("Authorization")!="Bearer local-company-test":
+            self.send_error(404); return
+        body=json.dumps({"data":[{"id":"auto","context_window":131072,"max_output_tokens":4096,"pass_through":True}]}).encode()
+        self.send_response(200); self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+
     def do_POST(self):
         data=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages=data.get("messages",[])
         last=next((m for m in reversed(messages) if m["role"]=="tool"),{})
         with (self.server.directory/"requests.jsonl").open("a",encoding="utf8") as events:
-            events.write(json.dumps({"model":data["model"],"path":self.path,"reasoning_effort":data.get("reasoning_effort"),"runCode":any(t.get("function",{}).get("name")=="run_code" for t in data.get("tools",[])),"reviewIds":[row["id"] for row in review_rows(data)],"reviewSources":[row["source"] for row in review_rows(data)],"translationRows":len(translation_batch_fixture(data)),"toolResult":str(last.get("content",""))[:1600]},ensure_ascii=False)+"\n")
+            events.write(json.dumps({"model":data["model"],"path":self.path,"reasoning_effort":data.get("reasoning_effort"),"runCode":any(t.get("function",{}).get("name")=="run_code" for t in data.get("tools",[])),"probe":probe_turn(messages)[1],"innerTools":executed_tools(messages),"reviewIds":[row["id"] for row in review_rows(data)],"reviewSources":[row["source"] for row in review_rows(data)],"translationRows":len(translation_batch_fixture(data)),"toolResult":str(last.get("content",""))[:1600]},ensure_ascii=False)+"\n")
         if data["model"]=="preprocessor" and self.headers.get("Authorization")!="Bearer local-preprocessor-only":
             self.send_error(403); return
         if data["model"]=="reviewer" and (self.server.directory/"delay-review").is_file():
@@ -233,6 +286,16 @@ def main():
         (base/".qa-dual-model").touch()
     exe,_=desktop_program(base)
     prepare(base,exe)
+    # Use the regular project UI with an isolated local identity. The demo's
+    # preview flag would select a different translation UI and demo model.
+    account=(base/"home/profiles/desktop/node_modules/@yeehe/dsh-workbench/company-account.mjs").resolve()
+    if not account.is_relative_to(base) or not account.is_file():
+        raise RuntimeError("缺少独立验收配置中的公司账号模块")
+    account.write_text("""export const companyRef='YEEHE_COMPANY_SESSION'
+export function companyAccount() {
+  return {auth:async()=>({configured:true,accountId:'local-qa'}),read:async()=>undefined}
+}
+""",encoding="utf8")
     docs=base/"workspaces"
     workspace=docs/"deepseek-harness"/"default-workspace"
     workspace.mkdir(parents=True,exist_ok=True)
@@ -271,6 +334,7 @@ def main():
         db.execute("INSERT OR IGNORE INTO module_models VALUES(?,?)",("preprocess",json.dumps({"provider":"preprocess-qa","model":"preprocessor"})))
     env={k:v for k,v in os.environ.items() if k.upper() in "SYSTEMROOT WINDIR COMSPEC PROCESSOR_ARCHITECTURE OS NUMBER_OF_PROCESSORS PATHEXT PROGRAMFILES PROGRAMFILES(X86) PROGRAMDATA PUBLIC TEMP TMP USERPROFILE USERNAME HOMEPATH HOMEDRIVE LOCALAPPDATA APPDATA PATH LANG".split()}
     env.update(DSH_HOME=str(base/"home"),YEEHE_ASSISTANT_DATA=str(base),YEEHE_DSH_REPO=str(ROOT.parent),YEEHE_PYTHON=sys.executable,YEEHE_DSH_RELEASE="0",PYTHONUTF8="1",YEEHE_PREVIEW_MARKER="local-model-test",YEEHE_PREPROCESS_MARKER="local-preprocessor-only")
+    env.update(YEEHE_COMPANY_SESSION="local-company-test",YEEHE_AGENT_BRIDGE=f"http://127.0.0.1:{server.server_port}/v1")
     print(base,flush=True)
     with (base/"desktop.log").open("wb") as log:
         subprocess.run([str(exe),"--user-data-dir="+str(base/"desktop-data"),"--remote-debugging-address=127.0.0.1","--remote-debugging-port=0","--lang=zh-CN"],env=env,cwd=workspace,stdout=log,stderr=log)

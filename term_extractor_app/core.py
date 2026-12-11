@@ -15,7 +15,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import pandas as pd
 from openpyxl.utils import get_column_letter
 
-from .excel_streaming import header_map_from_values, is_streamable_excel, open_streaming_workbook
+from .excel_streaming import (DELIMITED_EXTENSIONS, header_map_from_values, is_streamable_excel,
+                              open_streaming_workbook, source_table_rows)
 
 from .constants import (
     APPROVED_DECISION,
@@ -205,7 +206,7 @@ def detect_file_type(folder_path: str) -> str:
         lower_name = filename.lower()
         if lower_name.endswith((".xlsx", ".xls")):
             file_types.add("excel")
-        elif lower_name.endswith(".csv"):
+        elif Path(lower_name).suffix in DELIMITED_EXTENSIONS:
             file_types.add("csv")
         elif lower_name.endswith(".xliff"):
             file_types.add("xliff")
@@ -226,7 +227,7 @@ def scan_folder(folder_path: str) -> FolderScanResult:
             for filename in os.listdir(folder_path)
             if (
                 (file_type == "excel" and filename.lower().endswith((".xlsx", ".xls")))
-                or (file_type == "csv" and filename.lower().endswith(".csv"))
+                or (file_type == "csv" and Path(filename).suffix.lower() in DELIMITED_EXTENSIONS)
                 or (file_type == "xliff" and filename.lower().endswith(".xliff"))
             )
         ]
@@ -262,9 +263,10 @@ def get_available_headers(folder_path: str, file_type: str) -> List[str]:
                             headers.extend([str(column) for column in df.columns])
                     finally:
                         xls.close()
-            elif file_type == "csv" and filename.lower().endswith(".csv"):
-                df = _read_csv(file_path)
-                headers.extend([str(column) for column in df.columns])
+            elif file_type == "csv" and Path(filename).suffix.lower() in DELIMITED_EXTENSIONS:
+                with source_table_rows(Path(file_path), None) as (_, _, rows):
+                    _, first_row = next(rows, (0, ()))
+                    headers.extend(header_map_from_values(first_row).keys())
         except Exception:
             continue
     return preserve_unique(headers)
@@ -298,16 +300,6 @@ def read_excel_header_metadata(file_path: str | Path) -> Dict[str, object]:
     if not any(columns_by_sheet.values()):
         raise ValueError("没有读取到可用列，请确认 Excel 第一行包含表头。")
     return {"sheet_names": list(columns_by_sheet), "columns_by_sheet": columns_by_sheet}
-
-
-def _read_csv(file_path: str) -> pd.DataFrame:
-    last_error = None
-    for encoding in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
-        try:
-            return pd.read_csv(file_path, encoding=encoding)
-        except Exception as exc:
-            last_error = exc
-    raise last_error
 
 
 def _clean_text(value: object) -> str:
@@ -363,7 +355,7 @@ def read_source_records(
         suffix = Path(file_path).suffix.lower()
         if suffix in {".xlsx", ".xlsm", ".xls"}:
             effective_type = "excel"
-        elif suffix in {".csv", ".tsv"}:
+        elif suffix in DELIMITED_EXTENSIONS:
             effective_type = "csv"
         elif suffix == ".yhsegments" and requested_files:
             import sqlite3
@@ -381,7 +373,7 @@ def read_source_records(
         else:
             raise ValueError("不支持的输入文件类型：{0}".format(filename))
         if file_layouts and file_path in file_layouts:
-            from .excel_streaming import source_table_rows, data_rows
+            from .excel_streaming import data_rows
             from openpyxl.utils import column_index_from_string
             for sheet, layout in file_layouts[file_path].items():
                 columns = [(letter, column_index_from_string(letter)-1) for letter in layout["columns"]]
@@ -406,18 +398,7 @@ def read_source_records(
         if effective_type == "excel":
             records.extend(_read_excel_records(file_path, current_headers, current_mapping))
         elif effective_type == "csv":
-            if suffix == ".tsv":
-                from .excel_streaming import source_table_rows
-                with source_table_rows(Path(file_path), "TSV") as (_, sheet, rows):
-                    _, labels = next(rows, (0, ()))
-                    cols = [(i,h) for i,h in enumerate(labels) if h in current_headers]
-                    for number, values in rows:
-                        for i, label in cols:
-                            if i < len(values) and (text := _clean_text(values[i])):
-                                records.append(SourceRecord(record_id=f"{filename}:{number}:{label}",file_name=filename,
-                                    source_type="csv",sheet_or_unit=sheet,row_index=number,column_name=label,text=text))
-            else:
-                records.extend(_read_csv_records(file_path, current_headers))
+            records.extend(_read_csv_records(file_path, current_headers))
         else:
             records.extend(_read_xliff_records(file_path))
         if display != filename:
@@ -495,16 +476,35 @@ def _read_excel_records(file_path: str, header_names: Sequence[str], sheet_selec
 
 
 def _read_csv_records(file_path: str, header_names: Sequence[str]) -> List[SourceRecord]:
-    df = _read_csv(file_path)
-    collected = []
-    for header_name in header_names:
-        if header_name not in df.columns:
-            continue
-        for row_index, value in enumerate(df[header_name].tolist(), start=2):
-            text = _clean_text(value)
-            if text:
-                collected.append(SourceRecord(record_id="{0}:{1}:{2}".format(os.path.basename(file_path), row_index, header_name), file_name=os.path.basename(file_path), source_type="csv", sheet_or_unit="", row_index=row_index, column_name=str(header_name), text=text))
-    return collected
+    path = Path(file_path)
+    buckets = {}
+    is_csv = path.suffix.lower() == ".csv"
+    physical = []
+    with source_table_rows(path, None) as (_, sheet, rows):
+        _, headers = next(rows, (0, ()))
+        # Retain the legacy CSV location and header-first record order.
+        # TSV and PSV use their explicit sheet label and physical row order.
+        selected = {header: [] for header in header_names}
+        for index, raw in enumerate(headers):
+            label = raw.strip()
+            if label in selected and label not in buckets:
+                buckets[label] = index
+        if is_csv:
+            columns = [(buckets[label], label) for label in selected if label in buckets]
+        else:
+            columns = [(index, label) for label, index in buckets.items()]
+        for row, values in rows:
+            for index, label in columns:
+                if index >= len(values) or not (text := _clean_text(values[index])):
+                    continue
+                record = SourceRecord(record_id=f"{path.name}:{row}:{label}", file_name=path.name,
+                    source_type="csv", sheet_or_unit="" if is_csv else sheet,
+                    row_index=row, column_name=label, text=text)
+                if is_csv:
+                    selected[label].append(record)
+                else:
+                    physical.append(record)
+    return [record for group in selected.values() for record in group] if is_csv else physical
 
 
 def _read_xliff_records(file_path: str) -> List[SourceRecord]:

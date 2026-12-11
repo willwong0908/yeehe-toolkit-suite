@@ -13,14 +13,14 @@ const backendPath = fileURLToPath(new URL('./backend.py', import.meta.url))
 const skillPath = fileURLToPath(new URL('./skills/yeehe-preprocess/SKILL.md', import.meta.url))
 const taskId = { type: 'string', required: true, description: '此会话内预览生成的任务 ID。' }
 const scope = { type: 'string', required: true, description: '本次术语收录与排除范围。' }
-const fileInput = {type:'string',required:true,description:'inspect_source 返回的 path、当前聊天附件的 fileId 或唯一文件名，也可传项目相对路径。'}
+const fileInput = {type:'string',required:true,description:'聊天 fileId、唯一附件名或工作区相对路径。'}
 const fields = {type:'array',items:{type:'string'},description:'对 JSON 或 XML 选择 read_rows 实际返回的正文路径。'}
-const tableInput = name => /\.(xlsx|xlsm|xls|ods|csv|tsv)$/i.test(name)
+const tableInput = name => /\.(xlsx|xlsm|xls|ods|csv|tsv|psv)$/i.test(name)
 const operations = {
-  read_rows: {description:'分页读取实际行列。offset、columnOffset 和 cellOffset 分别定位行、列与长文本，均从 0 起。',parameters:{
+  read_rows: {description:'分页读取预处理文档、结构化字段、转换后的 Office 文件；可兼容旧表格调用。offset、columnOffset、cellOffset 从 0 起。',parameters:{
     file:fileInput,sheet:{type:'string'},fields,fieldOffset:{type:'integer'},fieldPrefix:{type:'string'},offset:{type:'integer'},limit:{type:'integer'},columnOffset:{type:'integer'},cellOffset:{type:'integer'}}},
   preview: {
-    description: '根据读取实际文件后确定的列与正文范围，预览拟提取的内容。先加载 yeehe-preprocess skill。',
+    description: '按指定范围创建术语提取草稿，返回真实样例及本项目设置。',
     parameters: {
       file: fileInput, fields,
       sheet: { type: 'string', description: '工作表名。' },
@@ -65,7 +65,7 @@ operations.advance = {
 const textParam = {type:'string'}
 const strings = {type:'array',items:{type:'string'}}
 operations.resourceCatalog = {description:'选择预处理项目的 memoQ 术语库。',parameters:{kind:textParam}}
-operations.inspect_source = {description:'默认列出当前聊天附件；没有附件时列出项目文件。返回 path 可直接用于读行、预览和批处理。指定 . 可扫描项目目录。只需清单时将 includeHeaders 设为 false。',parameters:{path:textParam,includeHeaders:{type:'boolean'}}}
+operations.inspect_source = {description:'列出待处理文件和项目设置。只需目录时返回清单；指定 . 扫描项目目录。',parameters:{path:textParam,includeHeaders:{type:'boolean'}}}
 operations.tag_library = {description:'查看当前项目内置和已学习的 Tag 正则。',parameters:{}}
 operations.tag_learn = {description:'用当前任务的原文行验证新 Tag 表达式，验证通过后仅保存在本项目。',
   parameters:{taskId,name:{...textParam,required:true},pattern:{...textParam,required:true},elementType:{...textParam,required:true},
@@ -284,6 +284,19 @@ async function agentOperation(ctx, op, args, exec, trackedBackend) {
   if(args.path)args={...args,path:resolveFile(args.path)}
   if(args.files)args={...args,files:args.files.map(f=>({...f,path:resolveFile(f.path)}))}
   const label=value=>files.find(f=>f.id===value)?.name||value
+  // The shared physical table reader calls CSV/TSV "table"; saved extraction
+  // tasks and the desktop picker use "CSV"/"TSV" for the same single sheet.
+  const delimitedSheet=file=>label(file)?.match(/\.(csv|tsv|psv)$/i)?.[1].toUpperCase()
+  if(args.sheet==='table'&&delimitedSheet(args.file))args={...args,sheet:delimitedSheet(args.file)}
+  if(op==='classic_start'&&args.files){
+    args={...args,files:args.files.map(file=>{
+      const sheet=delimitedSheet(file.path)
+      if(!sheet||!Object.hasOwn(file.layouts||{},'table'))return file
+      const {table,...layouts}=file.layouts
+      if(Object.hasOwn(layouts,sheet))throw Error('同一个分隔文本文件只能指定一种工作表映射。')
+      return {...file,layouts:{...layouts,[sheet]:table}}
+    })}
+  }
   if(op==='preview'&&tableInput(label(args.file))&&
     (!args.column||!Number.isInteger(args.headerRow)||!Number.isInteger(args.dataStartRow)))
     throw Error('请读取实际工作表，指定 column、headerRow 和 dataStartRow。')
@@ -346,6 +359,15 @@ export function apply(ctx) {
     '点左侧「文件预处理」，在旁边选择或新建项目。',
     '在项目聊天框添加文件，或说明要处理项目文件夹的哪些文件。可以提取术语、非译元素（例如变量和 Tag），也可两者都提取。选择源语言并说明范围。助手直接读取实际文件，判断正文位置，再给出拟收录和排除的例子；可在对话中调整，确认后再批量处理。交付前检查结果文件中的术语、Tag 和其他本次提取内容。'),
     '文件预处理使用说明')
+  ctx.inject(['systemPrompt'], host=>host.systemPrompt.section({name:'yeehe-preprocess-input',order:220,text:({agent})=>{
+    const project=agent?.session?.id&&ctx.yeeheWorkbench.getProject(agent.session.id)
+    if(project?.module!=='preprocess')return ''
+    const settings=project.resources||{}
+    const reader=ctx.get('yeeheTableReader')?'yeehe_read_table({view:"preview"})':'yeehe_preprocess_read_rows'
+    return '当前预处理设置：'+JSON.stringify({mode:settings.extractionMode||'term',language:settings.sourceLanguage||'自动检测',
+      termBaseSelected:JSON.parse(settings.remoteTB||'[]').length>0})+
+      '。普通表格需要判断映射时用 '+reader+'。已有物理行列后直接用 preview 创建草稿，或用 classic_start 批量提取。文档分页、Tag 学习与历史任务管理可加载 yeehe-preprocess 技能。'
+  }}))
   const trackedBackend = historyTracking(ctx)
   ctx.effect(()=>ctx.yeeheWorkbench.registerCleaner('preprocess',{
     async isBusy(p) {
@@ -356,17 +378,24 @@ export function apply(ctx) {
       ctx.get('yeeheTranslationPreview')?.forgetPreprocessAttachments?.(p.sessionId)
     },
   }), '译禾预处理项目清理')
+  const coreTools=new Set(['preview','confirm','batch','advance','review_step','classic_start','classic_status','classic_stop','status'])
   for (const [op, definition] of Object.entries(operations)) {
     if (['classic_open','open_result','resourceCatalog'].includes(op)) continue
+    const toolName='yeehe_preprocess_'+op
+    const skillVisible=coreTools.has(op)?null:ctx.yeeheWorkbench.skillTools?.(name,[toolName])
     ctx.tools.register(defineTool({
       ...definition,
-      name: 'yeehe_preprocess_' + op,
+      name: toolName,
       output: {
         schema: { type: 'object', additionalProperties: true },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
       execute: (args, exec) => agentOperation(ctx, op, args, exec, trackedBackend),
-    }), {when:({agent}) => ctx.yeeheWorkbench.getProject(agent.session.id)?.module === 'preprocess'})
+    }), {when:scope=>{
+      const id=scope.agent?.session?.id
+      if(!id||ctx.yeeheWorkbench.getProject(id)?.module!=='preprocess')return false
+      return !skillVisible||!ctx.get('yeeheTableReader')||skillVisible(scope)
+    }})
   }
 
   const skill = {

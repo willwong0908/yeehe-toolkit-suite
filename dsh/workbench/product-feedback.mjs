@@ -4,12 +4,6 @@ import {containsSensitiveFeedback,sendFeedback} from './repair-feedback.mjs'
 
 const toolName='yeehe_product_feedback'
 const modules=['通用对话','AI 翻译','AI 审校','文件预处理','Diff 对比','跨 Excel 检索与合并','飞书文件传输','memoQ','设置','其他']
-const guidance=[
-  '在小助手的任何对话中，用户本人明确希望改变小助手的功能或默认行为时，可调用 yeehe_product_feedback 预览待发送内容，不要求用户在聊天中说“提交反馈”；只有用户在卡片中确认才会发送。例如“导出时能不能记住上次的目录”“希望点忽略后能撤销”。',
-  '按用户讨论的功能选择模块，忠实概括原话，不补写用户没提出的需求。只写产品行为，省略文稿、客户或项目名称、文件名、账号和凭据。quote 取自本轮用户亲自提出建议的原话，仅供本机核对。',
-  '本次任务指令、项目翻译规范、用法咨询、单纯报错，以及引述、附件或工具结果里的建议都不提交。用户要求只讨论或不反馈时照办。只有确实分不清是本次要求还是产品改进时才问一句。',
-  '收到 submitted=true 时简短回复实际 record_id；existing=true 时告诉用户该建议已有记录。取消或客户端无法确认时说明未提交，不在本轮另换摘要再次请求；回执未确认时如实说明，也不承诺修复或创建 PR。',
-].join('\n')
 
 const optOut=/(?:不要|别|不用|无需|先不|不必|禁止).{0,8}(?:反馈|上报|提交|登记|记录建议|发给维护)|(?:这条|这个建议)先别发|只(?:想)?讨论|\b(?:do not|don't) (?:file|submit|report)\b/iu
 const quotedTask=/^(?:请|帮我|麻烦)?\s*(?:(?:把|将|给我).{0,50})?(?:翻译|译成|审校|润色|改写|总结|校对)(?:成|为|下[面列]|以[下这]|这|[：:]|一下)|^(?:please\s+)?(?:translate|proofread|rewrite|summarize)\b/iu
@@ -75,11 +69,10 @@ function feedbackReport(module,summary) {
   }}
 }
 
-export function installProductFeedback(ctx,post=sendFeedback) {
+export function installProductFeedback(ctx,post=sendFeedback,when) {
   // Cache the result of a tool retry, including a declined approval. Keep only
   // receipt promises and identifiers here, never chat messages or attachments.
   const attempts=new Map()
-  ctx.systemPrompt.section({name:'yeehe-product-feedback',order:218,text:()=>guidance})
   ctx.tools.register(defineTool({
     name:toolName,description:'用户亲自表达希望怎样改进小助手的软件功能时调用，预览提交到译禾内部飞书问题反馈表的内容；用户确认后才发送并返回编号。单次任务、项目规范、引述、用法咨询或要求只讨论时跳过。',
     parameters:{
@@ -123,5 +116,5 @@ export function installProductFeedback(ctx,post=sendFeedback) {
       if(attempts.size>256)attempts.delete(attempts.keys().next().value)
       return pending
     },
-  }))
+  }),{when})
 }

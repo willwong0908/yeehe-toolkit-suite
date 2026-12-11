@@ -268,7 +268,7 @@ window.__ModuleLoader__.load({
       return h("div",null,h("section",null,h("h2",null,"批量提取"),
         field("源文件或目录",h("input",{value:path,disabled,placeholder:"工作区相对路径",onChange:e=>choosePath(e.target.value)})),
         actions(field("文件类型",h("select",{value:suffix,disabled,onChange:e=>{setSuffix(e.target.value);setPaths(null)}},
-          ...[".xlsx",".xlsm",".xls",".ods",".csv",".tsv",".docx",".doc",".odt",".pptx",".ppt",".odp",".pdf",".txt",".md",".markdown",".srt",".vtt",".json",".jsonl",".ndjson",".html",".htm",".xml",".resx",".xlf",".xliff",".mqxliff",".sdlxliff",".po",".pot"].map(s=>option(s)))),button("查找项目文件",()=>advance(async()=>{
+          ...[".xlsx",".xlsm",".xls",".ods",".csv",".tsv",".psv",".docx",".doc",".odt",".pptx",".ppt",".odp",".pdf",".txt",".md",".markdown",".srt",".vtt",".json",".jsonl",".ndjson",".html",".htm",".xml",".resx",".xlf",".xliff",".mqxliff",".sdlxliff",".po",".pot"].map(s=>option(s)))),button("查找项目文件",()=>advance(async()=>{
           const data=await findFiles(suffix);setPaths(data.matches.filter(f=>f.type==="file"&&f.path.toLowerCase().endsWith(suffix)&&!/(?:^|\/)~\$/.test(f.path)).map(f=>f.path));
         }),disabled),button("使用整个工作区",()=>choosePath("."),disabled),button("读取表头",()=>advance(inspect),disabled||!path.trim(),true)),
         paths&&field("工作区文件",h("select",{disabled,value:paths.includes(path)?path:"",onChange:e=>choosePath(e.target.value)},

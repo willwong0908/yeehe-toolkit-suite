@@ -18,7 +18,7 @@ const categories=[
 const skipped=/^(?:ABORTED(?:_BEFORE_DISPATCH)?|APPROVAL_(?:REJECTED|CANCELLED|UNAVAILABLE))$/
 const version=()=>/^v?\d+\.\d+\.\d+$/.test(process.env.YEEHE_DSH_VERSION||'')?process.env.YEEHE_DSH_VERSION:'source'
 
-export function installIncidents(ctx,post=sendFeedback) {
+export function installIncidents(ctx,post=sendFeedback,when) {
   const events=new Map()
   const seenCalls=new Set()
   function record(id,tool,error,callId){
@@ -53,8 +53,9 @@ export function installIncidents(ctx,post=sendFeedback) {
   },{global:true})
   ctx.systemPrompt.section({name:'yeehe-tool-incidents',order:219,text:({agent})=>{
     const failures=[...events.values()].filter(e=>e.session===agent?.session?.id&&!e.receipt&&!e.attempted)
-    const hint='译禾工具报错后检查实际参数和状态。可纠正的参数先修正一次，用户取消或权限限制无需报障。明确的插件缺陷或修正后仍失败，调用 yeehe_plugin_incident 提交本次结构化日志。回执不明时不要循环重发。若能安全修复，再通过 yeehe_plugin_repair 单独提交经回归的补丁。'
-    return failures.length?hint+'\n待诊断：'+failures.slice(-4).map(e=>e.tool+' '+e.category+' '+e.fingerprint).join('\n'):hint
+    if(!failures.length)return ''
+    return '核对参数和任务状态；确认缺陷或修正后仍失败时，用 yeehe_plugin_incident 提交脱敏日志。待诊断：\n'
+      +failures.slice(-4).map(e=>e.tool+' '+e.category+' '+e.fingerprint).join('\n')
   }})
   ctx.tools.register(defineTool({
     name:'yeehe_plugin_incident',description:'按当前会话真实失败事件向维护反馈表提交脱敏诊断日志。无需先生成补丁。可按 tool 或 fingerprint 选取；省略时取本会话最近的故障。',
@@ -86,5 +87,5 @@ export function installIncidents(ctx,post=sendFeedback) {
       e.pending=report()
       try{return await e.pending}finally{delete e.pending}
     }
-  }))
+  }),when ? {when:step=>[...events.values()].some(e=>e.session===step.agent?.session?.id) || when(step)} : undefined)
 }

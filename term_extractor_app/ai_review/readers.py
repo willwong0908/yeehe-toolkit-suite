@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import codecs
 import csv
 import hashlib
 import io
@@ -15,6 +14,7 @@ from xml.etree import ElementTree as ET
 
 from openpyxl.utils import get_column_letter
 
+from ..excel_streaming import delimited_table_rows, table_delimiter
 from .excel_compat import open_review_workbook, ExcelCompatibilityError
 from .inline_xml import inner_xml
 from .types import ReaderBlock, ReaderDocument
@@ -175,33 +175,21 @@ class XliffReader(BaseReader):
 
 @contextmanager
 def delimited_rows(path, filename):
-    with path.open("rb") as stream:
-        prefix = stream.read(65536)
-    if prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        encoding = "utf-16"
-    else:
-        try:
-            codecs.getincrementaldecoder("utf-8-sig")().decode(prefix)
-            encoding = "utf-8-sig"
-        except UnicodeDecodeError:
-            _, encoding = decode_text(prefix)
-    with path.open(encoding=encoding, newline="") as stream:
-        delimiter = "\t" if Path(filename).suffix.lower() == ".tsv" else _sniff_delimiter(stream.read(8192))
-        stream.seek(0)
-        try:
-            yield csv.reader(stream, delimiter=delimiter), encoding, delimiter
-        except csv.Error as exc:
-            raise ReaderError(f"表格文本无法解析，请检查分隔符和引号是否匹配：{exc}") from exc
+    try:
+        with delimited_table_rows(path, filename) as source:
+            yield source
+    except csv.Error as exc:
+        raise ReaderError(f"表格文本无法解析，请检查分隔符和引号是否匹配：{exc}") from exc
 
 
 class DelimitedReader(TabularReader):
     name = "delimited"
-    extensions = (".csv", ".tsv")
+    extensions = (".csv", ".tsv", ".psv")
 
     def read(self, path: Path, original_filename: str) -> ReaderDocument:
         raw = path.read_bytes()
         text, encoding = decode_text(raw)
-        delimiter = "\t" if Path(original_filename).suffix.lower() == ".tsv" else _sniff_delimiter(text)
+        delimiter = table_delimiter(text, original_filename)
         try:
             # Preserve quoted cell line breaks while accepting CR, LF and CRLF records.
             rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
@@ -238,8 +226,15 @@ class DelimitedReader(TabularReader):
         )
 
 
-def physical_table_page(path, filename, sheet=None, offset=0, limit=20):
+def physical_table_page(path, filename, sheet=None, offset=0, limit=20, *, view="rows",
+                        sheet_offset=0, column_offset=0, cell_offset=0, cell_chars=256):
     from ..excel_streaming import page
+    if view not in ("rows", "preview", "window") or type(sheet_offset) is not int or sheet_offset < 0:
+        raise ValueError("无效的表格预览方式或工作表位置")
+    window = {} if view == "rows" else dict(column_offset=column_offset, cell_offset=cell_offset,
+                                             cell_chars=cell_chars, compact=view == "preview")
+    def read_rows(rows):
+        return page(enumerate(rows, 1), offset, limit, **window)
     suffix = Path(filename).suffix.lower()
     if suffix in ExcelReader.extensions:
         with open_review_workbook(path) as book:
@@ -247,18 +242,22 @@ def physical_table_page(path, filename, sheet=None, offset=0, limit=20):
             selected = [s for s in book.worksheets if sheet is None or s.title == sheet]
             if not selected:
                 raise ValueError("指定的工作表不存在")
+            if view != "rows" and sheet is None:
+                selected = selected[sheet_offset:sheet_offset+1]
             return {"sheets": names, "tables": [
-                {"name": s.title, **page(enumerate(s.iter_rows(values_only=True), 1), offset, limit)}
+                {"name": s.title, **read_rows(s.iter_rows(values_only=True))}
                 for s in selected]}
     if suffix not in DelimitedReader.extensions or sheet not in (None, "table"):
         raise ValueError("请选择有效的表格附件和工作表")
+    if view != "rows" and sheet is None and sheet_offset:
+        return {"sheets":["table"], "tables":[]}
     with delimited_rows(path, filename) as (rows, _, _):
         try:
-            result = page(enumerate(rows, 1), offset, limit)
+            result = read_rows(rows)
         except UnicodeDecodeError:
             text, _ = decode_text(path.read_bytes())
-            delimiter = "\t" if suffix == ".tsv" else _sniff_delimiter(text)
-            result = page(enumerate(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter), 1), offset, limit)
+            delimiter = table_delimiter(text, filename)
+            result = read_rows(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
     return {"sheets": ["table"], "tables": [{"name": "table", **result}]}
 
 
@@ -492,13 +491,6 @@ def decode_text(raw: bytes) -> tuple[str, str]:
         except UnicodeDecodeError:
             continue
     raise ReaderError("无法识别文本编码")
-
-
-def _sniff_delimiter(text: str) -> str:
-    try:
-        return csv.Sniffer().sniff(text[:8192], delimiters=",;\t|").delimiter
-    except csv.Error:
-        return ","
 
 
 def _json_leaves(value: Any, pointer: str = "$") -> Iterable[tuple[str, str]]:

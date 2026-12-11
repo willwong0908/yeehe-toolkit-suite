@@ -209,7 +209,9 @@ def dispatch(request):
         if type(limit) is int:
             limit = min(limit, 100)
         return physical_table_page(path, request.get("fileName") or path.name, request.get("sheet"),
-                                   request.get("offset", 0), limit)
+                                   request.get("offset", 0), limit, view=request.get("view","rows"),
+                                   sheet_offset=request.get("sheetOffset",0), column_offset=request.get("columnOffset",0),
+                                   cell_offset=request.get("cellOffset",0), cell_chars=request.get("cellChars",256))
     if module == "feishu":
         import feishu
         return feishu.execute(request)

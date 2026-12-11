@@ -1,5 +1,4 @@
 """Session-owned batch preprocessing and the local Tag library."""
-import csv
 import hashlib
 import json
 import os
@@ -110,23 +109,16 @@ def inspect(workspace, value, include_headers=True, selected_paths=None, attachm
                 result = read_document(entry, name, {})
                 if result.get("state") == "needs_selection":
                     field_options = {k:v for k,v in result.items() if k in ("state","fields","fieldCount","nextOffset")}
-        elif include_headers and suffix in {".csv", ".tsv"}:
-            with entry.open("rb") as binary:
-                utf16 = binary.read(2) in (b"\xff\xfe", b"\xfe\xff")
-            for encoding in (("utf-16",) if utf16 else ("utf-8-sig", "gb18030")):
-                try:
-                    with entry.open(encoding=encoding, newline="") as stream:
-                        sheets = {suffix[1:].upper(): [s.strip() for s in next(csv.reader(stream,delimiter="\t" if suffix == ".tsv" else ","), []) if s.strip()]}
-                    break
-                except UnicodeDecodeError:
-                    if encoding != "utf-8-sig":
-                        raise ValueError("无法识别 CSV 编码")
+        elif include_headers and suffix in {".csv", ".tsv", ".psv"}:
+            from term_extractor_app.excel_streaming import delimited_table_rows
+            with delimited_table_rows(entry, name) as (rows, _, _):
+                sheets = {suffix[1:].upper(): [v.strip() for v in next(rows, []) if v.strip()]}
         elif include_headers and suffix not in (".xlf", ".xliff"):
             check_conversion(entry, name)
             from term_extractor_app.core import read_excel_header_metadata
             meta=read_excel_header_metadata(entry)
             sheets={s:[c["header"] for c in cols] for s,cols in meta["columns_by_sheet"].items()}
-        kind = "document" if suffix in ADAPTERS else "csv" if suffix in {".csv",".tsv"} else "excel"
+        kind = "document" if suffix in ADAPTERS else "csv" if suffix in {".csv",".tsv",".psv"} else "excel"
         files.append({"path":relative,"name":name,**({"fileId":relative} if relative in chat else {}),"headers":list(dict.fromkeys(h for cols in sheets.values() for h in cols)),
                       "sheets":sheets,"type":kind, **field_options})
     if not files:

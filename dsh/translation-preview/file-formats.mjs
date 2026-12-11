@@ -3,7 +3,7 @@ import {readFile,stat} from 'node:fs/promises'
 import {createHash} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
 
-const table=new Set(['xlsx','xlsm','csv','tsv'])
+const table=new Set(['xlsx','xlsm','csv','tsv','psv'])
 const documents=new Map()
 function register(extensions,script,options={}){
   const adapter=fileURLToPath(new URL(script,import.meta.url))

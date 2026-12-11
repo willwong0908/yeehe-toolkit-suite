@@ -49,7 +49,7 @@ function fixture({policy='never',decision='确认提交',hasQuestions=true,respo
 
 test('a suggestion in any desktop conversation sends only the product summary and returns the feedback receipt',async()=>{
   const f=fixture()
-  assert.match(f.section.text({agent:f.exec.agent}),/yeehe_product_feedback/)
+  assert.equal(f.section,undefined)
   f.begin()
   f.emit(human(text(quote+'\n另附一条待审原文：'+secret),{type:'file',file:{name:'private-job.xlsx'}}))
   const result=await f.send()

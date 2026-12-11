@@ -4,11 +4,18 @@ import csv
 import io
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
 from openpyxl.utils import get_column_letter
 from language_scope import resolve_columns, vacant
+
+if Path(__file__).with_name("excel_streaming.py").is_file():
+    from excel_streaming import table_delimiter
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from term_extractor_app.excel_streaming import table_delimiter
 
 
 def read_delimited(path, filename):
@@ -27,12 +34,7 @@ def read_delimited(path, filename):
         text = raw.decode(encoding)
     if "\x00" in text:
         raise ValueError("文本表格编码不明确，请以 UTF-8 或带 BOM 的 UTF-16 保存")
-    delimiter = "\t" if Path(filename).suffix.lower() == ".tsv" else ","
-    if delimiter == ",":
-        try:
-            delimiter = csv.Sniffer().sniff(text[:8192], delimiters=",;\t").delimiter
-        except csv.Error:
-            pass
+    delimiter = table_delimiter(text, filename)
     stream = io.StringIO(text, newline="")
     reader = csv.reader(stream, delimiter=delimiter, strict=True)
     records = []

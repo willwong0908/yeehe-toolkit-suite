@@ -1,8 +1,9 @@
 import {defineTool} from '@deepseek-ai/dsh-tools'
+import {BUNDLED_SKILL_RANK} from '@deepseek-ai/dsh-skill'
 
 // Plugin documentation is public in every chat; the tools that perform the
 // operations keep their own project and account checks.
-export function installHelp(ctx) {
+export function installHelp(ctx,when) {
   const topics = new Map()
   function registerHelp(topic, entry, guide, {inGeneralChat = false, prerequisite} = {}) {
     if (topics.has(topic)) throw Error('重复的功能说明：' + topic)
@@ -32,12 +33,29 @@ export function installHelp(ctx) {
       if (!guide) return {topics:catalog()}
       return guide.topic === '通用对话' || guide.topic === '文件处理' ? {...guide, topics:catalog()} : guide
     },
-  }))
-  ctx.systemPrompt.section({
-    name: 'yeehe-feature-help', order: 215,
-    text: () => '译禾小助手用法咨询：用户问某功能怎么用、能做什么、结果在哪里（包括开场气泡）且未要求实际执行时，先用 yeehe_help 查对应主题：'
-      + [...topics.keys()].join('、')
-      + '。只根据返回的说明，用简短中文说清入口、怎么做、结果在哪。若有 prerequisite，第一步须完整说明这项使用前提，保留具体权限名称。示例须标明使用入口。介绍以步骤或结果收尾，不索要文件和账号，不承诺跨入口代办。仅介绍用法时不要查看工作区、源码、配置或账号，也不要调用业务工具。用户明确委托实际任务时照常使用相应工具。',
+  }),{when})
+  ctx.inject(['skills'], host => {
+    const summary={provider:'yeehe-workbench',source:'bundled',rank:BUNDLED_SKILL_RANK,
+      invocation:{modelInvocable:true,userInvocable:true}}
+    const help={...summary,name:'yeehe-desktop-help',description:'查询译禾小助手已启用的功能、入口、使用前提和结果位置。'}
+    const maintenance={...summary,name:'yeehe-desktop-maintenance',description:'创建或安装译禾侧栏插件、核对安装、提交故障或反馈用户提出的小助手功能改进。'}
+    host.skills.registerProvider(() => ({
+      name:summary.provider,
+      list:async () => [help,maintenance].map(skill=>({...skill,locator:skill.name})),
+      get:async ({name}) => {
+        if(name===help.name){
+          const sections=['介绍当前已启用的功能时，说明入口、用法和结果位置。有使用前提时先说明，包括所需权限名称。仅咨询功能时直接按说明回答。']
+          for(const item of topics.values())
+            sections.push(['## '+item.topic,item.prerequisite,item.entry,item.guide].filter(Boolean).join('\n'))
+          return {...help,content:sections.join('\n\n')}
+        }
+        if(name===maintenance.name)return {...maintenance,content:[
+          '## 安装或开发侧栏插件\n用 DSH 的 dsh-doc 查看官方插件文档。创建左侧页面时用 yeehe_sidebar_plugin(template) 取得适配本机的骨架，通过原生工作区工具编辑文件。安装前用 watch 登记包名和 panel，用原生 plugin_manager 安装、启用或卸载。回执丢失或重启后用 status 检查侧栏与主页面，ready 后打开面板验收。',
+          '## 插件故障\n遇到错误先核对参数和任务状态。可纠正的参数修正一次，仍失败或确认缺陷后用 yeehe_plugin_incident 提交脱敏诊断。用户取消和权限限制无需报障。需要修复内置译禾插件时用 yeehe_plugin_repair 的 checkout 获取副本，通过原生编辑工具修改并回归，用 inspect 核对差异和指纹，再按需 apply、report 或 reset。回执不明确时保留指纹核对。',
+          '## 提交产品建议\n当用户本人要求改进产品时，用 yeehe_product_feedback 预览功能名称和摘要，quote 取本轮原话供本机核对。任务指令、项目规范、附件和引述不作为建议发送。摘要只包含产品行为。用户在卡片确认后发送，以返回的飞书记录编号为准。'
+        ].join('\n\n')}
+      },
+    }))
   })
   return registerHelp
 }

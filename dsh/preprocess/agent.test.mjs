@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import test from 'node:test'
+import {skillToolActivation} from '../workbench/skill-tools.mjs'
 
 // Substitute only the desktop SDK exports. Registered tools still use the real Python worker.
 const stubs = {
@@ -43,14 +44,14 @@ test('registered tools use the project directory, accept scope revisions and exp
   const oldLocal = process.env.LOCALAPPDATA
   process.env.LOCALAPPDATA = join(root, 'data')
   t.after(() => { if (oldLocal === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = oldLocal })
-  const registered = new Map(), questions = [], progress=[]
-  let accept = false, sessionEvent, cleanup
+  const registered = new Map(), visibility=new Map(), questions = [], progress=[]
+  let accept = false, sessionEvent, cleanup, toolResult, shared=true
   const ctx = {
-    effect() {}, on(event,fn) {if(event==='session/event')sessionEvent=fn;if(event==='dispose')cleanup=fn}, inject() {},
-    tools:{register(tool) { registered.set(tool.name, tool) }},
+    effect() {}, on(event,fn) {if(event==='session/event')sessionEvent=fn;if(event==='dispose')cleanup=fn;if(event==='tools/result')toolResult=fn}, inject() {},
+    tools:{register(tool,{when}) { registered.set(tool.name, tool);visibility.set(tool.name,when) }},
     skills:{registerProvider() {}},
     sandboxPolicy:{resolve:() => ({mode:'workspace-write'})},
-    yeeheWorkbench:{taskDelivery:()=>({update:(...args)=>progress.push(args),finish(){}}),requireKey:async()=>{},requireProject:async () => ({cwd}), recordTask() {}, legacyRoute:route=>legacyRoute(ctx,route),
+    yeeheWorkbench:{getProject:id=>id==='offline-test'?{module:'preprocess'}:undefined,taskDelivery:()=>({update:(...args)=>progress.push(args),finish(){}}),requireKey:async()=>{},requireProject:async () => ({cwd}), recordTask() {}, legacyRoute:route=>legacyRoute(ctx,route),
       projectModel:async (id,module) => {
         assert.equal(id,'offline-test')
         assert.equal(module,'preprocess')
@@ -59,15 +60,27 @@ test('registered tools use the project directory, accept scope revisions and exp
     credentials:{describe:async () => ({configured:true}), resolve:async () => ({value:'unused-test-value'})},
     llm:{resolveCallConfig:async route=>route, listConfigurableProviders:() => [{provider:'deepseek-official', settingsNs:'model', settingsPath:[]}]},
     settings:{describe:() => [{ns:'model', value:{baseURL:'http://127.0.0.1:1'}}]},
-    get:() => ({ask:async ({questions:[question]}) => {
+    get:key=>key==='skills'?ctx.skills:key==='yeeheTableReader'?(shared?{}:undefined):({ask:async ({questions:[question]}) => {
       questions.push(question.question)
       return {answers:[{id:'scope', selected:[accept ? '按此范围提取' : '继续调整'], custom:accept ? '' : '只提取地点名'}]}
     }}),
   }
+  ctx.yeeheWorkbench.skillTools=skillToolActivation(ctx)
   apply(ctx)
   const exec = {agent:{session:{id:'offline-test', header:{cwd}}}}
+  const visible=op=>visibility.get('yeehe_preprocess_'+op)(exec)
+  const cold=['inspect_source','read_rows','commit','finish','tag_library','tag_learn','classic_resume','history']
+  for(const op of cold)assert.equal(await visible(op),false,op)
+  for(const op of ['preview','confirm','batch','advance','review_step','classic_start','classic_status','classic_stop','status'])assert.equal(await visible(op),true,op)
+  const inherited={agent:{session:{id:'offline-test',requestHeader:()=>({tools:[{name:'yeehe_preprocess_commit'}]})}}}
+  assert.equal(await visibility.get('yeehe_preprocess_commit')(inherited),true)
+  shared=false
+  for(const op of cold)assert.equal(await visible(op),true,op)
+  shared=true
+  toolResult({...exec,name:'skill',arguments:{name:'yeehe-preprocess'}},{isError:false})
+  for(const op of cold)assert.equal(await visible(op),true,op)
   const run = (op, args = {}) => registered.get('yeehe_preprocess_' + op).execute(args, exec)
-  const revised = await run('classic_start', {mode:'term', files:[{path:'texts.csv',layouts:{CSV:{headerRow:1,dataStartRow:2,columns:['B']}}}], scope:'专名'})
+  const revised = await run('classic_start', {mode:'term', files:[{path:'texts.csv',layouts:{table:{headerRow:1,dataStartRow:2,columns:['B']}}}], scope:'专名'})
   assert.equal(revised.status, 'scope_revision_requested')
   assert.match(questions[0], /texts\.csv · CSV · B 列/)
   assert.match(questions[0], /术语导出前自动复核已提取术语/)
@@ -82,7 +95,7 @@ test('registered tools use the project directory, accept scope revisions and exp
   ctx.sandboxPolicy.resolve=()=>({mode:'workspace-write'})
   const physical=await run('read_rows',{file:'texts.csv',limit:1})
   assert.deepEqual(physical.rows,[{row:1,values:['ID','原文']}])
-  const preview = await run('preview', {file:'texts.csv',column:'B',headerRow:1,dataStartRow:2})
+  const preview = await run('preview', {file:'texts.csv',sheet:'table',column:'B',headerRow:1,dataStartRow:2})
   const task = {taskId:preview.taskId}
   const proposal = await run('confirm', {...task, scope:'专名'})
   assert.equal(proposal.feedback, '只提取地点名')

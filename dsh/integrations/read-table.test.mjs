@@ -4,6 +4,7 @@ import {registerHooks} from 'node:module'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
+import {skillToolActivation} from '../workbench/skill-tools.mjs'
 
 const hook=registerHooks({resolve(specifier,context,next){
   const stubs={'@deepseek-ai/dsh-tools':'export const defineTool=t=>t','@deepseek-ai/dsh-skill':'export const BUNDLED_SKILL_RANK=1'}
@@ -26,6 +27,8 @@ test('read a current chat attachment by ID or original path, preserving workspac
     get:()=>({tableAttachments:id=>bySession.get(id)||[]})})
   const run=(args,id='project')=>read(args,{agent:{session:{id,header:{cwd}}}})
   const first=await run({fileId:'first',limit:150})
+  assert.equal(first.fileId,'first')
+  assert.equal(first.name,'source.tsv')
   assert.equal(first.tables[0].rows.length,100)
   assert.equal(first.tables[0].nextOffset,100)
   assert.deepEqual((await run({file:path,offset:100})).tables[0].rows.at(-1),{row:105,values:['row-104','value']})
@@ -35,8 +38,37 @@ test('read a current chat attachment by ID or original path, preserving workspac
   const local=join(cwd,'local.tsv')
   await writeFile(local,'workspace\tvalue')
   bySession.set('local',[{id:'local-ref',name:'local.tsv',path:local,workspaceFile:true}])
-  assert.deepEqual((await run({fileId:'local-ref'},'local')).tables[0].rows[0],{row:1,values:['workspace','value']})
+  assert.deepEqual((await run({fileId:'local-ref',view:'preview'},'local')).tables[0].rows[0],{row:1,values:['workspace','value']})
+  assert.equal((await run({file:'local.tsv',view:'preview'},'local')).file,'local.tsv')
+  await writeFile(join(cwd,'dialogue.csv'),'Ava | Ready\nKai | Wait\n')
+  await writeFile(join(cwd,'dialogue.psv'),'ID|Source\n1|Ready\n')
+  const preview=async file=>(await run({file,view:'preview'},'local')).tables[0].rows.map(row=>row.values)
+  assert.deepEqual(await preview('dialogue.csv'),[['Ava | Ready'],['Kai | Wait']])
+  assert.deepEqual(await preview('dialogue.psv'),[['ID','Source'],['1','Ready']])
+
   bySession.get('project').push({...attachment,id:'second'})
   const choice=await run({fileId:'source.tsv'})
   assert.deepEqual(choice,{state:'select_file',files:[{fileId:'first',name:'source.tsv'},{fileId:'second',name:'source.tsv'}]})
+})
+
+test('ordinary chats start with native file tools and load business Excel operations from the matching skill', async()=>{
+  const listeners={},bindings={}
+  const ctx={
+    effect(){},provide(){},inject(){},on(name,callback){listeners[name]=callback},
+    tools:{register(tool,options){bindings[tool.name]=options.when}},
+    get:()=>({}),skills:{registerProvider(){}},systemPrompt:{section(){}},
+    yeeheWorkbench:{getProject:id=>id==='review'?{module:'review'}:null},
+  }
+  ctx.yeeheWorkbench.skillTools=skillToolActivation(ctx)
+  apply(ctx)
+  const scope=id=>({agent:{session:{id,header:{cwd:tmpdir()}}}})
+  const general=scope('chat'),review=scope('review')
+  for(const name of ['yeehe_read_table','yeehe_diff','yeehe_search','yeehe_feishu']){
+    assert.equal(await bindings[name](general),false,name)
+  }
+  assert.equal(await bindings.yeehe_read_table(review),true)
+  listeners['tools/result']({...general,name:'skill',arguments:{name:'yeehe-diff'}},{isError:false})
+  assert.equal(await bindings.yeehe_diff(general),true)
+  assert.equal(await bindings.yeehe_search(general),false)
+  assert.equal(await bindings.yeehe_diff(review),false)
 })

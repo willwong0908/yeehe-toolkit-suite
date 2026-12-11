@@ -38,7 +38,9 @@
     "text_io.py",
     "structured_io.py",
     "resource_io.py",
-    "delimited_io.py"
+    "delimited_io.py",
+    "excel_streaming.py",
+    "skills"
   ],
   "engines": {
     "node": ">=24.9.0",
@@ -59,6 +61,7 @@
     }
   },
   "dependencies": {
+    "@deepseek-ai/dsh-skill": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tools": "0.2.2-rc.5"
   }
 }

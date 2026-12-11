@@ -83,7 +83,7 @@ def export(source, output, payload):
         with source.open("rb") as raw:
             if hashlib.file_digest(raw, "sha256").hexdigest() != expected_hash:
                 raise ValueError("源文件已变化，请重新读取附件")
-    if Path(payload.get("fileName") or source).suffix.lower() in (".csv", ".tsv"):
+    if Path(payload.get("fileName") or source).suffix.lower() in (".csv", ".tsv", ".psv"):
         from delimited_io import export_delimited
         return export_delimited(source, output, payload)
     expected = payload.get("expected")

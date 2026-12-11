@@ -18,7 +18,7 @@ ADAPTERS = {
     **dict.fromkeys((".po", ".pot"), "resource_io"),
     ".docx": "docx_io",
 }
-TABLES = {".xls", ".xlsx", ".xlsm", ".csv", ".tsv"}
+TABLES = {".xls", ".xlsx", ".xlsm", ".csv", ".tsv", ".psv"}
 OFFICE = {".doc":".docx", ".odt":".docx", ".ppt":".pptx", ".odp":".pptx", ".ods":".xlsx"}
 ALLOWED = ADAPTERS.keys() | TABLES | OFFICE.keys()
 
