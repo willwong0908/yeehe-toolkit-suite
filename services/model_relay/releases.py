@@ -65,6 +65,14 @@ def store(client, asset, version):
                 download_url=ORIGIN + name, fallback_download_url=url)
 
 
+def reachable_versions(installer_version, patches):
+    reachable = {installer_version}
+    for patch in sorted(patches, key=lambda p: key(p["to_version"])):
+        if patch["from_version"] in reachable:
+            reachable.add(patch["to_version"])
+    return reachable
+
+
 def build(client, previous, release, version):
     manifest = dict(previous)
     patches = list(previous.get("patches", []))
@@ -89,11 +97,7 @@ def build(client, previous, release, version):
         manifest["patch"] = max(direct, key=lambda p: key(p["from_version"]))
     manifest.update(latest_version="v"+version, release_notes=release.get("body") or "",
                     published_at=release["published_at"], patches=(direct + patches)[:32])
-    reachable = {manifest["installer_version"]}
-    for patch in sorted(manifest["patches"], key=lambda p: key(p["to_version"])):
-        if patch["from_version"] in reachable:
-            reachable.add(patch["to_version"])
-    if manifest["latest_version"] not in reachable:
+    if manifest["latest_version"] not in reachable_versions(manifest["installer_version"], manifest["patches"]):
         raise ValueError("Publish a new installer before retiring the base patch")
     return manifest
 
@@ -140,10 +144,15 @@ def sync(seed=None, select=None):
                                        release_notes=available[version].get("body") or "",
                                        published_at=available[version]["published_at"])
                         history["patches"] = [p for p in baseline["patches"] if key(p["to_version"]) <= key(version)]
+                        reachable = reachable_versions(history["installer_version"], history["patches"])
+                        if history["latest_version"] not in reachable:
+                            continue
                         history.pop("patch", None)
-                        if history["patches"] and history["patches"][0]["to_version"] == history["latest_version"]:
-                            history["patch"] = history["patches"][0]
-                            versions[version] = history
+                        incoming = [p for p in history["patches"] if p["to_version"] == history["latest_version"]
+                                    and p["from_version"] in reachable]
+                        if incoming:
+                            history["patch"] = max(incoming, key=lambda p: key(p["from_version"]))
+                        versions[version] = history
                 for version in sorted(available, key=key):
                     if key(version) > key(latest) and available[version]["published_at"] > baseline["published_at"]:
                         versions[version] = build(client, versions[latest], available[version], version)
