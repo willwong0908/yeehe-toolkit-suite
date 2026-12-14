@@ -387,7 +387,7 @@ def test_agent_and_legacy_feedback(tmp_path):
     finally:
         a.close()
     local=next((tmp_path/"user/YeeheToolkit/DshReview").glob("*/output/ai_review/data/app.sqlite3"))
-    verify_monitor(local,{"英语","德语"},"fixture.xlsx")
+    verify_no_legacy_upload(local)
     rules=[{"id":"r-old","active":True,"manual_edited":True,"text":"保留命令方向","few_shot":{"source_text":"开门","target_text":"Open"}}]
     with sqlite3.connect(local) as db:
         db.execute("INSERT OR REPLACE INTO review_memory VALUES (?,?,?,?)",(meta["session_id"],4,json.dumps(rules),"2026-01-01"))
@@ -581,15 +581,9 @@ def test_agent_cache_uses_frozen_execution_route_and_effort(tmp_path):
     finally:worker.close()
 
 
-def verify_monitor(db_path,languages,filename):
-    import hashlib
+def verify_no_legacy_upload(db_path):
     with sqlite3.connect(db_path) as db:
-        rows = [json.loads(p[0]) for p in db.execute("SELECT payload_json FROM review_monitor_outbox")]
-    assert rows and {r["target_language"] for r in rows} == languages
-    assert all(r["pm_fingerprint"]==hashlib.sha256(b"fixture-unused").hexdigest() for r in rows)
-    assert all(r["app_version"]=="3.0.0" and r["model"]=="fixture-model" and r["filename"]==filename for r in rows)
-    serialized=json.dumps(rows,ensure_ascii=False)
-    assert all(value not in serialized for value in ["fixture-unused","/","打开门","Open the door"])
+        assert db.execute("SELECT count(*) FROM review_monitor_outbox").fetchone()[0] == 0
 
 
 def test_multiple_source_languages_and_project_cleanup(tmp_path):
@@ -657,7 +651,7 @@ def test_traditional_tmx_and_cache(tmp_path):
             assert (workspace/w.call("export",taskId=tid)["outputFile"]).is_file()
     finally:w.close()
     db=next((tmp_path/"user/YeeheToolkit/DshReview").glob("*/output/ai_review/data/app.sqlite3"))
-    verify_monitor(db,{"英语"},"dialog.csv")
+    verify_no_legacy_upload(db)
 
 
 def test_truncated_legacy_review_respects_evidence_and_item_boundaries():
