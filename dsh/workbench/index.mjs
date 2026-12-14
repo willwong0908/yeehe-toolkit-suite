@@ -12,6 +12,7 @@ import {installOfficePreviewRetention} from './office-preview-retention.mjs'
 import {sidebarInstalls} from './sidebar-installs.mjs'
 import {installHelp} from './help.mjs'
 import {skillToolActivation} from './skill-tools.mjs'
+import {sendFeedback} from './repair-feedback.mjs'
 import {installIncidents} from './plugin-incidents.mjs'
 import {installPluginRepair} from './plugin-repair.mjs'
 import {installProductFeedback} from './product-feedback.mjs'
@@ -37,12 +38,19 @@ export function apply(ctx) {
     scope.effect(() => () => { if (receiveSlots === receive) receiveSlots = undefined })
   })
   const traced = batchTracing(ctx)
-  installIncidents(ctx,undefined,maintenance)
+  const account=companyAccount(ctx.credentials)
+  async function postFeedback(url,options) {
+    const token=await account.read()
+    if(!token)throw Error('请先登录公司账号。')
+    return gatewayRequest(url,{...options,headers:{...options.headers,Authorization:'Bearer '+token}})
+  }
+  const submit=(report,options)=>sendFeedback(report,{...options,fetchImpl:postFeedback})
+  installIncidents(ctx,submit,maintenance)
   const registerHelp = installHelp(ctx,skillTools('yeehe-desktop-help',['yeehe_help']))
-  installProductFeedback(ctx,undefined,maintenance)
+  installProductFeedback(ctx,submit,maintenance)
   registerHelp('产品建议', '在通用对话或项目对话中直接说出希望小助手怎么改。',
     '例如「希望审校报告支持按问题类型排序」。小助手将功能名称和建议摘要提交到维护团队的反馈清单。发送前会显示飞书反馈表和实际摘要，确认后才提交，与会话审批模式无关。在对话中查看反馈记录编号。', {inGeneralChat:true})
-  ctx.inject(['sandboxPolicy','approval'],host=>installPluginRepair(host,maintenance))
+  ctx.inject(['sandboxPolicy','approval'],host=>installPluginRepair(host,maintenance,postFeedback))
   const monitor=taskMonitor(ctx)
   const activity=createActivity()
   ctx.on('dispose',activity.dispose)
@@ -54,7 +62,6 @@ export function apply(ctx) {
     const project=getProject(agent.id)
     if(project) pinProjectModel(ctx,agent,project.module)
   },{global:true})
-  const account=companyAccount(ctx.credentials)
   const auth=process.env.YEEHE_TRANSLATION_PREVIEW==='1'?async()=>({configured:true}):account.auth
   async function requireAccount() {
     if (!(await auth()).configured) throw Error('请先登录公司账号。')

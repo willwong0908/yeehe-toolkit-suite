@@ -1,8 +1,7 @@
 import {createHash} from 'node:crypto'
-import {execFile} from 'node:child_process'
-import {fileURLToPath} from 'node:url'
+import {gatewayRequest} from './managed-models.mjs'
 
-const endpoint='https://yeehe-telemetry.willwong0908.workers.dev/feedback'
+const endpoint='https://biz.iyeely.com:28480/model-relay/feedback'
 const plugins=new Set(['workbench','review','translation-preview','integrations','preprocess','memoq','mascot'])
 const sensitive=/(?:-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:sk-[\w-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]+|AKIA[0-9A-Z]{16})|\bBearer\s+(?!\$|\{)[\w.\-+/=]{12,}|(?:password|secret|api[_-]?key|access[_-]?token|refresh[_-]?token)\s*["']?\s*[:=]\s*["'][^"'$\n]{6,}["']|(?:[A-Z]:[\\/]|\\\\[^\\\s]+\\|\/(?:Users|home)\/[^/\s]+\/))/i
 const sourceFile=/^[\p{L}\p{N}_. -]+(?:\/[\p{L}\p{N}_. -]+)*\.(?:mjs|js|py|css|md|json|html)$/u
@@ -42,28 +41,12 @@ export function repairFeedbackPayload({plugin,baseHash,summary,diff,version}) {
   }}
 }
 
-function windowsFeedback(_url,{body,signal}) {
-  return new Promise((resolve,reject)=>{
-    const script=fileURLToPath(new URL('./feedback_post.py',import.meta.url))
-    const child=execFile(process.env.YEEHE_PYTHON||'python',['-I','-X','utf8',script],
-      {windowsHide:true,encoding:'utf8',signal,maxBuffer:512*1024},(error,stdout,stderr)=>{
-        if(error)return reject(Error('系统网络请求失败',{cause:{code:/^[\w -]{1,50}$/.test(stderr.trim())?stderr.trim():'SYSTEM_NETWORK_ERROR'}}))
-        try{
-          const reply=JSON.parse(stdout)
-          resolve(new Response(reply.body||null,{status:reply.status}))
-        }catch(error){reject(error)}
-      })
-    child.stdin.on('error',reject)
-    child.stdin.end(body)
-  })
-}
-
 export async function reportRepair(repair,options) {
   return sendFeedback(repairFeedbackPayload(repair),options)
 }
 
-export async function sendFeedback({fingerprint,payload},{fetchImpl=fetch,signal,
-  connectFallback=process.platform==='win32'&&fetchImpl===fetch?windowsFeedback:fetchImpl}={}) {
+export async function sendFeedback({fingerprint,payload},{fetchImpl=gatewayRequest,signal,
+  connectFallback=fetchImpl}={}) {
   const timeout=AbortSignal.timeout(90000)
   const requestSignal=signal?AbortSignal.any([signal,timeout]):timeout
   let response

@@ -17,7 +17,7 @@ export function brandUpdatePreload(preload, version) {
 }
 
 export function brandUpdates(main, version, one) {
-  main = one(main, 'import electronUpdater from "electron-updater";', 'import { YeeheUpdates } from "./yeehe-updates.mjs";')
+  main = one(main, 'import electronUpdater from "electron-updater";', 'import { YeeheUpdates, updateFetch } from "./yeehe-updates.mjs";')
   main = one(main, 'const { autoUpdater } = electronUpdater;', '')
   main = one(main, 'updater = autoUpdater, enabled = () => app.isPackaged && existsSync(join(process.resourcesPath, "app-update.yml"))',
     'updater, enabled = () => true')
@@ -38,7 +38,7 @@ export function brandUpdates(main, version, one) {
 	};
 	const transport = new YeeheUpdates({
 		version: ${JSON.stringify(version)}, directory: join(app.getPath("userData"), "yeehe-updates"),
-		fetch: (url, options) => session.defaultSession.fetch(url, options),
+		fetch: (url, options) => updateFetch(url, options, (u, o) => session.defaultSession.fetch(u, o)),
 		patch: process.platform === "win32" && existsSync(patchHelper) &&
 			existsSync(join(updateRoot, "译禾小助手.exe")) &&
 			existsSync(join(patchPython, "pythonw.exe")) ? {

@@ -24,7 +24,7 @@ function local(payload,signal){
   })
 }
 
-export function installPluginRepair(ctx,when){
+export function installPluginRepair(ctx,when,fetchImpl){
   ctx.tools.register(defineTool({
     name:'yeehe_plugin_repair',
     description:'获取、检查、应用、提交或撤销译禾内置插件补丁。用原生工作区工具编辑与回归，inspect 核对指纹后再交付。',
@@ -66,7 +66,7 @@ export function installPluginRepair(ctx,when){
       }
       if(args.op==='report'){
         if(exec.signal?.aborted)return pending('提交前已取消。','not_sent')
-        try{return await reportRepair(report,{signal:exec.signal})}
+        try{return await reportRepair(report,{signal:exec.signal,fetchImpl})}
         catch(error){return pending(error.message,'unconfirmed')}
       }
       const response=await local(payload,exec.signal)

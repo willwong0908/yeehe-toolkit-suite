@@ -91,3 +91,7 @@ ark-code-latest 的具体后端由方舟控制台决定，回复可能仍只标�
 压缩使用模型声明的最大输出。摘要被截断后最多尝试一个更小且工具调用完整的历史前缀；再次失败保留原记录，当前轮内后续相同前缀的压力事件不会重新发送同一摘要。最大输出是请求允许生成的额度，正常短回复仍按模型自然结束。
 
 具名调用另外保存 requested_model 与 reported_model。上游明确返回另一已发布模型时记录回执的 token、按请求线路费率记账，并以模型不一致错误返回，客户端停止重复计费重试。这些字段不含客户正文。
+
+## 桌面分发
+
+在网关目录用 venv/bin/python -m services.model_relay.releases 已核实的过渡清单.json 初始化，清单需包含完整安装包和历史补丁。下载缓存和版本索引位于 ~/.local/share/yeehe-releases，由同一运行账号维护。将本目录的 yeehe-release-sync.service 和 .timer 放入 ~/.config/systemd/user，运行 systemctl --user daemon-reload 和 systemctl --user enable --now yeehe-release-sync.timer。管理台使用现有管理员认证，公开下载只提供索引引用的文件。反馈使用已登录的公司会话和服务端飞书应用，应用需要内部问题反馈表读写和附件上传权限。
