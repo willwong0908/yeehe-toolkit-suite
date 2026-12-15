@@ -212,7 +212,10 @@ def create_app():
             return
         raise HTTPException(401,"需要管理凭据",headers={"WWW-Authenticate":'Basic realm="Yeehe Monitor"'})
 
+    from .distribution import install as install_distribution
     accounts = install_company_routes(app, db, credential, routing, cfg.get("model_capabilities"))
+
+    install_distribution(app, administrator, lambda req: accounts.user(credential(req)))
 
     @app.get("/admin/auto")
     async def get_auto(req:Request):

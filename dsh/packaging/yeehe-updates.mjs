@@ -1,3 +1,5 @@
+import { get } from 'node:https'
+import { readFileSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
@@ -6,7 +8,22 @@ import { join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
-export const UPDATE_FEED = 'https://yeehe-telemetry.willwong0908.workers.dev/assistant-update?patch_only=1'
+export const UPDATE_FEED = 'https://biz.iyeely.com:28480/model-relay/assistant-update?patch_only=1'
+export function updateFetch(url, options, fallback) {
+  const target = new URL(url)
+  if (target.origin !== new URL(UPDATE_FEED).origin) return fallback(url, options)
+  const ca = readFileSync(new URL('./yeehe-gateway-ca.pem', import.meta.url))
+  return new Promise((resolve, reject) => {
+    get(target, {ca, allowPartialTrustChain:true, signal:options.signal}, res => {
+      if (res.statusCode !== 200) {
+        res.resume()
+        resolve({status:res.statusCode})
+        return
+      }
+      resolve(new Response(Readable.toWeb(res), {status:200}))
+    }).on('error', reject)
+  })
+}
 const reminderDelay = 24 * 60 * 60 * 1000
 const versionPattern = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const patchFormat = 'yeehe-patch-v1'

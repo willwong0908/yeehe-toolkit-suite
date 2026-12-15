@@ -46,11 +46,6 @@ def start(req):
     # The legacy engine derives all local data paths at import time.
     storage.get_app_root = lambda: local
     os.environ["YEEHE_AI_REVIEW_DATA_ROOT"] = str(local/"output"/"ai_review")
-    if os.environ.get("YEEHE_DSH_RELEASE") == "1" and os.environ.get("YEEHE_DSH_VERSION"):
-        from term_extractor_app.ai_review import review_monitor
-        # The desktop launcher runs a private CPython, outside the previous PyInstaller runtime.
-        review_monitor.is_release_runtime = lambda: True
-        review_monitor.APP_VERSION = os.environ["YEEHE_DSH_VERSION"]
     from operations import ReviewProject
     project = ReviewProject(workspace, sid, key)
     project.lock = lock

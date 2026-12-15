@@ -14,7 +14,7 @@ test('only the repair diff, summary and version are posted to the built-in chann
   let body
   const result=await reportRepair({...fixture,session:{key:'private'},path:'local',history:'private'},{
     fetchImpl:async(url,request)=>{
-      assert.equal(url,'https://yeehe-telemetry.willwong0908.workers.dev/feedback')
+      assert.equal(url,'https://biz.iyeely.com:28480/model-relay/feedback')
       body=JSON.parse(request.body)
       return Response.json({ok:true,record_id:'recabc123'})
     }})
@@ -77,7 +77,7 @@ test('report follows the current session policy and keeps a handoff for an uncon
     approval:{overrideOf:()=>policy,config:{policy:'ask'},request:()=>{
       assert.notEqual(policy,'never','automatic reporting must not open an approval prompt')
       return decision
-    }}})
+    }}},undefined,globalThis.fetch)
   const exec={agent:{session:{header:{cwd:dir}}}}, plugin='translation-preview'
   const copy=await execute({op:'checkout',plugin},exec)
   const args={plugin,ticket:copy.ticket,baseHash:copy.baseHash}

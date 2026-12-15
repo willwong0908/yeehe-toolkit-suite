@@ -23,7 +23,6 @@
     "product-feedback.mjs",
     "interaction.mjs",
     "repair-feedback.mjs",
-    "feedback_post.py",
     "projects.mjs",
     "translation-preview.mjs",
     "client.mjs",

@@ -81,7 +81,13 @@ td button+button{margin-left:7px}
     <button aria-controls="usage" id="usage-tab" aria-pressed="true">用量与费用</button>
     <button aria-controls="models" id="models-tab" aria-pressed="false">模型管理</button>
     <button aria-controls="staff" id="staff-tab" aria-pressed="false">用户管理</button>
+    <button aria-controls="releases" id="releases-tab" aria-pressed="false">版本管理</button>
   </nav>
+  <section id="releases" hidden>
+    <div class="bar"><strong id="release-info"></strong><button id="sync-release">立即同步 GitHub</button></div>
+    <p class="note" id="release-state"></p>
+    <div class="scroll"><table><thead><tr><th>版本</th><th>发布时间</th><th>更新日志</th><th>完整安装包</th><th>操作</th></tr></thead><tbody id="release-list"></tbody></table></div>
+  </section>
   <section id="monitor" hidden><iframe title="服务器监控" id="monitor-frame"></iframe></section>
   <section id="usage">
     <p id="usage-range" class="note" aria-live="polite"></p>
@@ -389,26 +395,66 @@ function showModels(data) {
   }
   if(!data.data.length)messageRow(tbody,'还没有配置模型。');
 }
+async function publishRelease(body) {
+  if(saving)return;
+  saving=true;
+  status('正在同步版本…');
+  try {
+    await api('/admin/releases',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  } catch(error) {status(error.message,true);return;}
+  finally {saving=false;}
+  await refresh();
+}
+el('releases-tab').onclick=()=>selectView('releases');
+el('sync-release').onclick=()=>publishRelease({sync:true});
+function showReleases(data) {
+  el('release-info').textContent='当前推送 '+(data.current||'暂无版本');
+  el('release-state').textContent=(data.error?'同步失败 · '+data.error+' · ':'')+
+    (data.paused?'自动推送已暂停，选择最新版本恢复。':'每 10 分钟同步并推送正式版本。')+
+    (data.checked?' 上次成功同步 '+new Date(data.checked*1000).toLocaleString('zh-CN'):'');
+  const list=el('release-list');
+  list.replaceChildren();
+  for(const item of data.versions) {
+    const row=list.insertRow();
+    textCell(row,item.version);
+    textCell(row,new Date(item.published).toLocaleDateString('zh-CN'));
+    const details=document.createElement('details');
+    const heading=document.createElement('summary');
+    heading.textContent='查看日志';
+    details.style.cssText='white-space:pre-wrap;max-width:42em;overflow-wrap:anywhere';
+    details.append(heading,document.createTextNode(item.notes));
+    row.insertCell().append(details);
+    const link=document.createElement('a');
+    link.href=item.installer;
+    link.textContent=item.base;
+    row.insertCell().append(link);
+    if(item.version===data.current){textCell(row,'推送中');continue;}
+    const button=document.createElement('button');
+    button.textContent=data.versions.indexOf(item)>data.versions.findIndex(x=>x.version===data.current)?'回退推送':'推送';
+    button.onclick=()=>{if(confirm('切换至 '+item.version+'？已安装更高版本的客户端会保留当前版本。'))publishRelease({version:item.version});};
+    row.insertCell().append(button);
+  }
+}
 async function refresh() {
   if(saving || view==='monitor')return;
   const ticket=++generation;
   try {
-    const result=await api(view==='usage'?'/admin/usage?'+new URLSearchParams({day:dateField.value,period:periodField.value}):view==='staff'?'/admin/staff':'/admin/models');
+    const result=await api(view==='releases'?'/admin/releases':view==='usage'?'/admin/usage?'+new URLSearchParams({day:dateField.value,period:periodField.value}):view==='staff'?'/admin/staff':'/admin/models');
     if(ticket!==generation)return;
-    if(view==='usage')showUsage(result);else if(view==='staff')showStaff(result);else showModels(result);
+    if(view==='releases')showReleases(result);else if(view==='usage')showUsage(result);else if(view==='staff')showStaff(result);else showModels(result);
     authFailed=false;status('更新于 '+clock.format(new Date())+' · 每 30 秒刷新');
   } catch(error) {if(ticket===generation)status('刷新失败。'+error.message,true);}
 }
 function selectView(name) {
   view=name;
   generation++;
-  for(const id of ['monitor','usage','models','staff']) {
+  for(const id of ['monitor','usage','models','staff','releases']) {
     el(id).hidden=id!==name;
     el(id+'-tab').setAttribute('aria-pressed',String(id===name));
   }
   el('date-label').hidden=name!=='usage';
   el('model-status').hidden=name==='monitor';
-  el('view-title').textContent={usage:'用量与费用',models:'模型管理',staff:'用户管理',monitor:'服务器监控'}[name];
+  el('view-title').textContent={usage:'用量与费用',models:'模型管理',staff:'用户管理',monitor:'服务器监控',releases:'版本管理'}[name];
   const frame=el('monitor-frame');
   if(name==='monitor'){if(!frame.hasAttribute('src'))frame.src='/index.html';return;}
   if(frame.hasAttribute('src'))frame.removeAttribute('src');
