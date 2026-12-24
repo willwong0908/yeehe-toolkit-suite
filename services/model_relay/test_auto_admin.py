@@ -293,6 +293,27 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
             admin.write(uid,None,delete=True,revoke_model=True)
             self.assertEqual(admin.listing()["users"],[])
 
+    def test_staff_model_listing_preserves_account_directory_on_bad_response(self):
+        from .staff_models import account, listing
+        person = {"id":"a"*64,"name":"Fixture","advanced":False}
+        key = account("fixture-uid")
+        for response in [
+            {"people":[]}, {"links":{},"people":None},
+            {"links":{key:person["id"]},"people":[{"id":person["id"]}]},
+            {"links":{key:person["id"],"other":person["id"]},"people":[person]},
+            {"links":{},"people":[person,person]},
+        ]:
+            with self.subTest(response=response), patch("services.model_relay.staff_models.request",return_value=response):
+                result=listing({"users":[{"uid":"fixture-uid"}],"pending":1})
+                self.assertEqual(result["users"],[{"uid":"fixture-uid"}])
+                self.assertEqual(result["pending"],1)
+                self.assertIn("model_error",result)
+        with patch("services.model_relay.staff_models.request",return_value={"links":{key:person["id"]},"people":[person]}):
+            result=listing({"users":[{"uid":"fixture-uid"}],"pending":0})
+            self.assertEqual(result["users"][0]["person"],person)
+            self.assertEqual(result["available_people"],[])
+            self.assertNotIn("model_error",result)
+
     async def test_staff_reveal_rejects_unmanaged_account(self):
         accounts=Accounts(self.ledger)
         accounts.configure("legacy-fixture","fixture-password",name="Fixture",uid="legacy-fixture-id")
