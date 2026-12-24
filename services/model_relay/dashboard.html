@@ -110,7 +110,8 @@ td button+button{margin-left:7px}
   </section>
   <section id="staff" hidden>
     <article><div class="bar"><h2>MT 专用账号</h2><div class="feedback"><input type="search" placeholder="搜索姓名或账号" aria-label="搜索姓名或账号" id="staff-search"><a id="staff-sheet" target="_blank" rel="noreferrer" hidden>打开飞书账号表</a><button id="staff-new" class="reload primary">新增账号</button></div></div>
-    <div class="scroll"><table><thead><tr><th>姓名</th><th>登录账号</th><th>飞书同步</th><th>操作</th></tr></thead><tbody id="staff-body"></tbody></table></div>
+    <div class="scroll"><table><thead><tr><th>姓名</th><th>登录账号</th><th>账号等级 · Hermes</th><th>飞书同步</th><th>操作</th></tr></thead><tbody id="staff-body"></tbody></table></div>
+    <small id="tier-status" role="status"></small>
     <small id="sync-count" role="status"></small></article>
   </section>
   <section id="models" hidden>
@@ -138,6 +139,8 @@ td button+button{margin-left:7px}
 <dialog id="staff-dialog" aria-labelledby="staff-heading"><form id="staff-form">
   <h2 id="staff-heading">新增账号</h2>
   <div class="fields"><label>姓名<input id="staff-name" required maxlength="100"></label><label>登录账号<input id="staff-login" required maxlength="100"></label></div>
+  <div class="fields"><label>飞书成员<select id="staff-person"></select></label><label>账号等级<select id="staff-tier"><option value="ordinary">普通 · Ark Auto</option><option value="advanced">高级 · Astra</option></select></label></div>
+  <p><small id="tier-hint"></small></p>
   <label>密码 <input id="staff-password" type="password" autocomplete="new-password" minlength="10" maxlength="256"></label>
   <p><small id="password-hint"></small></p><p class="error" role="alert" id="staff-error"></p>
   <div class="actions"><button type="button" class="reload" data-dismiss>取消</button><button type="submit" class="reload primary">保存</button></div>
@@ -356,18 +359,55 @@ handleForm('route-form',async()=>{
   }
   await api('/admin/auto',{...jsonPost(data),method:'PUT'});
 });
+let formPeople=[], personChosen=false;
+function setupModel(user){
+  const member=el('staff-person'),tier=el('staff-tier');
+  formPeople=user?.person?[user.person]:[...(staffList?.available_people||[])].sort((a,b)=>a.name.localeCompare(b.name,'zh'));
+  member.replaceChildren(new Option(user?.inactive?'飞书成员未激活':'未关联',''));
+  for(const p of formPeople){
+    const duplicate=formPeople.some(x=>x!==p&&x.name===p.name);
+    member.add(new Option(p.name+(duplicate?' · '+p.id.slice(0,8):''),p.id));
+  }
+  member.disabled=!!(user?.person||user?.inactive||staffList?.model_error);
+  tier.disabled=!!(user?.inactive||staffList?.model_error);
+  delete tier.dataset.chosen;
+  tier.onchange=()=>{tier.dataset.chosen='1'};
+  personChosen=!!user;
+  member.value=user?.person?.id||'';
+  member.onchange=()=>{
+    personChosen=true;
+    const chosen=formPeople.find(p=>p.id===member.value);
+    if(!tier.dataset.chosen)tier.value=chosen?.advanced?'advanced':'ordinary';
+  };
+  tier.value=user?.person?.advanced?'advanced':'ordinary';
+  el('tier-hint').textContent=staffList?.model_error||'高级账号的飞书主对话使用 Astra。切换后下一条消息生效，memoQ 权限不变。';
+}
 function editStaff(user){
+  setupModel(user);
   editingStaff=user;el('staff-name').value=user?.name||'';el('staff-login').value=user?.login||'';
   el('staff-password').value='';el('staff-heading').textContent=user?'编辑账号':'新增账号';
   el('password-hint').textContent=user?'留空保留密码。修改后该账号需重新登录。':'留空自动生成随机密码，保存后同步至飞书账号表。';
   openForm('staff-dialog');
 }
 el('staff-new').onclick=()=>editStaff(null);
-el('staff-name').oninput=()=>{if(!editingStaff&&!el('staff-login').dataset.manual)el('staff-login').value=el('staff-name').value};
+el('staff-name').oninput=()=>{
+  if(!editingStaff&&!el('staff-login').dataset.manual)el('staff-login').value=el('staff-name').value;
+  if(!personChosen){
+    const found=formPeople.filter(p=>p.name===el('staff-name').value.trim());
+    const p=found.length===1?found[0]:null;
+    el('staff-person').value=p?.id||'';
+    if(!el('staff-tier').dataset.chosen)el('staff-tier').value=p?.advanced?'advanced':'ordinary';
+  }
+};
 el('staff-login').oninput=()=>{el('staff-login').dataset.manual='1'};
 el('staff-dialog').addEventListener('close',()=>delete el('staff-login').dataset.manual);
 handleForm('staff-form',async()=>{
   const body={login:el('staff-login').value,name:el('staff-name').value};
+  const person=formPeople.find(p=>p.id===el('staff-person').value);
+  const advanced=el('staff-tier').value==='advanced';
+  if(advanced&&!person)throw Error('请选择对应的飞书成员。');
+  if(person&&(!editingStaff?.person||person.advanced!==advanced))
+    body.model_choice={person:person.id,advanced,previous:person.advanced};
   if(el('staff-password').value)body.password=el('staff-password').value;
   await api('/admin/staff'+(editingStaff?'/'+encodeURIComponent(editingStaff.uid):''),
             {...jsonPost(body),method:editingStaff?'PUT':'POST'});
@@ -407,13 +447,42 @@ el('password-copy').onclick=async()=>{
   }catch{if(version===revealVersion)el('password-status').textContent='请选中密码手动复制。'}
 };
 el('staff-search').oninput=()=>{if(staffList)showStaff(staffList)};
+function modelCell(row,user){
+  const cell=row.insertCell(), person=user.person;
+  if(!person){
+    if(staffList.model_error||user.inactive){cell.textContent=user.inactive?'成员未激活':'暂不可用';return}
+    const link=document.createElement('button');
+    link.className='reload';link.textContent='关联飞书成员';link.onclick=()=>editStaff(user);cell.append(link);return;
+  }
+  const select=el('staff-tier').cloneNode(true);
+  select.removeAttribute('id');select.disabled=saving;
+  select.setAttribute('aria-label',user.name+'的账号等级');select.title='飞书 · '+person.name;
+  select.value=person.advanced?'advanced':'ordinary';
+  select.onchange=async()=>{
+    const advanced=select.value==='advanced';
+    const msg=el('tier-status');
+    saving=true;++generation;select.disabled=true;
+    msg.textContent='正在更新 '+user.name+' 的模型…';
+    try{
+      const response=await api('/admin/staff/'+encodeURIComponent(user.uid)+'/model',
+        {...jsonPost({person:person.id,advanced,previous:person.advanced}),method:'PUT'});
+      person.advanced=response.advanced;
+      msg.textContent=user.name+' · 下一条飞书消息使用 '+(person.advanced?'Astra':'Ark Auto');
+    }catch(error){msg.textContent=error.message}
+    finally{
+      saving=false;select.disabled=false;select.value=person.advanced?'advanced':'ordinary';
+      if(view==='staff')await refresh();
+    }
+  };
+  cell.append(select);
+}
 function showStaff(data){
   staffList=data;
   const search=el('staff-search').value.trim().toLowerCase();
   const body=el('staff-body');body.replaceChildren();
   for(const user of data.users){
     if(search&&![user.name,user.login].some(v=>v.toLowerCase().includes(search)))continue;
-    const row=body.insertRow();textCell(row,user.name);textCell(row,user.login);textCell(row,user.sync);
+    const row=body.insertRow();textCell(row,user.name);textCell(row,user.login);modelCell(row,user);textCell(row,user.sync);
     const edit=document.createElement('button'),remove=document.createElement('button');edit.textContent='编辑';remove.textContent='删除';
     edit.className='reload';remove.className='reload danger';edit.onclick=()=>editStaff(user);
     remove.onclick=()=>{deletingStaff=user;el('delete-note').textContent='删除「'+user.name+'」后，现有登录立即失效，飞书账号表中的对应记录也将移除。';openForm('delete-dialog')};
@@ -422,7 +491,7 @@ function showStaff(data){
     row.insertCell().append(reveal,edit,remove);
   }
   if(!body.rows.length)messageRow(body,search?'没有匹配的账号':'暂无 MT 专用账号');
-  el('sync-count').textContent=data.pending?data.pending+' 项变更等待飞书同步':'';
+  el('sync-count').textContent=data.model_error||(data.pending?data.pending+' 项变更等待飞书同步':'');
   const link=el('staff-sheet');link.hidden=!data.sheet_url;if(data.sheet_url)link.href=data.sheet_url;
 }
 function showModels(data) {
