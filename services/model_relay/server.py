@@ -230,9 +230,15 @@ def create_app():
     @app.get("/admin/staff")
     async def staff_list(req:Request):
         await administrator(req)
-        result = directory.listing()
+        from .staff_models import listing
+        result = await asyncio.to_thread(listing, directory.listing())
         result["sheet_url"] = sheet.url()
         return result
+
+    @app.put("/admin/staff/{uid}/model")
+    async def staff_model(uid:str,req:Request):
+        await administrator(req)
+        return await asyncio.to_thread(directory.model,uid,await req.json())
 
     @app.post("/admin/staff/{uid}/password")
     async def staff_password(uid:str,req:Request):
@@ -254,7 +260,7 @@ def create_app():
     @app.delete("/admin/staff/{uid}")
     async def staff_delete(uid:str,req:Request):
         await administrator(req)
-        return directory.write(uid,None,delete=True)
+        return await asyncio.to_thread(directory.write,uid,None,delete=True,revoke_model=True)
 
 
     def user(req):

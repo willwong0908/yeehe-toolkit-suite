@@ -69,7 +69,15 @@ class StaffAdmin:
         logging.getLogger("uvicorn.error").info("MT admin password viewed uid=%r",uid)
         return {"login":login,"password":password}
 
-    def write(self, uid, body, *, delete=False, import_id=None):
+    def model(self, uid, choice):
+        from .staff_models import set_model
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM staff_accounts WHERE uid=? AND enabled=1",(uid,)).fetchone():
+                raise HTTPException(404,"账号不存在或已停用")
+            return set_model(uid, choice)
+
+    def write(self, uid, body, *, delete=False, import_id=None, revoke_model=False):
         if not delete:
             if not isinstance(body, dict):
                 raise HTTPException(400,"账号格式无效")
@@ -123,6 +131,12 @@ class StaffAdmin:
                         payload["登录密码"] = value
                 db.execute("INSERT OR REPLACE INTO staff_sync(uid,revision,payload) VALUES(?,?,?)",
                            (uid,str(uuid.uuid4()),self.cipher.encrypt(json.dumps(payload).encode())))
+                if delete and revoke_model:
+                    from .staff_models import remove
+                    remove(uid)
+                elif not delete and "model_choice" in body:
+                    from .staff_models import set_model
+                    set_model(uid, body["model_choice"])
             return {"uid":uid, "sync":"queued"}
         except sqlite3.IntegrityError as e:
             raise HTTPException(409,"账号或人员映射已存在") from e

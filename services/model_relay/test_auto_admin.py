@@ -262,6 +262,37 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
         admin.write(uid,{},delete=True)
         await denied(404)
 
+    def test_model_only_does_not_reset_login_or_password(self):
+        accounts=Accounts(self.ledger)
+        admin=StaffAdmin(self.ledger,"test-master",{})
+        body={"name":"人员","login":"member","password":"test-password"}
+        choice=dict(person="a"*64,previous=False,advanced=True)
+        with patch("services.model_relay.staff_models.request",return_value={"advanced":True}) as call:
+            uid=admin.write(None,{**body,"model_choice":choice})["uid"]
+            call.assert_called_once()
+            token=accounts.login("member",body["password"])["access_token"]
+            with admin.db() as db:
+                db.execute("DELETE FROM staff_sync")
+            admin.model(uid,choice)
+            self.assertIsNotNone(accounts.user(token))
+            self.assertEqual(admin.listing()["pending"],0)
+            with self.assertRaises(HTTPException):
+                admin.model(uid,{**choice,"advanced":"false"})
+            with self.assertRaises(HTTPException):
+                admin.model("missing",choice)
+            self.assertEqual(call.call_count,2)
+            call.side_effect=HTTPException(409,"unavailable")
+            with self.assertRaises(HTTPException):
+                admin.write(uid,None,delete=True,revoke_model=True)
+            self.assertIsNotNone(accounts.user(token))
+            with self.assertRaises(HTTPException):
+                admin.write(None,{**body,"name":"new","login":"other","model_choice":choice})
+            self.assertEqual(len(admin.listing()["users"]),1)
+            call.side_effect=None
+            call.return_value={"deleted":True}
+            admin.write(uid,None,delete=True,revoke_model=True)
+            self.assertEqual(admin.listing()["users"],[])
+
     async def test_staff_reveal_rejects_unmanaged_account(self):
         accounts=Accounts(self.ledger)
         accounts.configure("legacy-fixture","fixture-password",name="Fixture",uid="legacy-fixture-id")
