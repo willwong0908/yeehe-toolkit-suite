@@ -17,7 +17,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from .ledger import Ledger, price, today, try_auto_trace
 from .capabilities import capacity, fit_output
 from .catalog import Catalog, DEFAULT_BASE
@@ -233,6 +233,12 @@ def create_app():
         result = directory.listing()
         result["sheet_url"] = sheet.url()
         return result
+
+    @app.post("/admin/staff/{uid}/password")
+    async def staff_password(uid:str,req:Request):
+        await administrator(req)
+        result = await directory.reveal(app.state.http, sheet, uid)
+        return JSONResponse(result, headers={"Cache-Control":"private, no-store", "Pragma":"no-cache"})
 
     @app.post("/admin/staff")
     async def staff_create(req:Request):

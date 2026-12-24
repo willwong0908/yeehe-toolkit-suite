@@ -1,5 +1,7 @@
 """Company account administration and transactional Feishu sync queue."""
+import asyncio
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -37,6 +39,35 @@ class StaffAdmin:
                 WHERE a.enabled=1 ORDER BY a.name""").fetchall()
             pending = db.execute("SELECT count(*) FROM staff_sync").fetchone()[0]
         return {"users":[dict(u) for u in users], "pending":pending}
+
+    def _current(self, uid):
+        with self.db() as db:
+            row = db.execute("""SELECT a.login,a.salt,a.hash,
+                                EXISTS(SELECT 1 FROM staff_managed m WHERE m.uid=a.uid),
+                                EXISTS(SELECT 1 FROM staff_sync q WHERE q.uid=a.uid)
+                                FROM staff_accounts a
+                                WHERE a.uid=? AND a.enabled=1""",(uid,)).fetchone()
+            if not row:
+                raise HTTPException(404,"账号不存在或已停用")
+            if not row[3] or row[4]:
+                raise HTTPException(409,"账号尚未同步完成，请稍后重试。")
+            return tuple(row[:3])
+
+    async def reveal(self, client, sheet, uid):
+        # Only return a verified current copy from the restricted account sheet.
+        # Neither an old sheet value nor pending sync payload is authoritative.
+        login, salt, expected = self._current(uid)
+        try:
+            password = await asyncio.wait_for(sheet.password(client,uid,login), 18)
+        except Exception:
+            raise HTTPException(503,"无法核对私有账号表，请检查飞书同步及账号表权限。") from None
+        if (not isinstance(password,str) or not 10<=len(password)<=256
+                or not secrets.compare_digest(await asyncio.to_thread(password_digest,password,salt),expected)):
+            raise HTTPException(409,"账号表中没有可核实的当前密码。可在编辑中重设密码。")
+        if self._current(uid) != (login,salt,expected):
+            raise HTTPException(409,"账号已发生变更，请刷新后重试。")
+        logging.getLogger("uvicorn.error").info("MT admin password viewed uid=%r",uid)
+        return {"login":login,"password":password}
 
     def write(self, uid, body, *, delete=False, import_id=None):
         if not delete:

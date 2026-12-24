@@ -70,6 +70,9 @@ dialog h3{margin:14px 0 0}dialog .fields{margin:12px 0}dialog textarea{width:100
 .primary:hover:enabled{background:color-mix(in srgb,var(--button) 88%,var(--ink))}
 .danger{color:var(--error)}#staff-sheet{color:var(--link)}
 td button+button{margin-left:7px}
+#staff-body td:last-child{white-space:nowrap}
+#password-value{display:block;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;background:var(--input);border:1px solid var(--edge);border-radius:8px;user-select:all;font:16px/1.5 monospace}
+#password-value:empty{display:none}
   </style>
 </head>
 <body>
@@ -106,7 +109,7 @@ td button+button{margin-left:7px}
     </article>
   </section>
   <section id="staff" hidden>
-    <article><div class="bar"><h2>公司账号</h2><div class="feedback"><a id="staff-sheet" target="_blank" rel="noreferrer" hidden>打开飞书账号表</a><button id="staff-new" class="reload primary">新增账号</button></div></div>
+    <article><div class="bar"><h2>MT 专用账号</h2><div class="feedback"><input type="search" placeholder="搜索姓名或账号" aria-label="搜索姓名或账号" id="staff-search"><a id="staff-sheet" target="_blank" rel="noreferrer" hidden>打开飞书账号表</a><button id="staff-new" class="reload primary">新增账号</button></div></div>
     <div class="scroll"><table><thead><tr><th>姓名</th><th>登录账号</th><th>飞书同步</th><th>操作</th></tr></thead><tbody id="staff-body"></tbody></table></div>
     <small id="sync-count" role="status"></small></article>
   </section>
@@ -126,6 +129,12 @@ td button+button{margin-left:7px}
   </section>
   <div class="feedback" id="model-status"><span class="stamp" role="status" id="status">正在读取…</span><button class="reload" id="reload">刷新</button></div>
 </main>
+<dialog id="password-dialog" aria-labelledby="password-heading">
+  <h2 id="password-heading">查看密码</h2>
+  <p id="password-user"></p><code id="password-value"></code>
+  <small id="password-status" role="status"></small><p class="error" role="alert"></p>
+  <div class="actions"><button type="button" class="reload" data-dismiss>关闭</button><button type="button" class="reload primary" id="password-copy" disabled>复制密码</button></div>
+</dialog>
 <dialog id="staff-dialog" aria-labelledby="staff-heading"><form id="staff-form">
   <h2 id="staff-heading">新增账号</h2>
   <div class="fields"><label>姓名<input id="staff-name" required maxlength="100"></label><label>登录账号<input id="staff-login" required maxlength="100"></label></div>
@@ -364,16 +373,55 @@ handleForm('staff-form',async()=>{
             {...jsonPost(body),method:editingStaff?'PUT':'POST'});
 });
 handleForm('delete-form',async()=>api('/admin/staff/'+encodeURIComponent(deletingStaff.uid),{...jsonPost({}),method:'DELETE'}));
+let staffList, revealVersion=0, hidePassword;
+const passwordDialog=el('password-dialog'), passwordValue=el('password-value');
+function clearPassword(){
+  ++revealVersion;clearTimeout(hidePassword);
+  passwordValue.textContent='';el('password-copy').disabled=true;el('password-status').textContent='';
+}
+passwordDialog.addEventListener('close',clearPassword);
+function hideSecret(){if(passwordDialog.open){clearPassword();passwordDialog.close()}}
+window.addEventListener('pagehide',hideSecret);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)hideSecret()});
+async function showPassword(user){
+  clearPassword();
+  const version=revealVersion;
+  el('password-user').textContent=user.name===user.login?user.name:user.name+' · '+user.login;
+  el('password-status').textContent='正在核对账号…';openForm('password-dialog');
+  try{
+    const result=await api('/admin/staff/'+encodeURIComponent(user.uid)+'/password',jsonPost({}));
+    if(version!==revealVersion||!passwordDialog.open)return;
+    if(result.login!==user.login||!result.password)throw Error('账号已变更，请刷新列表。');
+    passwordValue.textContent=result.password;el('password-copy').disabled=false;
+    el('password-status').textContent='30 秒后自动关闭';
+    hidePassword=setTimeout(hideSecret,30000);
+  }catch(error){
+    if(version!==revealVersion||!passwordDialog.open)return;
+    el('password-status').textContent='';passwordDialog.querySelector('[role=alert]').textContent=error.message;
+  }
+}
+el('password-copy').onclick=async()=>{
+  const version=revealVersion;
+  try{await navigator.clipboard.writeText(passwordValue.textContent);
+    if(version===revealVersion)el('password-status').textContent='已复制到剪贴板。';
+  }catch{if(version===revealVersion)el('password-status').textContent='请选中密码手动复制。'}
+};
+el('staff-search').oninput=()=>{if(staffList)showStaff(staffList)};
 function showStaff(data){
+  staffList=data;
+  const search=el('staff-search').value.trim().toLowerCase();
   const body=el('staff-body');body.replaceChildren();
   for(const user of data.users){
+    if(search&&![user.name,user.login].some(v=>v.toLowerCase().includes(search)))continue;
     const row=body.insertRow();textCell(row,user.name);textCell(row,user.login);textCell(row,user.sync);
     const edit=document.createElement('button'),remove=document.createElement('button');edit.textContent='编辑';remove.textContent='删除';
     edit.className='reload';remove.className='reload danger';edit.onclick=()=>editStaff(user);
     remove.onclick=()=>{deletingStaff=user;el('delete-note').textContent='删除「'+user.name+'」后，现有登录立即失效，飞书账号表中的对应记录也将移除。';openForm('delete-dialog')};
-    row.insertCell().append(edit,remove);
+    const reveal=document.createElement('button');reveal.className='reload';reveal.textContent='查看密码';
+    reveal.onclick=()=>showPassword(user);edit.textContent='编辑 / 改密';
+    row.insertCell().append(reveal,edit,remove);
   }
-  if(!body.rows.length)messageRow(body,'暂无公司账号');
+  if(!body.rows.length)messageRow(body,search?'没有匹配的账号':'暂无 MT 专用账号');
   el('sync-count').textContent=data.pending?data.pending+' 项变更等待飞书同步':'';
   const link=el('staff-sheet');link.hidden=!data.sheet_url;if(data.sheet_url)link.href=data.sheet_url;
 }
@@ -481,6 +529,6 @@ function poll() {
   refresh();
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
-setInterval(poll,30000);refresh();
+setInterval(poll,30000);if(location.hash==='#staff')selectView('staff');else refresh();
 </script>
 </body></html>
