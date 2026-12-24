@@ -42,13 +42,16 @@ class StaffAdmin:
 
     def _current(self, uid):
         with self.db() as db:
-            row = db.execute("""SELECT login,salt,hash FROM staff_accounts
-                                WHERE uid=? AND enabled=1""",(uid,)).fetchone()
+            row = db.execute("""SELECT a.login,a.salt,a.hash,
+                                EXISTS(SELECT 1 FROM staff_managed m WHERE m.uid=a.uid),
+                                EXISTS(SELECT 1 FROM staff_sync q WHERE q.uid=a.uid)
+                                FROM staff_accounts a
+                                WHERE a.uid=? AND a.enabled=1""",(uid,)).fetchone()
             if not row:
                 raise HTTPException(404,"账号不存在或已停用")
-            if db.execute("SELECT 1 FROM staff_sync WHERE uid=?", (uid,)).fetchone():
+            if not row[3] or row[4]:
                 raise HTTPException(409,"账号尚未同步完成，请稍后重试。")
-            return tuple(row)
+            return tuple(row[:3])
 
     async def reveal(self, client, sheet, uid):
         # Only return a verified current copy from the restricted account sheet.

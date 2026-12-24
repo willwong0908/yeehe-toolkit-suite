@@ -262,6 +262,18 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
         admin.write(uid,{},delete=True)
         await denied(404)
 
+    async def test_staff_reveal_rejects_unmanaged_account(self):
+        accounts=Accounts(self.ledger)
+        accounts.configure("legacy-fixture","fixture-password",name="Fixture",uid="legacy-fixture-id")
+        admin=StaffAdmin(self.ledger,"test-master",{})
+        sheet=AsyncMock()
+        sheet.password.return_value="fixture-password"
+        with self.assertRaises(HTTPException) as caught:
+            await admin.reveal(None,sheet,"legacy-fixture-id")
+        self.assertEqual(caught.exception.status_code,409)
+        sheet.password.assert_not_awaited()
+        self.assertEqual(admin.listing()["users"][0]["sync"],"未同步")
+
     async def test_sheet_checks_identity_and_private_access(self):
         sheet=StaffSheet(None,{})
         fields={"人员 ID":"u","账号":[{"text":"aa"}],"登录密码":[{"text":"part1"},{"text":"part2"}]}
