@@ -19,7 +19,7 @@ class StaffSheet:
         cfg = json.loads(self.path.read_text())
         return cfg["url"].split("?")[0]+"?table="+cfg["table_id"]
 
-    async def write(self, http, uid, revision, payload):
+    async def _record(self, http, uid, *, include_password=False):
         if not self.path:
             raise SheetError("未配置账号表")
         cfg = json.loads(self.path.read_text())
@@ -48,11 +48,29 @@ class StaffSheet:
             raise SheetError("账号表权限发生变化")
 
         records = f"/bitable/v1/apps/{base}/tables/{table}/records"
-        result = await api("POST",records+"/search",json={"field_names":["人员 ID"],"filter":{
+        fields = ["人员 ID","账号","登录密码"] if include_password else ["人员 ID"]
+        result = await api("POST",records+"/search",json={"field_names":fields,"filter":{
             "conjunction":"and","conditions":[{"field_name":"人员 ID","operator":"is","value":[uid]}]}})
         found = result.get("items",[])
         if len(found)>1 or result.get("has_more"):
             raise SheetError("人员 ID 重复")
+        return api, records, found
+
+    async def password(self, http, uid, login):
+        _, _, found = await self._record(http, uid, include_password=True)
+        if not found:
+            return None
+        def text(key):
+            value = found[0]["fields"].get(key)
+            if isinstance(value, list):
+                return "".join(part["text"] for part in value)
+            return value
+        if text("人员 ID") != uid or text("账号") != login:
+            raise SheetError("账号信息不一致")
+        return text("登录密码")
+
+    async def write(self, http, uid, revision, payload):
+        api, records, found = await self._record(http, uid)
         if payload.get("delete"):
             if found:
                 await api("DELETE",records+"/"+found[0]["record_id"])

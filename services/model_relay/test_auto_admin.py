@@ -14,6 +14,7 @@ from .auto_call import AutoResponse, forward_auto
 from .auto_routing import DEFAULTS, HOLIDAYS, Routing, period
 from .ledger import BEIJING, Ledger
 from .staff_admin import StaffAdmin
+from .staff_sheet import StaffSheet, SheetError
 
 
 class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
@@ -229,6 +230,61 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("offpeak",cfg)
         self.assertEqual(period(datetime(2026,12,7,10,tzinfo=BEIJING), self.routing.settings()["holidays"]), "peak")
         self.assertEqual(self.routing.key("ark"),"fixture-ark")
+
+    async def test_staff_reveal_current_value_only(self):
+        Accounts(self.ledger)
+        admin=StaffAdmin(self.ledger,"test-master",{})
+        user={"name":"测试","login":"tester","password":"fixture-password"}
+        uid=admin.write(None,user)["uid"]
+        sheet=AsyncMock()
+        async def denied(status):
+            with self.assertRaises(HTTPException) as caught:
+                await admin.reveal(None,sheet,uid)
+            self.assertEqual(caught.exception.status_code,status)
+            self.assertNotIn(user["password"],caught.exception.detail)
+        await denied(409)
+        sheet.password.assert_not_awaited()
+        await admin.sync_one(None,sheet)
+        sheet.password.return_value=user["password"]
+        result=await admin.reveal(None,sheet,uid)
+        self.assertEqual(result,{"login":"tester","password":user["password"]})
+        self.assertNotIn(user["password"],json.dumps(admin.listing()))
+        sheet.password.return_value="outdated-password"
+        await denied(409)
+        sheet.password.side_effect=SheetError(user["password"])
+        await denied(503)
+        async def rotate(*args):
+            admin.write(uid,{**user,"password":"replacement-test"})
+            await admin.sync_one(None,sheet)
+            return user["password"]
+        sheet.password.side_effect=rotate
+        await denied(409)
+        admin.write(uid,{},delete=True)
+        await denied(404)
+
+    async def test_sheet_checks_identity_and_private_access(self):
+        sheet=StaffSheet(None,{})
+        fields={"人员 ID":"u","账号":[{"text":"aa"}],"登录密码":[{"text":"part1"},{"text":"part2"}]}
+        with patch.object(sheet,"_record",return_value=(None,None,[{"fields":fields}])):
+            self.assertEqual(await sheet.password(None,"u","aa"),"part1part2")
+            for uid,login in [("other","aa"),("u","other")]:
+                with self.assertRaises(SheetError):
+                    await sheet.password(None,uid,login)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg=Path(tmp)/"sheet.json"
+            cfg.write_text(json.dumps(dict(app_token="a",table_id="t",allowed_members=["owner"])))
+            sheet=StaffSheet(cfg,dict(FEISHU_APP_ID="id",FEISHU_APP_SECRET="fixture"))
+            http=AsyncMock()
+            http.post.return_value=httpx.Response(200,json={"tenant_access_token":"fixture"})
+            def response(data):
+                return httpx.Response(200,request=httpx.Request("GET","https://example.invalid"),
+                                      json={"code":0,"data":data})
+            for member,sharing in [("other","closed"),("owner","anyone")]:
+                http.request.side_effect=[
+                    response({"permission_public":{"link_share_entity":sharing,"external_access_entity":"closed"}}),
+                    response({"items":[{"member_id":member}]})]
+                with self.assertRaises(SheetError):
+                    await sheet.password(http,"u","aa")
 
     async def test_staff_rename_reset_sync_and_delete(self):
         accounts=Accounts(self.ledger)
