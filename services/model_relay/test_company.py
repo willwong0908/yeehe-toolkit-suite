@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sqlite3
 import tempfile
@@ -16,10 +17,79 @@ from .auto_call import forward_auto
 from .auto_routing import DEFAULTS, PROVIDERS, Routing
 ARK_CHAT = PROVIDERS["ark"][1]+"/chat/completions"
 from .ledger import Ledger, today
-from .server import credential
+from .server import create_app, credential
 
 
 class CompanyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_password_reset_during_upload_prevents_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                "HOME":tmp, "USERPROFILE":tmp, "RELAY_HMAC_SECRET":"h"*32, "RELAY_ADMIN_TOKEN":"t"*32,
+                "RELAY_DB":str(Path(tmp)/"db"), "FEISHU_APP_ID":"test", "FEISHU_APP_SECRET":"test",
+                "FEISHU_OWNER_OPEN_ID":"ou_test", "YEEHE_ARK_TEAM_KEY":"test",
+                "YEEHE_DEEPSEEK_TEAM_KEY":"test"}, clear=True), patch(
+                    __package__+".server.settings", return_value={"users":{}, "rates":{}}):
+            app = create_app()
+            ledger = Ledger(os.environ["RELAY_DB"])
+            accounts = Accounts(ledger)
+            seen = []
+
+            def provider(request):
+                seen.append(request.url)
+                return httpx.Response(429)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as upstream, httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://desktop") as desktop:
+                app.state.http = upstream
+                for model, prefix in (("auto","/agent"),("deepseek","")):
+                    with self.subTest(model=model):
+                        accounts.configure("tester", "fixture-password")
+                        token = accounts.login("tester", "fixture-password")["access_token"]
+
+                        async def body():
+                            accounts.configure("tester", "changed-password")
+                            yield json.dumps({"model":model,"purpose":"translation",
+                                "messages":[{"role":"user","content":"test"}]}).encode()
+
+                        res = await desktop.post(prefix+"/v1/chat/completions", content=body(),
+                            headers={"Authorization":"Bearer "+token})
+                        self.assertEqual(res.status_code, 401)
+                        self.assertEqual(seen, [])
+            with ledger.db() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM calls").fetchone()[0], 0)
+
+    async def test_revoked_session_does_not_start_backup_provider(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as tmp:
+                app, ledger = FastAPI(), Ledger(Path(tmp) / "relay.db")
+                routing = Routing(ledger, "test")
+                routing.save({**DEFAULTS, "keys": {"ark":"fixture-ark", "deepseek":"fixture-backup"}})
+                accounts = install_company_routes(app, ledger, credential, routing)
+                accounts.configure("tester", "fixture-password")
+                token = accounts.login("tester", "fixture-password")["access_token"]
+                seen = []
+
+                def provider(request):
+                    seen.append(str(request.url))
+                    accounts.configure("tester")
+                    if stream:
+                        return httpx.Response(200, headers={"content-type":"text/event-stream"},
+                            content=b'data: {"error":{"code":"ServerOverloaded"}}\n\n')
+                    return httpx.Response(429)
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as upstream, httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://desktop") as desktop:
+                    app.state.http = upstream
+                    res = await desktop.post("/agent/v1/chat/completions",
+                        headers={"Authorization":"Bearer "+token,
+                                 "X-Yeehe-Batch":f"review/{'a'*32}/1/{'b'*32}/{'c'*32}"},
+                        json={"model":"auto", "messages":[{"role":"user","content":"test"}], "stream":stream})
+                self.assertEqual(res.status_code, 401)
+                self.assertEqual(seen, [ARK_CHAT])
+                with ledger.db() as db:
+                    self.assertEqual([r[0] for r in db.execute("SELECT state FROM calls")], ["rejected"])
+                    self.assertEqual([r[0] for r in db.execute(
+                        "SELECT provider FROM auto_batch_attempts WHERE finished_at IS NOT NULL")], ["ark"])
+
     async def test_short_reply_finishes_while_title_is_still_running(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = FastAPI()

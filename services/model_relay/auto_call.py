@@ -84,10 +84,18 @@ def unavailable(status, error):
     )
 
 
-async def forward_auto(body, account, client, ledger, routing, stopped=None, trace=None):
+async def forward_auto(body, account, client, ledger, routing, stopped=None, trace=None, *, reauthorize=None):
     settings = routing.settings()
+
+    async def attempt(provider):
+        # Recheck before opening a new attempt. Never interrupt receipt handling
+        # for a provider that has already received the request.
+        if reauthorize is not None:
+            reauthorize()
+        return await forward_provider(provider, settings, body, account, client, ledger, routing, stopped, trace)
+
     try:
-        return await forward_provider("ark", settings, body, account, client, ledger, routing, stopped, trace)
+        return await attempt("ark")
     except ProviderUnavailable:
         if stopped is not None and stopped.is_set():
             raise asyncio.CancelledError()
@@ -102,14 +110,16 @@ async def forward_auto(body, account, client, ledger, routing, stopped=None, tra
             for message in body["messages"]
         ):
             raise HTTPException(503, "Auto 暂无法处理图片：方舟不可用，当前备用模型不支持图片。请稍后重试。")
-    return await forward_provider("deepseek", settings, body, account, client, ledger, routing, stopped, trace)
+    return await attempt("deepseek")
 
 
 async def forward_provider(provider, settings, body, account, client, ledger, routing, stopped, trace=None):
     model = settings[provider]
+    requested_model = body.get("model")
     attempt = try_auto_trace("start", ledger.start_auto_attempt, trace, provider, model) if trace else None
     call_id = None
     response_model = None
+    attributed = ambiguous = False
     outcome = None
     upstream = None
     handed_to_stream = False
@@ -120,6 +130,7 @@ async def forward_provider(provider, settings, body, account, client, ledger, ro
 
     def receipt(data):
         nonlocal usage, upstream_id, outcome, response_model
+        nonlocal attributed, ambiguous
         if not isinstance(data, dict):
             raise ValueError("无效的模型响应")
         for choice in data.get("choices") or ():
@@ -130,8 +141,12 @@ async def forward_provider(provider, settings, body, account, client, ledger, ro
         if upstream_id is None and isinstance(data.get("id"), str):
             upstream_id = data["id"][:160]
         reported = data.get("model")
-        if trace and isinstance(reported, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", reported):
+        if isinstance(reported, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", reported):
+            ambiguous |= response_model is not None and response_model != reported
+            attributed |= bool(data.get("choices"))
             response_model = reported
+        elif "model" in data:
+            ambiguous = True
         if "model" in data:
             data["model"] = "auto"
         return data
@@ -186,6 +201,11 @@ async def forward_provider(provider, settings, body, account, client, ledger, ro
                     disconnected = stopped is not None and stopped.is_set()
                     try_auto_trace("finish", ledger.finish_auto_attempt, attempt, call_id, response_model,
                         outcome or ("ok" if finished else "client_disconnected" if disconnected else "incomplete_stream"))
+                elif not trace and call_id and attributed and not ambiguous:
+                    # Feishu has no workflow batch. Keep the provider's explicit
+                    # reply name on this call, not the public "auto" alias.
+                    try_auto_trace("reported_model", lambda: ledger.model_identity(
+                        call_id, requested_model, response_model, timeout=0))
 
     try:
         now = datetime.now(BEIJING)
