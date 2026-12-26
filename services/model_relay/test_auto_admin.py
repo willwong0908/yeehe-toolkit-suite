@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -33,6 +34,89 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
         for day in ["2026-12-06","2026-10-01","2027-02-08","2027-01-01"]:
             self.assertEqual(slot(day+"T10:00"),"offpeak")
         self.assertEqual(period(datetime(2026,12,7,2,tzinfo=timezone.utc),HOLIDAYS),"peak")
+
+    async def test_unbatched_provider_identity_and_public_alias(self):
+        self.routing.save({**DEFAULTS,"keys":{"ark":"ark-fixture","deepseek":"ds-fixture"}})
+        staff={"id":"synthetic","name":"fixture"}
+        usage={"prompt_tokens":4,"completion_tokens":3}
+        message={"choices":[{"message":{"content":"model: invented"},"finish_reason":"stop"}],"usage":usage}
+        body={"model":"auto","messages":[{"role":"user","content":"fixture"}]}
+        def reply(req):
+            if req.url.host=="ark.cn-beijing.volces.com":
+                return httpx.Response(429,json={"error":{"code":"busy"}})
+            return httpx.Response(200,json={**message,"model":"provider/actual-02"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+            answer=await forward_auto(body,staff,client,self.ledger,self.routing)
+        self.assertEqual(json.loads(answer.body),dict(message,model="auto"))
+        with self.ledger.db() as con:
+            rows=con.execute("SELECT state,tokens,model,requested_model,reported_model FROM calls ORDER BY rowid")
+            self.assertEqual([tuple(r) for r in rows],[
+                ("rejected",0,"ark-code-latest",None,None),
+                ("done",7,"deepseek-v4-pro","auto","provider/actual-02")])
+            self.assertEqual(con.execute("SELECT count(*) FROM auto_batch_attempts").fetchone()[0],0)
+
+    def test_model_summary_shows_reported_counts_without_regrouping_routes(self):
+        day="2026-12-26"
+        def add(uid,route,name,state="done",when=day):
+            rid=self.ledger.begin(uid,"Fixture",route,"auto",when)
+            self.ledger.model_identity(rid,"auto",name)
+            self.ledger.settle(rid,5,100,state,latency_ms=16,queue_ms=1)
+        add("a","route","actual-v2")
+        add("b","route","actual-v2")
+        add("a","route","actual-v1")
+        add("a","other","actual-v1")
+        add("a","older","route",when="2026-12-25")
+        add("a","route","not-confirmed","interrupted")
+        add("a","route","not-used","rejected")
+        for name in (None,"","   ","auto","ark-auto","bad\nlabel"):
+            add("a","route",name)
+        report=self.ledger.summary(day)
+        self.assertEqual(report["tokens"],60)
+        self.assertEqual(report["estimated_cost"],0.0012)
+        self.assertEqual(report["models"],[
+            dict(model="route",requests=11,tokens=55,estimated_cost=0.0011,
+                 timed=11,latency_ms=16,queue_ms=1,reported=[
+                     dict(model="actual-v2",requests=2),dict(model="actual-v1",requests=1)]),
+            dict(model="other",requests=1,tokens=5,estimated_cost=0.0001,
+                 timed=1,latency_ms=16,queue_ms=1,reported=[dict(model="actual-v1",requests=1)])])
+
+    async def test_unbatched_stream_model_evidence(self):
+        self.routing.save({**DEFAULTS,"keys":{"ark":"ark-fixture"}})
+        body={"model":"auto","messages":[{"role":"user","content":"fixture"}],"stream":True}
+        def reply(req):
+            frames=[dict(choices=[{"delta":{"content":"answer"}}],**label) for label in labels]
+            frames.append(dict(choices=[],usage=dict(prompt_tokens=3,completion_tokens=1),**usage_label))
+            payload="".join("data: "+json.dumps(frame)+"\n\n" for frame in frames)+"data: [DONE]\n\n"
+            return httpx.Response(200,text=payload,headers={"Content-Type":"text/event-stream"})
+        a,b={"model":"demo-a"},{"model":"demo-b"}
+        cases=[([a,a],{},"demo-a"),([{},b],{},"demo-b"),([a,b],{},None),([{}],b,None),
+               ([{}],{},None),([{"model":"invalid name"}],{},None)]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+            for i,(labels,usage_label,expected) in enumerate(cases):
+                result=await forward_auto(body,{"id":str(i),"name":"fixture"},client,self.ledger,self.routing)
+                stream="".join([part async for part in result.body_iterator])
+                await result.finish()
+                self.assertNotIn('demo-',stream)
+                with self.ledger.db() as con:
+                    row=con.execute("SELECT state,tokens,reported_model FROM calls WHERE uid=?",(str(i),)).fetchone()
+                self.assertEqual(tuple(row),("done",4,expected))
+
+    async def test_identity_write_failure_does_not_retry_or_change_settlement(self):
+        self.routing.save({**DEFAULTS,"keys":{"ark":"ark-fixture"}})
+        body={"model":"auto","messages":[{"role":"user","content":"fixture"}]}
+        def reply(req):
+            return httpx.Response(200,json=dict(model="demo",choices=[{"message":{"content":"answer"}}],
+                                               usage=dict(prompt_tokens=3,completion_tokens=1)))
+        with patch.object(self.ledger,"model_identity",side_effect=sqlite3.OperationalError("busy")) as save, \
+                self.assertLogs("services.model_relay.ledger",level="WARNING"):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+                result=await forward_auto(body,{"id":"u","name":"fixture"},client,self.ledger,self.routing)
+        self.assertEqual(result.status_code,200)
+        save.assert_called_once()
+        self.assertEqual(save.call_args.kwargs,{"timeout":0})
+        with self.ledger.db() as con:
+            self.assertEqual([tuple(r) for r in con.execute("SELECT state,tokens,reported_model FROM calls")],
+                             [("done",4,None)])
 
     async def test_route_stream_and_accounting(self):
         self.routing.save({**DEFAULTS,"keys":{"deepseek":"ds-fixture","ark":"ark-fixture"}})
@@ -262,35 +346,35 @@ class AutoAdminTests(unittest.IsolatedAsyncioTestCase):
         admin.write(uid,{},delete=True)
         await denied(404)
 
-    def test_model_only_does_not_reset_login_or_password(self):
+    def test_member_link_does_not_reset_login_password_or_write_model_policy(self):
         accounts=Accounts(self.ledger)
         admin=StaffAdmin(self.ledger,"test-master",{})
         body={"name":"人员","login":"member","password":"test-password"}
-        choice=dict(person="a"*64,previous=False,advanced=True)
-        with patch("services.model_relay.staff_models.request",return_value={"advanced":True}) as call:
-            uid=admin.write(None,{**body,"model_choice":choice})["uid"]
-            call.assert_called_once()
+        person="a"*64
+        with patch("services.model_relay.staff_models.request",return_value={"person":person}) as call:
+            uid=admin.write(None,body)["uid"]
             token=accounts.login("member",body["password"])["access_token"]
-            with admin.db() as db:
-                db.execute("DELETE FROM staff_sync")
-            admin.model(uid,choice)
+            before=admin.listing()
+            admin.write(uid,{"person_id":person})
+            self.assertEqual(admin.listing(),before)
             self.assertIsNotNone(accounts.user(token))
-            self.assertEqual(admin.listing()["pending"],0)
+            self.assertEqual(set(call.call_args.kwargs),{"op","account","person"})
+            self.assertEqual(call.call_args.kwargs["op"],"bind")
             with self.assertRaises(HTTPException):
-                admin.model(uid,{**choice,"advanced":"false"})
+                admin.write(uid,{"person_id":False})
             with self.assertRaises(HTTPException):
-                admin.model("missing",choice)
-            self.assertEqual(call.call_count,2)
+                admin.write("missing",{"person_id":person})
+            self.assertEqual(call.call_count,1)
             call.side_effect=HTTPException(409,"unavailable")
             with self.assertRaises(HTTPException):
-                admin.write(uid,None,delete=True,revoke_model=True)
+                admin.write(uid,None,delete=True,unlink_member=True)
             self.assertIsNotNone(accounts.user(token))
             with self.assertRaises(HTTPException):
-                admin.write(None,{**body,"name":"new","login":"other","model_choice":choice})
+                admin.write(None,{**body,"name":"new","login":"other","person_id":person})
             self.assertEqual(len(admin.listing()["users"]),1)
             call.side_effect=None
             call.return_value={"deleted":True}
-            admin.write(uid,None,delete=True,revoke_model=True)
+            admin.write(uid,None,delete=True,unlink_member=True)
             self.assertEqual(admin.listing()["users"],[])
 
     async def test_staff_reveal_rejects_unmanaged_account(self):

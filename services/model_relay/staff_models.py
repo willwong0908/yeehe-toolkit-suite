@@ -1,4 +1,4 @@
-"""Model-only access for MT staff. The Feishu identity survives a login rename."""
+"""Feishu member association for MT staff. The Feishu identity survives a login rename."""
 import hashlib
 import json
 import logging
@@ -25,11 +25,11 @@ def request(**payload):
         if not isinstance(result, dict):
             raise ValueError()
     except (OSError, AttributeError, ValueError):
-        raise HTTPException(503, "飞书模型服务暂时不可用，请稍后重试。") from None
+        raise HTTPException(503, "飞书通讯录暂时不可用，请稍后重试。") from None
     if "error" in result:
         detail = {"duplicate": "该飞书成员已关联其他账号。", "inactive": "该飞书成员未在当前通讯录中。",
-                  "conflict": "账号或等级已变化，请刷新后重试。"}.get(result["error"])
-        raise HTTPException(409 if detail else 503, detail or "无法核实模型配置，请刷新后重试。")
+                  "conflict": "账号关联已变化，请刷新后重试。"}.get(result["error"])
+        raise HTTPException(409 if detail else 503, detail or "无法核实飞书成员关联，请刷新后重试。")
     return result
 
 
@@ -37,10 +37,10 @@ def listing(result):
     try:
         directory = request(op="list")
     except HTTPException:
-        result["model_error"] = "暂时无法读取飞书模型配置。"
+        result["directory_error"] = "暂时无法读取飞书通讯录。"
         return result
     linked = set(directory["links"].values())
-    people = {p["id"]: p for p in directory["people"]}
+    people = {p["id"]: {"id":p["id"], "name":p["name"]} for p in directory["people"]}
     result["available_people"] = [p for k,p in people.items() if k not in linked]
     for user in result["users"]:
         key = directory["links"].get(account(user["uid"]))
@@ -49,19 +49,37 @@ def listing(result):
     return result
 
 
-def set_model(uid, choice):
-    if (not isinstance(choice, dict) or type(choice.get("advanced")) is not bool
-            or type(choice.get("previous")) is not bool or not isinstance(choice.get("person"),str)
-            or not re.fullmatch("[a-f0-9]{64}", choice["person"])):
-        raise HTTPException(400, "请选择飞书成员及账号等级。")
-    result = request(op="set", account=account(uid), person=choice["person"],
-                     advanced=choice["advanced"], previous=choice["previous"])
-    if result.get("advanced") is not choice["advanced"]:
-        raise HTTPException(503, "模型切换未核实，请刷新查看。")
-    logging.getLogger("uvicorn.error").info("MT model changed uid=%r advanced=%s", uid, result["advanced"])
-    return result
+def bind(uid, person_id):
+    if not isinstance(person_id, str) or not re.fullmatch("[a-f0-9]{64}", person_id):
+        raise HTTPException(400, "请选择飞书成员。")
+    key = account(uid)
+    try:
+        result = request(op="bind", account=key, person=person_id)
+        if result.get("person") != person_id:
+            raise HTTPException(503, "未能核实飞书成员关联。")
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        # The first call may have committed. Confirm the exact active pair
+        # without repeating a write or assigning a different employee.
+        current = request(op="list")
+        links, people = current.get("links"), current.get("people")
+        if not isinstance(links,dict) or links.get(key) != person_id or not isinstance(people,list):
+            raise
+        if sum(isinstance(p, dict) and p.get("id")==person_id for p in people) != 1:
+            raise
+    logging.getLogger("uvicorn.error").info("MT Feishu member linked account=%s", key[:12])
+    return {"person":person_id}
 
 
 def remove(uid):
-    if request(op="delete", account=account(uid)).get("deleted") is not True:
-        raise HTTPException(503, "未核实模型授权是否已撤销。")
+    key = account(uid)
+    try:
+        if request(op="delete", account=key).get("deleted") is not True:
+            raise HTTPException(503, "未核实飞书成员关联是否已解除。")
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        links = request(op="list").get("links")
+        if not isinstance(links, dict) or key in links:
+            raise

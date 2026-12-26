@@ -130,8 +130,8 @@ class Ledger:
             c.execute("UPDATE auto_batch_attempts SET finished_at=?,call_id=?,response_model=?,outcome=? WHERE id=?",
                       (datetime.now(BEIJING).isoformat(),call_id,response_model,outcome,attempt))
 
-    def model_identity(self, rid, requested, reported=None):
-        with self.db() as c:
+    def model_identity(self, rid, requested, reported=None, *, timeout=10):
+        with self.db(timeout=timeout) as c:
             c.execute("UPDATE calls SET requested_model=?,reported_model=? WHERE id=?",
                       (requested,reported,rid))
 
@@ -203,6 +203,15 @@ class Ledger:
                 SELECT model,COUNT(*) AS requests,SUM(tokens) AS tokens,SUM(amount)/1000000.0 AS estimated_cost,
                        COUNT(latency_ms) AS timed,AVG(latency_ms) AS latency_ms,AVG(queue_ms) AS queue_ms
                 FROM calls WHERE day BETWEEN ? AND ? GROUP BY model ORDER BY SUM(amount) DESC,model""",bounds)]
+            # Keep the route totals intact. A provider may omit its identity or
+            # repeat the compatibility alias, so labelled replies can be fewer.
+            routes = {row["model"]: row for row in models}
+            for route, name, n in c.execute("""
+                SELECT model,reported_model,COUNT(*) AS replies
+                FROM calls WHERE day BETWEEN ? AND ? AND state='done' AND reported_model IS NOT NULL
+                GROUP BY model,reported_model ORDER BY model,replies DESC,reported_model""",bounds):
+                if isinstance(name,str) and name.isprintable() and name.strip().casefold() not in ("","auto","ark-auto"):
+                    routes[route].setdefault("reported",[]).append(dict(model=name,requests=n))
         users = [dict(r) for r in rows]
         return dict(day=day,currency="CNY",limit=100,users=users,models=models,tokens=sum(r["tokens"] for r in users),
                     estimated_cost=round(sum(r["estimated_cost"] for r in users),6))

@@ -235,11 +235,6 @@ def create_app():
         result["sheet_url"] = sheet.url()
         return result
 
-    @app.put("/admin/staff/{uid}/model")
-    async def staff_model(uid:str,req:Request):
-        await administrator(req)
-        return await asyncio.to_thread(directory.model,uid,await req.json())
-
     @app.post("/admin/staff/{uid}/password")
     async def staff_password(uid:str,req:Request):
         await administrator(req)
@@ -260,7 +255,7 @@ def create_app():
     @app.delete("/admin/staff/{uid}")
     async def staff_delete(uid:str,req:Request):
         await administrator(req)
-        return await asyncio.to_thread(directory.write,uid,None,delete=True,revoke_model=True)
+        return await asyncio.to_thread(directory.write,uid,None,delete=True,unlink_member=True)
 
 
     def user(req):
@@ -387,6 +382,9 @@ def create_app():
         if not route or not route[purpose] or not route["rate"] or not route["key"]:
             raise HTTPException(403,"该模型已停用或未配置费率")
         data = specialist_payload(body, route, cfg.get("specialist_output_limits"))
+        # Body upload may have spanned a password reset or account revocation.
+        if user(req)["id"] != account["id"]:
+            raise HTTPException(401, "网关会话无效")
         try:
             rid=db.begin(account["id"],account["name"],data["model"],purpose,today(),rid)
         except FileExistsError as exc:

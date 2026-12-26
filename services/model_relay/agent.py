@@ -97,6 +97,12 @@ def install_company_routes(app, ledger, bearer, routing, capacities=None):
             if not match:
                 raise HTTPException(400, "批次追踪标识无效")
             trace = match.groups()
-        return AutoResponse(lambda stopped: forward_auto(body, account, app.state.http, ledger, routing, stopped, trace))
+        def reauthorize():
+            # A request body or the first provider can outlive the session.
+            if staff(request)["id"] != account["id"]:
+                raise HTTPException(401, "公司会话已失效，请重新登录")
+
+        return AutoResponse(lambda stopped: forward_auto(
+            body, account, app.state.http, ledger, routing, stopped, trace, reauthorize=reauthorize))
 
     return accounts
