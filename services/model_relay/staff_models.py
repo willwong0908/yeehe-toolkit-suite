@@ -28,7 +28,7 @@ def request(**payload):
         raise HTTPException(503, "飞书通讯录暂时不可用，请稍后重试。") from None
     if "error" in result:
         detail = {"duplicate": "该飞书成员已关联其他账号。", "inactive": "该飞书成员未在当前通讯录中。",
-                  "conflict": "账号关联已变化，请刷新后重试。"}.get(result["error"])
+                  "conflict": "账号关联已变化，请刷新后重试。"}.get(result["error"]) if isinstance(result["error"], str) else None
         raise HTTPException(409 if detail else 503, detail or "无法核实飞书成员关联，请刷新后重试。")
     return result
 
@@ -36,14 +36,27 @@ def request(**payload):
 def listing(result):
     try:
         directory = request(op="list")
-    except HTTPException:
+        links, members = directory.get("links"), directory.get("people")
+        if (not isinstance(links, dict) or not isinstance(members, list)
+                or any(not isinstance(k, str) or not k or not isinstance(v, str) or not v
+                       for k, v in links.items())):
+            raise ValueError("invalid directory")
+        people = {}
+        for member in members:
+            if (not isinstance(member, dict) or not isinstance(member.get("id"), str)
+                    or not member["id"] or member["id"] in people
+                    or not isinstance(member.get("name"), str)):
+                raise ValueError("invalid directory member")
+            people[member["id"]] = {"id": member["id"], "name": member["name"]}
+        linked = set(links.values())
+        if len(linked) != len(links):
+            raise ValueError("duplicate association")
+    except (HTTPException, ValueError):
         result["directory_error"] = "暂时无法读取飞书通讯录。"
         return result
-    linked = set(directory["links"].values())
-    people = {p["id"]: {"id":p["id"], "name":p["name"]} for p in directory["people"]}
     result["available_people"] = [p for k,p in people.items() if k not in linked]
     for user in result["users"]:
-        key = directory["links"].get(account(user["uid"]))
+        key = links.get(account(user["uid"]))
         user["person"] = people.get(key)
         user["inactive"] = bool(key and key not in people)
     return result

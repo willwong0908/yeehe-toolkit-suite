@@ -301,3 +301,43 @@ class StaffIntegrity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(captured.output))
         for line in captured.output:
             self.assertFalse(any(value in line for value in (uid, self.body["password"], self.person)))
+
+
+    def test_directory_list_preserves_accounts_on_malformed_receipt(self):
+        uid = self.admin.write(None, self.body)["uid"]
+        key = staff_models.account(uid)
+        member = {"id": self.person, "name": "Fixture member"}
+        invalid = [
+            {"people": []},
+            {"links": {}, "people": [None]},
+            {"links": {key: []}, "people": []},
+            {"links": {}, "people": [member, member]},
+            {"links": {key: self.person, "other": self.person}, "people": [member]},
+        ]
+        for receipt in invalid:
+            with self.subTest(receipt_type=type(receipt)), patch.object(
+                    staff_models, "request", return_value=receipt):
+                original = self.admin.listing()
+                result = staff_models.listing(self.admin.listing())
+                self.assertEqual(result["users"], original["users"])
+                self.assertEqual(result["pending"], original["pending"])
+                self.assertIn("directory_error", result)
+                self.assertNotIn("available_people", result)
+        with patch.object(staff_models, "request", return_value={
+                "links": {key: self.person}, "people": [member]}):
+            result = staff_models.listing(self.admin.listing())
+            self.assertEqual(result["users"][0]["person"], member)
+            self.assertEqual(result["available_people"], [])
+            self.assertNotIn("directory_error", result)
+
+    def test_directory_error_receipt_type_is_handled(self):
+        from unittest.mock import MagicMock
+        for value in ([], {}, None, "duplicate"):
+            with self.subTest(value=value), patch.object(staff_models.socket, "socket") as factory:
+                connection = MagicMock()
+                factory.return_value.__enter__.return_value = connection
+                connection.makefile.return_value.__enter__.return_value.readline.return_value = (
+                    json.dumps({"error": value}).encode() + b"\n")
+                with self.assertRaises(HTTPException) as raised:
+                    staff_models.request(op="list")
+                self.assertEqual(raised.exception.status_code, 409 if value == "duplicate" else 503)
